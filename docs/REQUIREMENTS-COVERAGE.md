@@ -13931,3 +13931,203 @@ reading the file. Good gate.
 - **Gaps:** the next increment is the marketing site behind `/fr` routes, then
   page bodies, in that order — the public pages are where machine-translated
   English costs a sale.
+
+## 60. The automated defect pipeline, and what it refuses to do (§189, 2026-12-01)
+
+**Owner: "Create the automated issues and bugs fixing and make it hacker proof.
+It must be impenetrable to hackers regardless."**
+
+### The sentence the design follows from
+
+**An automated bug fixer is the most dangerous component a platform can own.**
+Its inputs come from the internet — a crash report any browser may post, an
+error message whose text an attacker chooses — and its outputs are changes to
+the running system. Wire those two together naively and you have not built a
+maintenance tool; you have built a remote-code-execution service, hosted it
+yourself, and pointed it at your own repository.
+
+So the whole pipeline is arranged around one question: **what is still safe when
+every input was written by an attacker?** Five answers, each a code path:
+
+1. **The report's text never reaches a decision.** `classify()` takes
+   `StructuralSignal`, a type with **no message field** — the compiler refuses
+   to pass one. What decides a defect's class is what our own code observed:
+   the status our route returned, which of our guards refused, whether our
+   store answered. An attacker chooses the words in a report; they cannot
+   choose what our guard did. The text is used for one thing — identity, via a
+   normalised hash — and a hash is not a decision. This is anti-prompt-injection
+   as a *type*, not as a sanitiser: the alternative is a race against every
+   encoding trick there will ever be, and we would eventually lose it.
+2. **Nothing automated ever changes code.** Capture, deduplicate, classify,
+   remedy the operational classes, verify, escalate and audit are automatic.
+   Editing source is not, because the only honest description of an agent with
+   commit access driven by internet input is "an attacker's build server". A
+   code defect produces a reproduction and an escalation — which is the better
+   deliverable anyway, since a reproduction is what makes a fix fast.
+3. **A remedy takes no free text.** Every remedy is a parameter-free verb from a
+   closed catalogue; its target comes from structural fields our code recorded.
+   There is no string from a report that can become a path, a URL, a query, a
+   command or an identifier.
+4. **No remedy may move money or relax a control.** `creditAcus` exists, and a
+   "refund the pass that reached no provider" remedy would have been easy and
+   plausible — and would have meant that anyone able to provoke the right
+   failure could mint ACUs. Equally: an automated fixer optimising for "fewer
+   errors" will eventually disable your auth check, and it will look like it
+   worked. `FORBIDDEN_VERBS` lists fifteen verbs with a reason each, and
+   `catalogueViolations()` fails the build and refuses the pass if one appears.
+5. **A remedy that did not work is not tried forever.** Two attempts, then
+   escalation, permanently. The repository's own rule — SAME ERROR + SAME
+   APPROACH = STOP AND REASSESS — as a state machine, so a loop costs two passes
+   rather than a weekend of provider spend.
+
+### And the word "impenetrable"
+
+No system is impenetrable, and a platform that believes its own is the one that
+gets taken apart — because the belief is what stops you building the layers that
+assume a compromise already happened. Every control here is written on the
+assumption that something ahead of it failed: capture assumes the reporter is
+hostile, triage assumes the report is a lie, the catalogue assumes the trigger
+was manufactured, the budget assumes the flood is deliberate, the stored-row
+check assumes the collection itself is poisoned, and the audit assumes somebody
+will need to prove what the machine did at 3am. That is what is deliverable, and
+it is stronger than the claim it replaces.
+
+### What is automated, end to end, with nobody watching
+
+`capture → redact → normalise → fingerprint → deduplicate → classify → remedy
+(operational classes only) → verify → escalate → audit`
+
+- `src/shared/defect-triage.ts` — the policy, pure: eight classes, the
+  normaliser, the fingerprint, the closed remedy catalogue, the forbidden list,
+  the self-check, the state machine, the caps and the budget.
+- `src/backend/defect-register.ts` — the register and the sweep: dedupe,
+  counts, bounded eviction, the executors, the tenant filter, the audit write.
+- `src/app/api/cron/defect-sweep/route.ts` — scheduler-only POST, admin GET,
+  hourly at :20 in `vercel.json`.
+- Capture is wired into `/api/client-error`, so the error boundary that already
+  existed now feeds the pipeline. `recordClientError` is untouched beside it:
+  the two answer different questions — "what broke" and "what is being done".
+
+**Remedies that exist, and why each is safe unattended:** `drain_stalled_jobs`
+(work already asked for and paid for; bounded by count and by the sweep's
+remaining time), `reverify_store` (a read probe — not an inspection of our own
+statistics, because with no traffic those report zero failures, which is absence
+of evidence dressed as recovery), `rescore_published` (the gate can only *hold*
+content, never publish it — a remedy that can only restrict is safe to run with
+nobody watching), `rerun_missed_schedule` (through a **closed map** of our own
+handlers, called directly), and `escalate_only`.
+
+**`unavailable` is a first-class answer.** A deployment with no store cannot
+drain jobs; one with no origin cannot re-score content. Each executor says what
+it could not do, the state machine escalates it, and a person is told — never a
+pass for work that did not happen.
+
+### Verified adversarially
+
+**26 attack tests, 36 of 36 mutants killed.** Each test performs an attack
+rather than describing one: prompt injection in five forms; a catalogue
+containing `credit_acus` handed to the checker, which must refuse it (and every
+one of the fifteen forbidden verbs, individually); twelve disguises of one bug
+(zero-width, soft hyphen, bidi wrap, case, whitespace, varied ids in three
+notations) folding to one row; a register flooded past its cap that must still
+hold the open defect somebody is investigating; a planted credential shape that
+must not survive in the stored row; ANSI escapes, NUL and CRLF that must not
+reach a log line; the cloud metadata address, loopback, `file://` and a path
+traversal offered as schedule routes, with `fetch` replaced by a recorder that
+must stay empty; a recurrence after a verified remedy that must escalate and
+never be remedied again; a tenant filter that must return nothing for an absent
+brand rather than everything; a forged sweep with no credential and with a wrong
+one; and a poisoned stored row claiming `attempts: -50`.
+
+**`npm run drive:defects` — 22 behaviours over real HTTP**, named in the
+`verify:drivers` sweep: a real dev server, real middleware, a `CRON_SECRET`
+generated per run, and request bodies written the way an attacker would write
+them.
+
+### Three real defects this work found, two of them mine
+
+1. **The catalogue's self-check refused our own verb.** The forbidden-verb test
+   was a substring match, and `rescore_published` contains the word `publish` —
+   so `catalogueViolations()` returned a finding, and the sweep route refuses
+   the whole pass on any finding. The pipeline would have been **permanently
+   disabled on arrival, with a 500 and a correct-looking explanation.** The
+   check now matches on snake_case word runs: `credit_acus` is found inside
+   `credit_acus_but_only_a_little`, and `publish` is not found inside
+   `published`.
+2. **The identifier markers split one bug into three.** Separate `<n>`, `<hex>`
+   and `<uuid>` markers meant the same failure reported with a decimal id, a hex
+   id and a uuid produced three defects — so an attacker who could vary the
+   *notation* of an identifier, not merely its value, could still multiply rows.
+   One `<id>` marker now, and a run of adjacent ones collapses.
+3. **The eviction order threw away the row that mattered.** "Closed first, then
+   oldest first" evicts an open defect somebody has been investigating since
+   yesterday in favour of five hundred singletons that arrived this minute — a
+   flood is a crowd of new rows, so evicting by age hands it the register. Found
+   by an attack test that flooded past the cap and asked whether the real defect
+   was still there. It was not. The order is now closed-first, then lowest
+   count, then newest — and because a real flood lands inside one millisecond,
+   an insertion counter decides when the timestamps tie, which the first fix
+   missed and a second attack test caught.
+
+### And the one the driver found, which is the recurring defect again
+
+`considered: 0`. The capture route recorded defects — it answers with the
+defect's own reference, which is how that was told apart from a capture failure
+— and the sweep, one request later, saw **nothing**. Two routes, two module
+instances, one in-memory ring each, and nothing between them. On Vercel it is
+worse: every route is its own function, so the ring never crosses at all.
+
+**A value that exists on one side of a boundary and never crosses it** — the
+sixth or seventh time in this repository. Two fixes:
+
+- `listDefects` now reads the store **whenever there is one**, not only when
+  memory is empty. The old condition failed in the other direction too: one
+  stale row in memory was enough to stop a warm instance ever looking at what
+  every other instance had written.
+- **A pass that cannot see says so.** With no store configured the report
+  carries `blind: true` and a note ending "A count of zero here means UNSEEN,
+  not healthy." `considered: 0` from a blind sweep is the most dangerous output
+  this pipeline could produce, because it reads as a clean bill of health.
+
+A silent `catch {}` around the capture call was removed for the same reason: it
+would have made a capture path that records nothing look exactly like one that
+works — 200 to the caller, crash list filling, register empty forever.
+
+### Hardening done alongside, both found by the gates
+
+- **A CRITICAL advisory patched.** `cross-spawn` 7.0.0–7.0.6 (command injection
+  on Windows when spawning batch files, GHSA-ghv9-86vm-4v8m) reached the
+  production tree through `firebase-admin → … → foreground-child`. Overridden to
+  `^7.1.2`. It could not have fired on a Linux runtime; it is patched anyway,
+  because "it cannot fire here" is a claim about today's deployment.
+- **The register read fails closed in production.** `requireAuthEnforced`, not
+  `requireAuth`: the latter passes everybody through when Firebase Admin is
+  unconfigured, which is right for demo mode and wrong for a surface that
+  returns every defect the platform has found in itself — internal routes, stack
+  shapes, the text of our own failures. That is a map of where to push.
+- **Stored rows are checked, not cast.** `check:casts` refused
+  `doc.data() as DefectRecord`, and it was right twice over: a row claiming
+  `attempts: -50` would walk straight past the loop limit, and one claiming
+  `state: "verified"` would skip a queue it never earned its way out of.
+
+### Gaps and what is NOT claimed
+
+- **The cross-instance capture→sweep loop needs a configured store.** It is
+  proven in-process by the attack suite and reported as a named SKIP by the
+  driver, because this container has no Firebase. On the production deployment,
+  which has it, the register crosses invocations. That is stated rather than
+  demonstrated here.
+- **No AI anywhere in the loop.** Sentinel's precedent: the detection is
+  arithmetic, and an operator may ask for an explanation on demand. A pipeline
+  that called a provider per defect would be a denial-of-wallet attack we built
+  ourselves, and feeding it attacker-written text would reintroduce the
+  injection the whole design prevents, at the last step, for nicer prose.
+- **`script-src` still allows `unsafe-inline`.** Named in `next.config.mjs`
+  since it was written and still the largest single hardening item on the
+  platform; closing it properly means per-request nonces through the middleware.
+  Not attempted here rather than attempted badly.
+- **Server-side 5xx capture is wired at one observer**, the browser error
+  boundary. The `route_handler`, `job_runner`, `store_probe`, `scheduler`,
+  `gate` and `integrity_sweep` observers are implemented and typed, and nothing
+  calls them yet — the next increment is wiring them where failures are already
+  caught, not inventing new catch sites.

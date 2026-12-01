@@ -38,6 +38,33 @@ export async function POST(req: NextRequest) {
   const message = redactSecrets(str("message", 500));
   if (!message) return NextResponse.json({ error: "message required" }, { status: 400 });
 
+  // AND INTO THE DEFECT REGISTER (§189), which is what the automated sweep
+  // reads. `recordClientError` is unchanged and still the operator's crash
+  // list: this is an addition beside it, not a replacement, because the two
+  // answer different questions — "what broke" and "what is being done about
+  // it". The signal passed below is STRUCTURAL ONLY: the observer that raised
+  // it and the route it happened on. The message travels as data, to be stored
+  // and counted, and reaches no decision anywhere in the pipeline.
+  // A SWALLOWED FAILURE HERE WOULD BE INVISIBLE, which is why this reports.
+  // The first version was `catch {}` with a kind comment, and that is how a
+  // capture path that records nothing at all looks exactly like one that works:
+  // the caller gets 200, the crash list fills up, and the defect register stays
+  // empty forever. The crash list below still must not be lost to a failure
+  // here — so the error is caught, and then it is SAID.
+  let defect: { ref: string; cls: string } | { error: string };
+  try {
+    const { recordDefect } = await import("@/backend/defect-register");
+    const d = await recordDefect({
+      signal: { observer: "error_boundary", route: redactSecrets(str("route", 200)) },
+      message,
+      stack: redactSecrets(str("stack", 4000)),
+      at: new Date().toISOString(),
+    });
+    defect = { ref: d.ref, cls: d.cls };
+  } catch (e) {
+    defect = { error: String(e instanceof Error ? e.message : e).slice(0, 200) };
+  }
+
   const ref = await recordClientError({
     message,
     route: redactSecrets(str("route", 200)),
@@ -48,7 +75,9 @@ export async function POST(req: NextRequest) {
     userAgent: (req.headers.get("user-agent") || "").slice(0, 200),
     at: new Date().toISOString(),
   });
-  return NextResponse.json({ ok: true, ref });
+  // The defect reference is returned too. Both are OURS — a fingerprint and a
+  // class this platform computed — so neither echoes a word the reporter wrote.
+  return NextResponse.json({ ok: true, ref, defect });
 }
 
 export async function GET(req: NextRequest) {
