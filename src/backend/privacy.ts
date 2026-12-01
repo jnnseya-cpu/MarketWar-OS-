@@ -137,6 +137,11 @@ export const DATA_STORES: readonly DataStore[] = [
   { collection: "brand_postback_secrets", holds: "The brand's conversion-postback signing secret", personal: false, scope: { by: "docId" }, retention: ERASE },
   { collection: "brands", holds: "The brand record itself and who owns it", personal: true, scope: { by: "docId" }, retention: ERASE },
   { collection: "client_errors", holds: "Browser errors reported by the app, for debugging", personal: false, scope: { by: "unreachable", why: "Keyed by an error reference; rows are deliberately written without a tenant dimension so a crash report cannot profile a customer." }, retention: ERASE },
+  // The automated defect register (§189). A row is OUR bug, not a customer's
+  // data: the text is redacted at capture and again at the register, and a
+  // brand id is attached only when the signal arose inside one brand's work —
+  // which is what `onlyThisBrand` filters on, server-side.
+  { collection: "defects", holds: "Defects the platform found in itself: class, route, redacted message, counts, and what the automated sweep did about it", personal: false, scope: { by: "unreachable", why: "Keyed by a defect fingerprint. Most rows carry no tenant at all; one raised inside a brand's work carries its id and is filtered server-side before any read." }, retention: ERASE },
   { collection: "commission_accruals", holds: "Commission owed on referred revenue", personal: false, scope: { by: "unreachable", why: "Keyed by referral code against a CREATOR, who is a different data subject from the brand." }, retention: { mode: "retain", basis: FINANCIAL } },
   { collection: "contact_finder_jobs", holds: "Contact-discovery jobs and their results", personal: true, scope: { by: "docIdPrefix", separator: "::" }, retention: ERASE },
   { collection: "contact_source_policy", holds: "Which discovery sources a brand permits", personal: false, scope: { by: "docId" }, retention: ERASE },

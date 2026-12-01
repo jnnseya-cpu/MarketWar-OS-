@@ -42,6 +42,7 @@ const SLOW = {
   "drive:brief": "~2min — boots its own dev server and drives the brief surface over HTTP, then in a real browser",
   "drive:provider": "~2min — boots a dev server AND a stand-in provider, to read what the gateway actually sent",
   "drive:french": "~2min — boots its own dev server and drives the shell in a real FRENCH browser, then an English one",
+  "drive:defects": "~2min — boots its own dev server and attacks the automated defect pipeline over real HTTP",
 };
 
 /** Needs something this container has not got; each one says so itself now. */
