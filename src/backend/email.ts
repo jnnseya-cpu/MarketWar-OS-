@@ -85,6 +85,7 @@ import { bounceAddressFor, bounceHostConfigured } from "@/backend/reply-routing"
 import { resolveSender } from "@/shared/sender-identity";
 import { haltFor } from "@/backend/emergency-stop";
 import { recordAttempt } from "@/backend/send-ledger";
+import { decodedBytes, sizeVerdict, wireBytesOf } from "@/shared/attachment-limits";
 
 // SMTP is now served by the sending-node POOL (src/backend/sending-pool.ts). With
 // no pool configured it falls back to the single SMTP_* node — identical to the
@@ -292,9 +293,22 @@ export type EmailAttachment = {
   contentType?: string;    // defaults from the extension
 };
 
-// Per-message caps: most inboxes reject over ~25MB total, and base64 inflates by
-// ~4/3. Keep the encoded total under 20MB and refuse anything larger up-front.
 export const MAX_ATTACHMENTS = 10;
+
+/**
+ * THE OLD CAP, KEPT BECAUSE OTHER MODULES IMPORT IT — and it was wrong.
+ *
+ * The comment here said "keep the ENCODED total under 20MB" and the code
+ * underneath measured the DECODED total, so the real ceiling was ~26MB on the
+ * wire. Measured: a 19MB PDF was accepted as "19MB, inside the 20MB limit" and
+ * went out at 26.00MB, over the ~25MB figure this very comment cited. A bulk
+ * campaign with a brochure attached was therefore reported as sent and refused
+ * by the receiver — "it says it sent and nothing arrived", for attachments.
+ *
+ * The check now measures the composed message (`shared/attachment-limits.ts`).
+ * This constant stays for the modules that read it, and it is no longer what
+ * decides anything.
+ */
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 const EXT_TYPES: Record<string, string> = {
@@ -317,17 +331,47 @@ function safeFilename(name: string): string {
   return (name || "attachment").replace(/[\r\n"\\]/g, "").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "attachment";
 }
 
-export function validateAttachments(list: EmailAttachment[] | undefined): { ok: boolean; error?: string; total: number } {
+/**
+ * Is this set of attachments sendable?
+ *
+ * `opts` is optional and backwards compatible: given the body, the measurement
+ * is of the EXACT message that will go on the wire, HTML and all. Without it,
+ * the attachments alone are measured — still the wire figure, and still far
+ * closer than the decoded sum this used to compare.
+ *
+ * `wireBytes` is returned alongside `total` (the file size) because every
+ * message that reports a size to a person must report both. Telling somebody
+ * "19MB, inside the limit" while putting 26MB on the wire is how they come to
+ * distrust their own platform, and they would be right to.
+ */
+export function validateAttachments(
+  list: EmailAttachment[] | undefined,
+  opts?: { html?: string; text?: string; recipientsByProvider?: Readonly<Record<string, number>> },
+): { ok: boolean; error?: string; total: number; wireBytes: number; warning?: string; refusedShare: number } {
   const items = list ?? [];
-  if (items.length > MAX_ATTACHMENTS) return { ok: false, error: `Too many attachments (max ${MAX_ATTACHMENTS}).`, total: 0 };
+  if (items.length > MAX_ATTACHMENTS) {
+    return { ok: false, error: `Too many attachments (max ${MAX_ATTACHMENTS}).`, total: 0, wireBytes: 0, refusedShare: 0 };
+  }
+
   let total = 0;
   for (const a of items) {
-    if (!a?.contentBase64) return { ok: false, error: `Attachment "${a?.filename || "?"}" has no content.`, total };
-    if (BLOCKED_EXT.test(a.filename || "")) return { ok: false, error: `"${a.filename}" is an executable type and cannot be emailed.`, total };
-    total += Math.ceil((a.contentBase64.length * 3) / 4);
+    if (!a?.contentBase64) return { ok: false, error: `Attachment "${a?.filename || "?"}" has no content.`, total, wireBytes: 0, refusedShare: 0 };
+    if (BLOCKED_EXT.test(a.filename || "")) return { ok: false, error: `"${a.filename}" is an executable type and cannot be emailed.`, total, wireBytes: 0, refusedShare: 0 };
+    total += decodedBytes(a.contentBase64);
   }
-  if (total > MAX_ATTACHMENT_BYTES) return { ok: false, error: `Attachments total ${(total / 1048576).toFixed(1)}MB — the limit is ${MAX_ATTACHMENT_BYTES / 1048576}MB.`, total };
-  return { ok: true, total };
+
+  // MEASURED, NOT ESTIMATED — and measured with the encoder the wire itself
+  // uses, so this cannot be measuring a different message than the one sent.
+  const wireBytes = items.length
+    ? wireBytesOf({ html: opts?.html ?? "", text: opts?.text ?? "", attachments: items, encodeAttachment: attachmentPart })
+    : 0;
+  const verdict = sizeVerdict({ wireBytes, fileBytes: total, ...(opts?.recipientsByProvider ? { recipientsByProvider: opts.recipientsByProvider } : {}) });
+
+  if (!verdict.ok) return { ok: false, error: verdict.note, total, wireBytes, refusedShare: verdict.refusedShare };
+  return {
+    ok: true, total, wireBytes, refusedShare: verdict.refusedShare,
+    ...(verdict.level === "warn" ? { warning: verdict.note } : {}),
+  };
 }
 
 // ONE attachment part. The filename rules and the extension→type table are this

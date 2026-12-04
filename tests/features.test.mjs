@@ -209,10 +209,16 @@ test("attachments: executables are refused (reputation protection)", () => {
 });
 
 test("attachments: oversized payloads are refused before sending", () => {
-  const big = "A".repeat(30 * 1024 * 1024); // ~22MB decoded
+  const big = "A".repeat(30 * 1024 * 1024); // ~22MB decoded, ~30MB on the wire
   const v = email.validateAttachments([{ filename: "big.pdf", contentBase64: big }]);
   assert.equal(v.ok, false);
-  assert.match(v.error, /limit/i);
+  // REBOUND TO THE BEHAVIOUR, not to the word "limit". This matched the old
+  // error text, which quoted only the file size — and the file size was never
+  // the problem: a 19MB file passed this check and went out at 26MB. What the
+  // test was always protecting is that an unsendable message is refused and the
+  // refusal names the size that actually decides it. See §190.
+  assert.match(v.error, /on the wire/i);
+  assert.ok(v.wireBytes > v.total, "the wire figure is the one that refuses it");
 });
 
 test("attachments: too many files are refused", () => {

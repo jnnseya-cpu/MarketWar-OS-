@@ -14131,3 +14131,210 @@ works — 200 to the caller, crash list filling, register empty forever.
   `gate` and `integrity_sweep` observers are implemented and typed, and nothing
   calls them yet — the next increment is wiring them where failures are already
   caught, not inventing new catch sites.
+
+## 61. "It says it sent and nothing arrived" — for attachments, and why the numbers looked fine (§190, 2026-12-04)
+
+**Owner: "I have less and less confidence to use our email bulk sending as it 90% less
+reliable than outlook and we need to be 120% better than outlook as we send attached too."**
+
+### The claim could not be checked, and that is the first finding
+
+"90% less reliable" is a feeling, and the platform cannot contradict or confirm it,
+because **nothing on this deployment has ever measured arrival.** `placement-probe.ts`
+says so in its own words when asked: *"No seed mailboxes are configured, so placement has
+never been measured on this deployment… Until then nothing here is a measurement."*
+
+What the platform calls a successful send is `ok: true` in `send-ledger.ts`, and that
+means **the receiving server accepted the bytes**. Between acceptance and an inbox sit the
+receiver's own filtering, a junk-folder placement, and a silent drop — and Microsoft is the
+most frequent silent-dropper of the three. So the owner's definition of success (it
+arrived) and the platform's definition (it was accepted) are different measurements, and
+only one of them was on screen.
+
+**You cannot be 120% better than a baseline neither side measures.** That is not a reason
+to dismiss the number; it is the work.
+
+### The defect underneath it, measured
+
+The attachment cap was 20MB, and its comment said exactly what it meant: *"most inboxes
+reject over ~25MB total, and base64 inflates by ~4/3. Keep the **encoded** total under
+20MB."* The code underneath then measured the **decoded** total — `(base64.length * 3) / 4`
+converts an encoded length back to raw bytes — and compared that against the limit.
+
+Measured, not argued:
+
+```
+a 19MB PDF  →  validateAttachments: ok, "19.0MB, inside the 20MB limit"
+            →  composed wire size:  26.00MB   (+36.8%)
+            →  over the ~25MB figure that comment itself cites
+```
+
+So a customer attaching a brochure was **told they were inside the limit**, the platform
+accepted the campaign, and the receiver refused the message. For a bulk send that is an
+entire campaign reported as sent and arriving nowhere — "it says it sent and nothing
+arrived", for attachments. It is not a deliverability mystery. It is arithmetic in the
+wrong direction, reported to the customer as a pass.
+
+### The fix: stop estimating
+
+`composeBody` already builds the exact body that goes on the wire, and it already lives in
+`shared/` precisely so the preview screen and the mailer cannot disagree about the shape of
+a message. So `src/shared/attachment-limits.ts` **composes the message and measures it.**
+There is no inflation factor to get wrong, and nothing left out: not base64's 33%, not the
+CRLF every 76 octets, not the MIME boundaries, not the part headers, and not the HTML body
+— which also counts against the receiver's limit and was **never in the old sum at all**.
+
+- `WIRE_CEILING_BYTES = 20MB` — refused outright, down from an effective ~26MB.
+- `WIRE_WARN_BYTES = 10MB` — corporate gateways commonly cap here, and they are
+  over-represented in exactly the audience our customers sell to.
+- `RECEIVER_WIRE_CAPS` — the figure **we enforce** per receiver, each with its reasoning.
+  These are deliberately *not* presented as vendor facts: published figures disagree with
+  each other and with themselves (Microsoft's own support page says 20MB for internet
+  accounts; third-party summaries say 25MB for Outlook.com; Exchange Online's default is
+  around 35MB but an administrator may set it anywhere from 10MB up), so the tenant you are
+  mailing has a limit you cannot look up. An unclassified address gets the **cautious**
+  10MB gateway figure, because an address we cannot classify is usually a company domain
+  behind its own gateway, and guessing generously there is how a message is accepted by us
+  and refused by them.
+- `sizeVerdict()` names the **share of the list** that will refuse the message — the number
+  that actually decides whether to send, and which did not exist anywhere before.
+- **Both figures are always quoted.** The old error said "19MB, the limit is 20MB" while
+  putting 26MB on the wire. A message that reports one number and sends another is how
+  somebody loses faith in their own platform, and they would be right to.
+
+Wired into `validateAttachments` (the gate every send passes through) and into
+`previewChecks` — the pre-send panel where every *other* way a campaign goes out wrong was
+already checked, and size, the one failure mode that refuses the whole message rather than
+degrading it, was not checked at all.
+
+### And the probe now measures the message customers actually send
+
+`placement-probe.ts` already states the principle it exists on: *"a probe that is shaped
+differently from a campaign measures nothing about campaigns"* — it is why `brandId` was
+added, because without it the probe went out with no `List-Unsubscribe` header while every
+real campaign carries one. **An attachment is part of that shape too**, and it changes
+placement more than most headers do: it moves the message into `multipart/mixed`,
+multiplies the size, and a share of receivers scan or refuse it.
+
+So the probe takes an optional attachment, applies the same size law a campaign gets, and
+every report now carries `measuredWithAttachment`, `wireBytes` and a `shapeNote` — so a
+placement figure can never be read as describing a message it did not measure.
+
+### THE BIGGER FINDING: sixteen scheduled paths, one unset variable
+
+While tracing why the reported numbers look healthy, the actual mechanism turned up, and it
+explains the owner's experience better than the attachment bug does.
+
+**Bounce events have exactly two sources:**
+
+1. `src/app/api/email/route.ts:591` — a *synchronous* rejection during the SMTP conversation.
+2. `src/backend/inbound-routing.ts:117` — the *asynchronous* bounce, routed from the bounce
+   mailbox by `collectBounces`.
+
+`collectBounces` runs from one place: `/api/cron/collect-bounces`, which is
+scheduler-authorised and **fails closed when `CRON_SECRET` is unset** — correctly. Per this
+repository's own key list, `CRON_SECRET` is unset.
+
+So every bounce that arrives later as a delivery notice — the overwhelming majority, and
+**the only kind Microsoft sends** — is never recorded. Which means:
+
+- the suppression list never learns from it, so the same dead addresses are mailed again
+  next campaign;
+- `deliverability.ts` counts bounces from events, sees only the synchronous ones, and
+  therefore reports a **healthy** bounce rate;
+- `sendingBlocked()` never blocks;
+- the real bounce rate climbs while the reported one stays near zero, and the receiving
+  domain's opinion of the sending domain falls accordingly.
+
+**And complaint events have zero sources.** `type: "complaint"` is recorded nowhere in the
+codebase, so `COMPLAINT_HALT_PCT = 0.3` can never fire: the complaint half of the
+reputation verdict is structurally dead, because no feedback loop (Microsoft JMRP, Google
+Postmaster) was ever wired to an intake.
+
+That is a complete, mechanical account of *"the platform says it sent, the dashboard says
+deliverability is fine, and Outlook junks us"* — and the first three steps are settings,
+not code:
+
+| | What it unlocks |
+|---|---|
+| `CRON_SECRET` | **16 scheduled routes**, all currently dark: bounce collection, the daily article, URL announcement, the SEO gate, AI-visibility scheduling, trend sweeps, the nightly autopilot, the orchestrator, newsletter, job draining, suppression repair, three health reports and the defect sweep |
+| `MW_BOUNCE_IMAP_HOST` | gives the collector a mailbox to read, so suppression and the bounce rate become real |
+| `MW_SEED_MAILBOXES` | placement stops being inferred from bounces and starts being measured, including the silent drops that produce no bounce at all |
+
+### Also patched, both found by the gates
+
+- **CRITICAL** `cross-spawn` ≤7.0.6 (command injection on Windows when spawning batch
+  files, GHSA-ghv9-86vm-4v8m), reaching production through `firebase-admin → … →
+  foreground-child`. Overridden to `^7.1.2`.
+- **CRITICAL** `websocket-driver` ≤0.8.1 (five advisories: denial of service, message
+  corruption, memory exhaustion), reaching the tree through `firebase →
+  @firebase/database → faye-websocket`. Overridden to `^0.8.3`, which is inside
+  faye-websocket's declared `>=0.5.1` range. Every one of those advisories is about acting
+  as a WebSocket *server*, which this platform does not do, and the package is not in the
+  built server bundle — patched anyway, because "it cannot fire here" is a claim about
+  today's deployment.
+
+### Verified
+
+**16 tests, 18 of 18 mutants killed.** Every assertion measures a composed message;
+nothing estimates a size, because estimating is how this went wrong the first time. The
+19MB case is pinned exactly — refused, with both figures in the message. The encoder
+argument is proven to matter by measuring a filename the mailer sanitises and the shared
+default does not. The probe's send is injectable so that the one property making it
+attachment-aware — that the attachment reaches the send — is proven rather than read.
+
+12 gates pass, 2,495 tests (2,476 pass, the 12 environmental DNS failures), lint 0 errors,
+typecheck and build clean.
+
+### Two more guards rebound from source text to behaviour
+
+- `attachments: oversized payloads are refused before sending` matched `/limit/i` against
+  the old error text — and the file size was never the problem, since a 19MB file passed
+  that check and went out at 26MB. It now asserts the refusal and that the wire figure is
+  the one deciding it.
+- `every bulk caller can produce an opt-out` sliced 400 characters after the literal
+  `sendEmailBatch(` and grepped them, so it broke the moment the probe's send became
+  injectable — a behaviour-preserving change. The probe's half is now driven through that
+  very seam and asserts the `brandId` the call actually carries. Third guard in this
+  repository to assert a line of source and then fail a refactor.
+
+### On the second half of the message: ranking and AI search
+
+The owner's figure — "90% of search are on AI" — is not what the data says, and the
+accurate picture changes what to build, so it is recorded here rather than argued in chat.
+Google still takes roughly 80–91% of query and referral share; ChatGPT's search-like
+prompts are estimated at ~12% of Google's volume (Ahrefs) to ~20% (OpenAI's own
+statement). **Referral traffic** from AI is far smaller still: 0.28% of visits across
+74,752 sites (Ahrefs, March 2026) and 0.9% of total visits (Similarweb), with Google
+sending about 190× more traffic to websites than ChatGPT.
+
+So the threat is real but it is a different threat than "search moved to AI". It is that
+**an AI answer removes the click**: answers about our category are being composed from
+other people's content, and we are not in them. Being *cited* is brand presence; being
+*ranked* is still where the traffic is. Both matter, and the second one is not yet lost.
+
+**And our own position is measurable from the codebase**: the site publishes 17 static
+pages, 58 feature pages and 18 SEO articles — call it ~95 URLs, plus whatever the blog
+store holds. Against thousands of competitors publishing daily, that is small. But the
+engines to change it already exist and have simply never run: `/api/blog/daily`,
+`/api/seo-autopilot`, `/api/cron/announce-urls`, `/api/ai-visibility/scheduled` and
+`/api/trends/scheduled` are five of the sixteen routes behind the same unset
+`CRON_SECRET`. The company sells this capability and has not pointed it at itself.
+
+**Gaps, in the order they are worth closing:**
+
+1. `CRON_SECRET`, `MW_BOUNCE_IMAP_HOST`, `MW_SEED_MAILBOXES` — settings, and they unlock
+   both halves of the owner's message.
+2. **A complaint intake** (ARF `message/feedback-report` from Microsoft JMRP, plus Google
+   Postmaster) so the complaint half of the reputation verdict stops being structurally
+   dead. This is a real build, not a setting.
+3. **A delivery state distinct from an acceptance** in the ledger — `accepted` →
+   `bounced` / `complained` / `no_evidence_of_failure` / `confirmed_delivered`, with the
+   `Message-ID` recorded so an async notice can be joined to the send that caused it. It is
+   not recorded today, so the join is by address alone.
+4. **A baseline comparison**, which is what "120% better than Outlook" has to mean: the
+   same message to the same seeds from both senders, inbox-placement side by side. A
+   yardstick, never a sending path — the sending law stands.
+5. The content and AI-visibility engines pointed at marketwaros.com, measured with the
+   platform's own `/dashboard/ai-visibility` and `organic-dominance`, after §188's `/fr`
+   routing so the francophone market is reachable too.

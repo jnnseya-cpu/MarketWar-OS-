@@ -40,7 +40,8 @@ if (typeof window !== "undefined") {
 // message from this domain to a STRANGER. That is the number that matters for
 // cold outreach and it is the pessimistic end for an engaged list.
 
-import { sendEmailBatch } from "@/backend/email";
+import { sendEmailBatch, validateAttachments, type EmailAttachment } from "@/backend/email";
+import { wireBytesOf } from "@/shared/attachment-limits";
 import { findByToken, type ImapConfig } from "@/backend/imap";
 import { receivingProvider } from "@/backend/deliverability";
 import { placementOf, placementReport, type PlacementReport, type SeedResult } from "@/shared/placement";
@@ -112,7 +113,63 @@ export type ProbeOutcome = {
   sendNote: string;
   results: SeedResult[];
   report: PlacementReport;
+  /**
+   * WAS AN ATTACHMENT PART OF THE MESSAGE THAT WAS MEASURED?
+   *
+   * This file already states the principle it exists on: "a probe that is
+   * shaped differently from a campaign measures nothing about campaigns" — it
+   * is the reason `brandId` was added, because without it the probe went out
+   * with no `List-Unsubscribe` header while every real campaign carries one.
+   *
+   * AN ATTACHMENT IS PART OF THAT SHAPE, and it changes placement more than
+   * most headers do: it moves the message into `multipart/mixed`, it multiplies
+   * the size, and a share of receivers scan or refuse it. So a placement figure
+   * measured on a plain message is not a figure about a campaign that carries a
+   * brochure, and this field is what stops the two being read as one number.
+   */
+  measuredWithAttachment: boolean;
+  /** The size of the measured message on the wire, so two reports are comparable. */
+  wireBytes: number;
+  /** Said plainly when the figure does not describe the message a customer sends. */
+  shapeNote: string;
 };
+
+/**
+ * WHAT THIS REPORT MEASURED — as a pure function, so it can be driven directly.
+ *
+ * Four return sites in `runPlacementProbe` need the same three fields, and a
+ * mutation sweep made the reason to extract them concrete: the final return is
+ * the only one where `measuredWithAttachment` can be true, and it is reachable
+ * only on a deployment with seed mailboxes and a working relay. Hard-coding
+ * that field to `true` therefore changed nothing any test could see. One
+ * function, tested directly, is worth more than three assertions against paths
+ * the environment decides.
+ */
+export function measuredShape(input: { withAttachment: boolean; wireBytes: number; measured: boolean }): {
+  measuredWithAttachment: boolean;
+  wireBytes: number;
+  shapeNote: string;
+} {
+  const wireBytes = Math.max(0, Math.floor(input.wireBytes || 0));
+  if (!input.measured) {
+    return { measuredWithAttachment: false, wireBytes, shapeNote: "Nothing was measured, so there is no placement to describe." };
+  }
+  if (input.withAttachment) {
+    return {
+      measuredWithAttachment: true,
+      wireBytes,
+      shapeNote: `Measured WITH an attachment: ${(wireBytes / 1048576).toFixed(1)}MB on the wire. `
+        + "This figure describes a campaign carrying a file of about that size, and no other.",
+    };
+  }
+  return {
+    measuredWithAttachment: false,
+    wireBytes,
+    shapeNote: "Measured WITHOUT an attachment. If your campaigns carry files, this figure does not describe them: "
+      + "an attachment changes the MIME structure, multiplies the size, and a share of receivers scan or refuse it. "
+      + "Run a probe with a representative file to get the number that matters for those sends.",
+  };
+}
 
 /** The token that identifies one probe. Readable, so it can be found by hand too. */
 export const probeToken = (now = Date.now()): string => `MWP-${now.toString(36).toUpperCase()}`;
@@ -133,10 +190,32 @@ export async function runPlacementProbe(opts: {
   html?: string;
   waitMs?: number;
   now?: number;
+  /**
+   * Measure the message a customer actually sends, attachment and all.
+   *
+   * Refused before the send if it is over the wire ceiling, by the same rule
+   * every campaign goes through — a probe allowed to exceed what a campaign may
+   * send would measure a message the platform will not deliver.
+   */
+  attachment?: EmailAttachment;
+  /**
+   * INJECTABLE, so the one thing that makes this probe attachment-aware can be
+   * PROVED: that the attachment reaches the send.
+   *
+   * A mutation sweep removed the attachment from the `sendEmailBatch` call and
+   * nothing failed, because the send is only reached on a deployment with seed
+   * mailboxes — so the probe would have gone out as a plain message while
+   * reporting that it had measured one with a file. That is the worst kind of
+   * wrong: a number that describes a different message than it claims to.
+   * Feature code never passes this.
+   */
+  send?: typeof sendEmailBatch;
 } = {}): Promise<ProbeOutcome> {
   const list = seeds();
   const token = probeToken(opts.now ?? Date.now());
   const startedAt = new Date(opts.now ?? Date.now()).toISOString();
+
+  const attachments = opts.attachment ? [opts.attachment] : [];
 
   if (!list.length) {
     return {
@@ -144,6 +223,9 @@ export async function runPlacementProbe(opts: {
       sendNote: seedStatus().note,
       results: [],
       report: placementReport([]),
+      // The size IS computed even here, because it is computable without a
+      // seed — what is absent is the measurement, and the note says which.
+      ...measuredShape({ withAttachment: attachments.length > 0, wireBytes: wireBytesOf({ html: "", attachments }), measured: false }),
     };
   }
 
@@ -168,8 +250,22 @@ export async function runPlacementProbe(opts: {
   // differently from the campaigns it exists to predict, which is the §140
   // defect in this very file wearing new clothes (the reachability check that
   // measured an address Stripe never touched).
-  const sendResults = await sendEmailBatch(items, {
+  // THE SAME SIZE LAW AS A CAMPAIGN, applied before the send. A probe the
+  // platform would refuse to send as a campaign cannot tell you anything about
+  // campaigns.
+  const sizeCheck = validateAttachments(attachments, { html });
+  if (!sizeCheck.ok) {
+    return {
+      token, startedAt, sent: 0, failed: 0,
+      sendNote: `The probe was not sent: ${sizeCheck.error}`,
+      results: [], report: placementReport([]),
+      ...measuredShape({ withAttachment: attachments.length > 0, wireBytes: sizeCheck.wireBytes, measured: false }),
+    };
+  }
+
+  const sendResults = await (opts.send ?? sendEmailBatch)(items, {
     from: opts.from, campaign: "placement-probe", brandId: "placement-probe",
+    ...(attachments.length ? { attachments } : {}),
   });
   const sent = sendResults.filter((r) => r.ok).length;
   const failed = sendResults.length - sent;
@@ -181,6 +277,7 @@ export async function runPlacementProbe(opts: {
         + "Placement cannot be measured from a probe that was never delivered.",
       results: [],
       report: placementReport([]),
+      ...measuredShape({ withAttachment: attachments.length > 0, wireBytes: sizeCheck.wireBytes, measured: false }),
     };
   }
 
@@ -214,5 +311,8 @@ export async function runPlacementProbe(opts: {
     sendNote: `${sent} of ${list.length} seed(s) accepted by the relay${failed ? `, ${failed} refused` : ""}.`,
     results,
     report: placementReport(results),
+    // THE SENTENCE THAT STOPS A NUMBER BEING READ AS MORE THAN IT IS. On every
+    // report, not only when it is inconvenient.
+    ...measuredShape({ withAttachment: attachments.length > 0, wireBytes: sizeCheck.wireBytes, measured: true }),
   };
 }

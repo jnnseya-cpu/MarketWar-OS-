@@ -39,6 +39,7 @@ import { looksUnwritten } from "@/backend/email-template-writer";
 // from here, and the additive rule keeps that surface working.
 import { htmlToText, preheaderOf, textPartFrom } from "@/shared/html-text";
 export { htmlToText, preheaderOf };
+import { decodedBytes, sizeVerdict, wireBytesOf } from "@/shared/attachment-limits";
 import { registrableDomain } from "@/shared/mail-host";
 
 export type PreviewSource = "written" | "ai" | "template";
@@ -107,6 +108,18 @@ export function previewChecks(input: {
   fromEmail?: string;
   /** The tracking host every link is rewritten through. */
   trackingBase?: string;
+  /**
+   * The attachments the send will carry, and who the recipients are with.
+   *
+   * THE CHECK THAT WAS MISSING ENTIRELY. Every other way a campaign goes out
+   * wrong is checked here, and size — the one failure mode that refuses the
+   * whole message at the receiver rather than degrading it — was not checked at
+   * all, because the cap that was supposed to catch it measured the file on
+   * disk instead of the message on the wire and was wrong by a third.
+   */
+  attachments?: readonly { filename: string; contentBase64: string; contentType?: string }[];
+  /** Recipient counts by receiving provider, so the warning can name a share. */
+  recipientsByProvider?: Readonly<Record<string, number>>;
 }): PreviewCheck[] {
   const checks: PreviewCheck[] = [];
   const add = (level: PreviewCheck["level"], where: PreviewCheck["where"], message: string) =>
@@ -269,6 +282,24 @@ export function previewChecks(input: {
 
   // The grammar problems that are legal but read badly on a real list.
   for (const w of tokenWarnings(`${input.subject} ${input.html}`)) add("warning", "body", w);
+
+  // ───────────────────────────────────────────────────────── size on the wire
+  //
+  // A blocker when the platform will not send it at all, a warning when a share
+  // of the list will refuse it. Both quote the file size AND the wire size,
+  // because a message that reports one number and sends another is how an owner
+  // stops believing their own platform.
+  if (input.attachments && input.attachments.length > 0) {
+    const fileBytes = input.attachments.reduce((n, a) => n + decodedBytes(a.contentBase64), 0);
+    const wireBytes = wireBytesOf({ html: input.html, attachments: input.attachments });
+    const verdict = sizeVerdict({
+      wireBytes,
+      fileBytes,
+      ...(input.recipientsByProvider ? { recipientsByProvider: input.recipientsByProvider } : {}),
+    });
+    if (verdict.level === "refuse") add("blocker", "body", verdict.note);
+    else if (verdict.level === "warn") add("warning", "body", verdict.note);
+  }
 
   return checks;
 }

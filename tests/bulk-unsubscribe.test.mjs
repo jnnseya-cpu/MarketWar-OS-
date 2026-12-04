@@ -64,13 +64,45 @@ test("every bulk caller can produce an opt-out", () => {
   for (const f of [
     "src/app/api/review-requests/route.ts",
     "src/app/api/email/route.ts",
-    "src/backend/placement-probe.ts",
   ]) {
     const code = codeOf(readFileSync(f, "utf8"));
     const call = code.slice(code.indexOf("sendEmailBatch("), code.indexOf("sendEmailBatch(") + 400);
     assert.ok(/brandId/.test(call) || /listUnsubscribe/.test(call),
       `${f} sends bulk with neither a brandId to derive a link from nor a link of its own`);
   }
+});
+
+test("the probe's own send carries an opt-out — driven, not read", async () => {
+  // THE PROBE MOVED OUT OF THE LOOP ABOVE, and not to weaken the check. That
+  // loop slices 400 characters after the literal `sendEmailBatch(` and greps
+  // them, so it broke the day the probe's send became injectable
+  // (`(opts.send ?? sendEmailBatch)(...)`) — a behaviour-preserving change that
+  // left the source text without that exact substring. The third guard in this
+  // repository to assert a line of source and then fail a refactor.
+  //
+  // The seam the refactor added is the better instrument: the call itself is
+  // captured and the brandId it carries is asserted.
+  const probe = await import("../src/backend/placement-probe.ts");
+  const saved = process.env.MW_SEED_MAILBOXES;
+  process.env.MW_SEED_MAILBOXES = JSON.stringify([
+    { address: "seed@example.com", host: "imap.example.com", port: 993, user: "seed@example.com", pass: "x" },
+  ]);
+  let sawBrandId;
+  try {
+    await probe.runPlacementProbe({
+      now: 1764000000000,
+      waitMs: 0,
+      send: async (items, common) => {
+        sawBrandId = common?.brandId;
+        return items.map(() => ({ ok: false, detail: "refused by the test" }));
+      },
+    });
+  } finally {
+    if (saved === undefined) delete process.env.MW_SEED_MAILBOXES;
+    else process.env.MW_SEED_MAILBOXES = saved;
+  }
+  assert.equal(sawBrandId, "placement-probe",
+    "without a brandId the mailer cannot derive the one-click unsubscribe link a real campaign carries");
 });
 
 test("the placement probe is shaped like the campaigns it predicts", () => {
