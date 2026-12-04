@@ -3,6 +3,8 @@ if (typeof window !== "undefined") {
   throw new Error("MarketWar OS layer violation: a backend module was imported in the browser");
 }
 
+import { API_PACKAGE_GBP, WHITE_LABEL_GBP } from "@/shared/plan-claims";
+
 // MarketWar OS — Subscription, ACU & Commercial Profitability engine.
 //
 // Separates PLATFORM ACCESS (predictable subscription) from AI CONSUMPTION
@@ -155,9 +157,21 @@ export const ADDONS = {
   userPerMonthGbp: { starter: 5, growth: 8, scale: 12, business: 15 },
   socialPerMonthGbp: { starter: 2, growth: 2, scale: 1.5, business: 1 },
   storageGbp: { "100gb": 10, "500gb": 35, "1tb": 60, "5tb": 250 },
-  whiteLabelGbp: { scale: 99, business: 149, enterprise: 0 },
-  apiPackageGbp: { growth: 49, scale: 99, business: 0 },
+  // ONE TABLE, held in shared so the public pages can derive their wording
+  // from the very numbers that bill. See `shared/plan-claims.ts`.
+  whiteLabelGbp: WHITE_LABEL_GBP,
+  apiPackageGbp: API_PACKAGE_GBP,
 } as const;
+
+// The public claims and the add-on prices now live in `shared/plan-claims.ts`
+// so a client page can read them. Re-exported here because this module is where
+// every existing caller looks for them, and nothing delivered gets moved out
+// from under its importers.
+export {
+  addonClaim, planClaims, PLAN_HIGHLIGHTS,
+  WHITE_LABEL_GBP, API_PACKAGE_GBP,
+  type AddonId,
+} from "@/shared/plan-claims";
 
 // ---------------------------------------------------------------------------
 // Margin governance — bands on the AI GROSS MARGIN (not markup).

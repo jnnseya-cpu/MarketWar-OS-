@@ -31,7 +31,7 @@ import { SERIES } from "@/shared/palette";
 import { AGENT_LIST } from "@/shared/agents";
 // The operating targets are READ FROM THE RULES, never typed beside them.
 import { DEFAULT_GUARDRAILS, MIN_SPEND_TO_JUDGE_GBP, MIN_CONVERSIONS_TO_JUDGE_CPA } from "@/backend/paid-guardrails";
-import { MARKUP_FLOOR, PLANS as PLAN_ENGINE, planEconomics } from "@/backend/subscription";
+import { MARKUP_FLOOR, PLANS as PLAN_ENGINE, planClaims, planEconomics } from "@/backend/subscription";
 import { FREE_SIGNUP_ACUS } from "@/backend/wallet";
 import { ARMY, DIVISIONS } from "@/shared/warlord-roster";
 import { INCLUDED_TOOLS, includedSummary } from "@/shared/included-tools";
@@ -166,15 +166,22 @@ const limitsOf = (id: string) => {
 const priceOf = (id: string) => money(PLAN_ENGINE.find((x) => x.id === id)!.monthlyGbp);
 const acusOf = (id: string) => `${planEconomics(PLAN_ENGINE.find((x) => x.id === id)!).monthlyAcus.toLocaleString("en-GB")} AI credits/mo`;
 
+// THE PRICING CARDS, FROM ONE SOURCE.
+//
+// The feature lines used to be written out here and written out AGAIN on
+// /choose-plan, so the two pages had drifted — and one of them published
+// "White-label included" for Business while the add-on table charges £149/mo
+// for it. `planClaims()` derives the add-on sentences from the same table that
+// bills, so the word "included" can only appear where the price is zero.
 const PLANS = [
-  { name: "Free", price: priceOf("free"), period: "", desc: "Diagnose + try the whole OS.", features: [limitsOf("free"), `${FREE_SIGNUP_ACUS} AI credits to start`, "Every module + AI agent to explore", "Business DNA + Marketing Audit", "1 campaign + 1 landing page"], cta: "Start free", href: "/signup", featured: false },
-  { name: "Starter", price: priceOf("starter"), period: "/mo", desc: "Your first real campaigns.", features: [limitsOf("starter"), acusOf("starter"), "First-Customer sprint to real sales", "Email from your own domain", "WhatsApp funnel + on-brand content"], cta: "Start", href: "/signup", featured: false },
-  { name: "Growth", price: priceOf("growth"), period: "/mo", desc: "The full acquisition machine.", features: [limitsOf("growth"), acusOf("growth"), `Full ${AGENT_LIST.length}-agent AI workforce`, "Search Dominance + SEO workbench", "Competitor intel + lead recovery", "Revenue Autopilot + own email sending"], cta: "Start 14-day trial", href: "/signup", featured: true },
-  { name: "Scale", price: priceOf("scale"), period: "/mo", desc: "Multi-brand operators.", features: [limitsOf("scale"), acusOf("scale"), "Approvals + collaboration workflow", "Per-brand wallets + white-label", "OMNIRANK + dedicated sending domains"], cta: "Choose Scale", href: "/signup", featured: false },
-  { name: "Business", price: priceOf("business"), period: "/mo", desc: "Agencies + franchises.", features: [limitsOf("business"), acusOf("business"), "White-label included", "ROI + revenue-attribution ledger", "Priority support"], cta: "Choose Business", href: "/signup", featured: false },
-  { name: "Enterprise", price: priceOf("enterprise"), period: "/mo", desc: "Large multi-location.", features: [limitsOf("enterprise"), acusOf("enterprise"), "Unlimited campaigns", "Controlled wallets + org hierarchy", "API access + SSO", "Onboarding + training"], cta: "Talk to us", href: "/contact", featured: false },
-  { name: "Corporate", price: priceOf("corporate"), period: "/mo", desc: "Networks + resellers.", features: [limitsOf("corporate"), acusOf("corporate"), "Unlimited campaigns", "Full controlled-wallet governance", "Dedicated onboarding + throughput"], cta: "Talk to us", href: "/contact", featured: false },
-  { name: "Global", price: priceOf("global"), period: "/mo", desc: "Custom at any scale.", features: [limitsOf("global"), acusOf("global"), "Unlimited campaigns", "Dedicated infrastructure", "White-glove implementation + SLAs"], cta: "Talk to us", href: "/contact", featured: false },
+  { name: "Free", price: priceOf("free"), period: "", desc: "Diagnose + try the whole OS.", features: [limitsOf("free"), `${FREE_SIGNUP_ACUS} AI credits to start`, ...planClaims("free")], cta: "Start free", href: "/signup", featured: false },
+  { name: "Starter", price: priceOf("starter"), period: "/mo", desc: "Your first real campaigns.", features: [limitsOf("starter"), acusOf("starter"), ...planClaims("starter")], cta: "Start free", href: "/signup", featured: false },
+  { name: "Growth", price: priceOf("growth"), period: "/mo", desc: "The full acquisition machine.", features: [limitsOf("growth"), acusOf("growth"), ...planClaims("growth")], cta: "Start free", href: "/signup", featured: true },
+  { name: "Scale", price: priceOf("scale"), period: "/mo", desc: "Multi-brand operators.", features: [limitsOf("scale"), acusOf("scale"), ...planClaims("scale")], cta: "Start free", href: "/signup", featured: false },
+  { name: "Business", price: priceOf("business"), period: "/mo", desc: "Agencies + franchises.", features: [limitsOf("business"), acusOf("business"), ...planClaims("business")], cta: "Talk to us", href: "/contact", featured: false },
+  { name: "Enterprise", price: priceOf("enterprise"), period: "/mo", desc: "Large multi-location.", features: [limitsOf("enterprise"), acusOf("enterprise"), "Unlimited campaigns", ...planClaims("enterprise")], cta: "Talk to us", href: "/contact", featured: false },
+  { name: "Corporate", price: priceOf("corporate"), period: "/mo", desc: "Networks + resellers.", features: [limitsOf("corporate"), acusOf("corporate"), "Unlimited campaigns", ...planClaims("corporate")], cta: "Talk to us", href: "/contact", featured: false },
+  { name: "Global", price: priceOf("global"), period: "/mo", desc: "Custom at any scale.", features: [limitsOf("global"), acusOf("global"), "Unlimited campaigns", ...planClaims("global")], cta: "Talk to us", href: "/contact", featured: false },
 ];
 
 

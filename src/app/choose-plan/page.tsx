@@ -5,6 +5,8 @@
 // a demo confirmation. Reads the real plans from /api/subscription.
 
 import { useEffect, useState } from "react";
+import { planClaims } from "@/shared/plan-claims";
+
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Check, Loader2, Cpu } from "lucide-react";
@@ -30,16 +32,13 @@ const BLURB: Record<string, string> = {
 };
 
 // Concise "what you can do" bullets per plan (real features + caps only).
-const HIGHLIGHTS: Record<string, string[]> = {
-  free: ["Every module + AI agent to explore", "Business DNA + marketing audit", "1 campaign + 1 landing page", "Real output before you pay"],
-  starter: ["First-Customer sprint to real sales", "Email from your own domain", "WhatsApp funnel + on-brand content", "3 social accounts · 5 campaigns"],
-  growth: [`Full ${AGENT_LIST.length}-agent AI workforce`, "SEO + Search-Dominance workbench", "Competitor intel + lead recovery", "Publish to 10 socials · 20 campaigns", "Optional API package"],
-  scale: ["Approvals + collaboration workflow", "Per-brand wallets + budget control", "White-label option", "Autonomy dial · 30 socials · 100 campaigns"],
-  business: ["White-label included", "Priority support", "ROI + revenue-attribution ledger", "100 socials · 500 campaigns"],
-  enterprise: ["Unlimited campaigns", "Controlled wallets + org hierarchy", "White-label + priority support", "Onboarding, training + integrations"],
-  corporate: ["Enterprise power at group scale", "Full controlled-wallet governance", "Dedicated onboarding", "1,000 socials · unlimited campaigns"],
-  global: ["Dedicated infrastructure", "White-glove implementation", "Embedded specialists + bespoke SLAs", "Custom brands, users + channels"],
-};
+// ONE SOURCE, shared with the landing page. This file used to keep its own
+// list, which is how the two pages came to promise different things for the
+// same price — and how "White-label included" was published for a plan the
+// add-on table charges £149/mo.
+const HIGHLIGHTS: Record<string, string[]> = Object.fromEntries(
+  ["free", "starter", "growth", "scale", "business", "enterprise", "corporate", "global"].map((id) => [id, planClaims(id)]),
+);
 
 export default function ChoosePlanPage() {
   const router = useRouter();
