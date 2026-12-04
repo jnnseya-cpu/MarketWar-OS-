@@ -70,7 +70,7 @@ repeating the same work.
 ## Repo map
 
 - `src/` — the shipped Next.js platform (landing page, onboarding,
-  15+ dashboard modules, 19 AI agents, AI Gateway, chart kit, Firebase
+  15+ dashboard modules, 39 AI agents, AI Gateway, chart kit, Firebase
   scaffolding). Zero-config demo mode MUST always keep working.
 - `docs/PRODUCTION-ARCHITECTURE.md` — adopted stack: Hostinger (domain) →
   Cloudflare (edge) → Vercel (frontend) → Firebase (backend), Stripe, AI
