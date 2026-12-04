@@ -712,6 +712,24 @@ export async function GET(req: NextRequest) {
       // anywhere in the system. These ids are what a provider's support desk can
       // act on.
       recentSends: await recentSends(20).catch(() => []),
+      // WHAT ACTUALLY HAPPENED TO THE LAST HUNDRED MESSAGES, which is the
+      // question "sent: 2,129" was being read as an answer to. `ok: true` in
+      // the ledger means the relay TOOK THE BYTES; this breaks that into the
+      // five states it really has, and refuses to quote an arrival rate while
+      // any of them is unknown. Settled first, so a message past the
+      // confirmation window stops reading `accepted` — a change of word, which
+      // is the whole point: accepted reads as delivered and unconfirmed does
+      // not. See `shared/delivery-state.ts`.
+      delivery: await (async () => {
+        try {
+          await ledger.settleStale();
+          const rows = await ledger.recentSends(100);
+          const { arrivalReport, DELIVERY_LAW } = await import("@/shared/delivery-state");
+          return { law: DELIVERY_LAW, ...arrivalReport(rows.filter((r) => r.ok).map((r) => r.state ?? "accepted")) };
+        } catch (e) {
+          return { error: String(e instanceof Error ? e.message : e).slice(0, 200) };
+        }
+      })(),
       probe,
     } : {}),
     // ALL THREE ADDRESSES, IN ONE PLACE, resolved by the function the sender

@@ -423,7 +423,33 @@ export type SmtpExtra = {
    * already has a better hand-written text version than the HTML can yield.
    */
   text?: string;
+  /**
+   * The Message-ID to put on the wire, minted by the caller.
+   *
+   * IT USED TO BE MINTED HERE AND DISCARDED. Every message carried one and
+   * nothing wrote it down, so when a delivery notice or a feedback report came
+   * back quoting it there was nothing to join it to — the only join available
+   * was the recipient's address, which cannot tell two campaigns to the same
+   * person apart. A value that exists on one side of a boundary and never
+   * crosses it, which is this repository's recurring defect in its purest form.
+   *
+   * Absent, one is minted below exactly as before, so every existing caller is
+   * unchanged.
+   */
+  messageId?: string;
 };
+
+/**
+ * The Message-ID for one message — deterministic, given the clock.
+ *
+ * Exported and taking an explicit `now` so the CALLER can mint it, record it in
+ * the ledger, and hand the same value to the wire. Minting it inside the
+ * builder means only the wire ever knows it.
+ */
+export function messageIdFor(to: string, subject: string, fromDomain: string, now = Date.now()): string {
+  const domain = fromDomain || "marketwaros.com";
+  return `<${now.toString(36)}.${Math.abs(hashStr(to + subject)).toString(36)}@${domain}>`;
+}
 
 /**
  * THE ONLY PLACE A MESSAGE IS BUILT.
@@ -436,7 +462,7 @@ export type SmtpExtra = {
  */
 function buildWireMessage(from: string, to: string, subject: string, html: string, extra?: SmtpExtra, hostHint = ""): string {
   const domainOfFrom = angleAddr(from).split("@")[1] || hostHint || "marketwaros.com";
-  const messageId = `<${Date.now().toString(36)}.${Math.abs(hashStr(to + subject)).toString(36)}@${domainOfFrom}>`;
+  const messageId = extra?.messageId || messageIdFor(to, subject, domainOfFrom);
 
   // THE PLAIN-TEXT ALTERNATIVE, DERIVED HERE SO NO CALLER CAN FORGET IT.
   // Every message this platform sent was HTML and nothing else, which is one of
@@ -1354,9 +1380,14 @@ async function sendEmailInner(opts: {
       // at them.
       const identity = resolveSender({ from: opts.from || fromDefault(), authUser: node.user, bounce: bounceReturnPath() });
       try {
+        // MINTED HERE, so the same value goes on the wire AND into the ledger.
+        const messageId = messageIdFor(
+          verdict.email, opts.subject,
+          angleAddr(opts.from || fromDefault()).split("@")[1] || "",
+        );
         const id = await sendViaSmtp(node, opts.from || fromDefault(), verdict.email, opts.subject, opts.html, {
           replyTo: opts.replyTo, dkim: opts.dkim, listUnsubscribe: opts.listUnsubscribe,
-          bounceReturnPath: bounceReturnPath(), attachments: opts.attachments,
+          bounceReturnPath: bounceReturnPath(), attachments: opts.attachments, messageId,
           // CARRIED ACROSS THE BOUNDARY. Nine call sites were already declaring
           // whether their message is one-to-one; until now that declaration
           // reached the emergency stop and went no further.
@@ -1369,7 +1400,10 @@ async function sendEmailInner(opts: {
         // used to be discarded the moment it arrived. The two sender addresses
         // go with it, because a queue id alone cannot say WHO the relay thought
         // was sending.
-        void recordAttempt({ to: verdict.email, subject: opts.subject, providerId: id, node: node.label, ok: true, failure: "", detail: "", headerFrom: identity.headerFrom, envelopeFrom: identity.envelopeFrom, at: new Date().toISOString() });
+        // `state: "accepted"` AND NOT "sent". The relay took the bytes; nothing
+        // yet says the message arrived, and the word on the record has to be the
+        // one that is true. See `shared/delivery-state.ts`.
+        void recordAttempt({ to: verdict.email, subject: opts.subject, providerId: id, node: node.label, ok: true, failure: "", detail: "", headerFrom: identity.headerFrom, envelopeFrom: identity.envelopeFrom, messageId, state: "accepted", at: new Date().toISOString() });
         return { ok: true, mode: "live", provider: getPool().length > 1 ? `smtp:${node.label}` : "smtp", id, filteredOut: [], detail: opts.dkim ? "accepted (DKIM-signed)" : "accepted" };
       } catch (e) {
         // Capture the reason (safe — SMTP status lines carry no credentials) so a

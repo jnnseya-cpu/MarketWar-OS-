@@ -38,6 +38,8 @@ export type InboundInput = {
   headers?: Record<string, string>;
 };
 
+import { parseFeedbackReport, suppressesOnComplaint } from "@/shared/arf";
+
 export type InboundOutcome = {
   routed: "suppression" | "inbox" | "inbox (auto-reply)" | "ignored";
   why?: string;
@@ -93,6 +95,72 @@ export async function routeInbound(input: InboundInput): Promise<InboundOutcome>
     // multi-brand domain.
     || (await brandForDomain(toDomain.replace(/^[a-z0-9-]*bounce\./i, "")));
 
+  // ──────────────────────────────────────────────────────────── a complaint
+  //
+  // The most damaging signal a sending domain can collect, and until now the
+  // one the platform could not record. `recordEvent({type: "complaint"})` has
+  // always done the right thing with it — suppress globally AND per brand,
+  // because the complaint is about the shared sending IPs rather than one
+  // tenant's list — and nothing ever called it.
+  //
+  // THE RECIPIENT COMES FROM THE VERP KEY, not from the report. That is the
+  // same rule the bounce branch below follows, and here it is not a
+  // belt-and-braces preference: Microsoft's feedback loop commonly REDACTS the
+  // recipient before sending the report, so for the largest reporter the VERP
+  // key is the only way to know who complained. The report's own
+  // `Original-Rcpt-To` is used when it has one and the VERP key did not
+  // resolve.
+  if (kind === "complaint") {
+    const report = parseFeedbackReport(text || html || "");
+    let complainer = "";
+    if (verp && brandId) {
+      const { brandEvents } = await import("@/backend/email-events");
+      const { recipientFromKey } = await import("@/backend/reply-routing");
+      const sentTo = (await brandEvents(brandId).catch(() => []))
+        .filter((e) => e.type === "sent")
+        .map((e) => e.email);
+      complainer = recipientFromKey(brandId, verp.key, sentTo);
+    }
+    if (!complainer && report?.originalRcptTo) complainer = report.originalRcptTo;
+
+    if (!brandId) {
+      return { routed: "ignored", why, note: "A spam complaint arrived for a recipient no brand owns." };
+    }
+    // `not-spam` IS A CORRECTION, NOT A COMPLAINT. A provider telling us a
+    // message was wrongly filed is good news, and suppressing on it would mean
+    // the complaint pipeline removing a willing subscriber — the opposite of
+    // its job.
+    const type = report?.feedbackType ?? "other";
+    if (!suppressesOnComplaint(type)) {
+      return { routed: "ignored", why, brandId, note: `A feedback report of type "${type}" is a correction, not a complaint. Nothing was suppressed.` };
+    }
+    if (!complainer) {
+      // NOT SUPPRESSED, AND SAID SO. A complaint we cannot attribute is still a
+      // fact about the sending domain, but suppressing a guess would remove a
+      // live customer for ever. The report is filed for a person to read.
+      const msg = await saveInbound({
+        brandId, from, fromName, to, subject: subject || "Spam complaint",
+        text, html, snippet: text || "", receivedAt, auto: true,
+      }).catch(() => null);
+      return {
+        routed: "inbox", why, brandId, ...(msg ? { id: msg.id } : {}),
+        note: "A spam complaint arrived with no recoverable recipient — the reporter redacted it and the return path carried no key. Filed for a person; nothing was suppressed on a guess.",
+      };
+    }
+    const { recordEvent } = await import("@/backend/email-events");
+    try {
+      await recordEvent({ brandId, email: complainer, type: "complaint", at: receivedAt });
+    } catch { /* best-effort, exactly as the bounce path is */ }
+    // AND JOIN IT TO THE SEND. The report quotes our own Message-ID, which the
+    // ledger now records, so the row stops saying `accepted` and starts saying
+    // `complained` — the whole point of writing the id down.
+    try {
+      const { markNotice } = await import("@/backend/send-ledger");
+      await markNotice({ notice: "complaint", messageId: report?.originalMessageId, to: complainer, at: receivedAt });
+    } catch { /* the event above is the durable record */ }
+    return { routed: "suppression", why, suppressed: complainer, brandId };
+  }
+
   if (kind === "bounce") {
     // ONLY A REAL DELIVERY FAILURE MAY SUPPRESS AN ADDRESS, and only the address
     // the envelope names. The VERP recipient is a fact about the message we sent;
@@ -116,6 +184,22 @@ export async function routeInbound(input: InboundInput): Promise<InboundOutcome>
       try {
         await recordEvent({ brandId, email: failed, type: "bounce", at: receivedAt });
       } catch { /* best-effort */ }
+      // The same join for a delivery failure: the row stops reading `accepted`.
+      //
+      // NOT the notice's OWN `Message-ID`, which is the id of the bounce the
+      // reporting server just wrote and would match nothing. What identifies
+      // the message that failed is the id the notice QUOTES — `In-Reply-To` or
+      // `References` where the generator sets them, and otherwise nothing, in
+      // which case the recipient's address is the join and is declared a
+      // fallback rather than passed off as an identifier.
+      try {
+        const { markNotice } = await import("@/backend/send-ledger");
+        const quoted = String(
+          headers["In-Reply-To"] ?? headers["in-reply-to"]
+          ?? headers["References"] ?? headers["references"] ?? "",
+        ).trim().split(/\s+/)[0] || "";
+        await markNotice({ notice: "bounce", messageId: quoted, to: failed, at: receivedAt });
+      } catch { /* the event above is the durable record */ }
     }
     return { routed: "suppression", why, suppressed: failed || null, brandId };
   }

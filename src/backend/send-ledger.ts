@@ -32,6 +32,7 @@ if (typeof window !== "undefined") {
 //     would be worse than no ledger. Every write is best-effort and swallowed.
 
 import { adminDb, adminConfigured } from "@/backend/firebase-admin";
+import { DELIVERY_STATES, deliveryStateAfter, type DeliveryState, type Notice } from "@/shared/delivery-state";
 
 const useDb = () => adminConfigured && Boolean(adminDb);
 const COLLECTION = "email_sends";
@@ -62,6 +63,30 @@ export type SendAttempt = {
   headerFrom?: string;
   envelopeFrom?: string;
   at: string;
+
+  /**
+   * OUR OWN Message-ID, written down so a later notice can be JOINED to the
+   * send that caused it.
+   *
+   * It was generated on every message and discarded. A delivery notice or a
+   * feedback report quotes it, and without it the only join available was the
+   * recipient's address — which cannot tell two campaigns to the same person
+   * apart, so a bounce from March could suppress an address on April's list and
+   * nothing would know which send earned it.
+   */
+  messageId?: string;
+
+  /**
+   * WHAT HAPPENED TO IT, as distinct from whether it was accepted.
+   *
+   * `ok` above means the relay took the bytes, and that is what was being read
+   * as "delivered". This field is the honest answer: accepted / bounced /
+   * complained / unconfirmed / delivered, where `unconfirmed` means nobody
+   * knows and `delivered` needs positive evidence. See `shared/delivery-state.ts`.
+   *
+   * Optional because rows written before this existed must still read back.
+   */
+  state?: DeliveryState;
 };
 
 const mem: SendAttempt[] = [];
@@ -92,6 +117,78 @@ export async function recordAttempt(input: Omit<SendAttempt, "id">): Promise<voi
  * existed must not take this endpoint down when somebody is using it to work out
  * why their mail is missing.
  */
+/**
+ * JOIN AN ASYNCHRONOUS NOTICE TO THE SEND THAT CAUSED IT.
+ *
+ * `messageId` first, because it identifies ONE message; the recipient is the
+ * fallback and it identifies the most recent message to that person, which is
+ * right far more often than it is wrong and is said to be a fallback.
+ *
+ * Returns the row it updated, or null when the notice belongs to no send this
+ * ledger holds — which is not an error. The ledger is a bounded ring and a
+ * notice can arrive days after the row aged out; silently inventing a row for it
+ * would be worse than saying so.
+ */
+export async function markNotice(input: {
+  notice: Notice;
+  messageId?: string;
+  to?: string;
+  at?: string;
+}): Promise<SendAttempt | null> {
+  const id = String(input.messageId ?? "").trim();
+  const to = String(input.to ?? "").trim().toLowerCase();
+  const found = mem.find((r) => (id && r.messageId === id) || (!id && to && r.to.toLowerCase() === to));
+  if (!found) return null;
+
+  const acceptedAt = Date.parse(found.at);
+  const noticeAt = Date.parse(input.at || new Date().toISOString());
+  const hours = Number.isFinite(acceptedAt) && Number.isFinite(noticeAt)
+    ? Math.max(0, (noticeAt - acceptedAt) / 3_600_000)
+    : 0;
+
+  const next = deliveryStateAfter({
+    state: found.state ?? "accepted",
+    notice: input.notice,
+    hoursSinceAccepted: hours,
+  });
+  found.state = next.state;
+
+  if (useDb()) {
+    try { await adminDb!.collection(COLLECTION).doc(found.id).set({ state: next.state }, { merge: true }); }
+    catch { /* the ring holds it; a ledger must never fail a send or a notice */ }
+  }
+  return found;
+}
+
+/**
+ * Settle the rows nobody has heard anything about.
+ *
+ * After `CONFIRM_AFTER_HOURS` with no notice, `accepted` becomes `unconfirmed`
+ * — which is a change of WORD and not of fact, and the word is the point: an
+ * accepted message reads as delivered and an unconfirmed one does not.
+ */
+export async function settleStale(nowISO = new Date().toISOString()): Promise<number> {
+  const now = Date.parse(nowISO);
+  let changed = 0;
+  for (const r of mem) {
+    if (!r.ok) continue;
+    const state = r.state ?? "accepted";
+    if (state !== "accepted") continue;
+    const at = Date.parse(r.at);
+    if (!Number.isFinite(at) || !Number.isFinite(now)) continue;
+    const next = deliveryStateAfter({ state, notice: "none", hoursSinceAccepted: (now - at) / 3_600_000 });
+    if (next.state !== state) {
+      r.state = next.state;
+      changed++;
+      if (useDb()) {
+        try { await adminDb!.collection(COLLECTION).doc(r.id).set({ state: next.state }, { merge: true }); }
+        catch { /* the ring holds it */ }
+      }
+    }
+  }
+  return changed;
+}
+
 export async function recentSends(limit = 20): Promise<SendAttempt[]> {
   const n = Math.min(Math.max(1, Math.round(limit)), 100);
   try {
@@ -122,6 +219,12 @@ export function attemptFromStored(raw: unknown): SendAttempt | null {
     ok: r.ok === true,
     failure: str(r.failure),
     detail: str(r.detail),
+    ...(str(r.messageId) ? { messageId: str(r.messageId).slice(0, 200) } : {}),
+    // CHECKED AGAINST THE KNOWN STATES, never carried through on trust. This
+    // field decides whether a message counts as a failure, as arrived, or as
+    // unknown, so a stored value of "delivered" that nothing witnessed would
+    // put an invented arrival into the one report that exists to refuse them.
+    ...((DELIVERY_STATES as readonly string[]).includes(str(r.state)) ? { state: str(r.state) as DeliveryState } : {}),
   };
 }
 
