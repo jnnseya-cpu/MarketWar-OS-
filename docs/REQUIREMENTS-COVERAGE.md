@@ -14476,3 +14476,106 @@ errors, typecheck and build clean.
   ARF-based loops are what this covers.
 - **An arrival rate still cannot be computed**, by design, until seed mailboxes
   exist. The report says so in the same sentence as the number it will not quote.
+
+## 63. The pricing page that promised a paid add-on for free (§192, 2026-12-04)
+
+**Owner: "Make sure all punchy and PERSUASIVE public information in the platform is
+up to date."**
+
+An audit of every public surface — landing page, `/choose-plan`, `/features`,
+`/how-it-works`, `/about`, `/developers`, `/industries`, the FAQ, the 58 feature pages
+and the 18 SEO articles. The good news first, because it is most of the finding: **the
+copy's discipline is intact.** It refuses guarantees by design (*"Nobody can guarantee
+an assistant will name you, and anybody selling that guarantee is selling something
+that does not exist"*), labels every projection an estimate, and nowhere promises inbox
+delivery — which matters a great deal after §190 and §191 established that arrival is
+unmeasured. Prices and limits are computed from `PLANS`; the agent count is
+interpolated; the four "ten agents" mentions are illustrative hypotheticals about
+provenance laundering, not a count; the two "2024" references are the UK DMCC Act 2024,
+a statute, correctly cited; and the hard figures in `/features` — **6 models across 3
+providers with 5 routing modes** — match `MODEL_REGISTRY` exactly.
+
+### What was wrong, and it was on the two most-read pages on the site
+
+The landing page and `/choose-plan` each kept **their own hand-written list of selling
+points for the same eight plans.** They had drifted, and one of the places they had
+drifted to was false.
+
+1. **Both published "White-label included" for the Business plan**, while
+   `ADDONS.whiteLabelGbp.business` is **149**. A customer reads "included", buys at
+   £399/month, and is then charged £149/month for the thing they were promised. That is
+   not a stale adjective on a marketing page; it is a **mis-sold feature on a pricing
+   page**, published twice.
+2. **The landing page sold "API access + SSO" on Enterprise.** There is no SAML, no
+   OIDC, no enterprise single sign-on anywhere in this codebase. Email-and-password and
+   Google sign-in exist, and neither is what an enterprise buyer means by SSO — it is
+   precisely the claim that gets tested in procurement.
+3. **The Business plan genuinely includes the API package** (`apiPackageGbp.business`
+   is `0`) **and no page said so.** The same drift that over-promises in one row
+   under-sells in another, and the second costs money just as quietly as the first.
+
+### The fix: the word comes from the number
+
+`src/shared/plan-claims.ts` holds one list of selling points and derives every add-on
+sentence from the add-on table itself:
+
+- a price of **0** is the only thing that may be called **"included"**;
+- any other price is named as an add-on **with its figure** — "White-label — £149/mo
+  add-on" — because a buyer comparing plans is entitled to know which words cost extra;
+- a plan with no entry gets **no sentence at all**, rather than a guess.
+
+So the copy cannot claim an inclusion the billing code does not grant, because the
+claim is computed from the same table that charges. Both pricing pages read it.
+
+**The layer gate caught the first attempt and was right to.** The claims were put in
+`backend/subscription.ts`, next to the prices — and `/choose-plan` is a **client
+component**, which may not import backend code without dragging server modules toward
+the browser bundle. The prices are pure data with no server dependency, so
+`WHITE_LABEL_GBP` and `API_PACKAGE_GBP` now live in `shared/`, `ADDONS` references them
+rather than copying them, and the engine re-exports the claims so no existing importer
+moved out from under its callers. One table, two layers, nothing duplicated.
+
+### And one downgrade I nearly shipped
+
+Merging the two lists **silently dropped the agent-workforce line from
+`/choose-plan`** — a persuasive claim removed from a public page, which is a downgrade
+whether or not anybody meant it. A test caught it. The count now lives in the shared
+source, interpolated from `AGENT_LIST.length`, so both pages carry it and neither can
+hard-code a stale number.
+
+### Verified
+
+**10 tests, 9 of 9 mutants killed.** The tests drive the published claim rather than
+reading the page: only a zero price may say "included", driven over the whole table so
+it holds when a price changes; the exact false claim cannot return; no plan's claims
+mention SSO; the engine's re-export and the shared source must answer identically; and
+a client page must not import backend to get its copy.
+
+One mutant is **equivalent rather than killed** and is recorded as such: removing the
+`Object.hasOwn` guard from `addonClaim` changes nothing, because a missing key yields
+`NaN` and the `Number.isFinite` check already rejects it. The guard stays as defence in
+depth; claiming 10 of 10 would have been the dishonest number.
+
+12 gates pass, 2,520 tests (2,501 pass, the 12 environmental DNS failures), lint 0
+errors, typecheck and build clean.
+
+**The instrument was wrong a fifth time, in the same direction.** The SSO test failed
+because it found "White-label included" inside **the comment explaining why
+"White-label included" must never be published.** Three assertions in §187 passed
+against attributes that existed only in their own comments; §190's control measured the
+nav it was written to exclude. The tests now strip comments before scanning, because a
+comment renders nothing.
+
+### Left for the owner to decide, and it is the one thing I would not change alone
+
+**The API package is priced — £49/mo on Growth, £99/mo on Scale, included on Business —
+and there is no public API documented anywhere.** `/developers` describes internal
+architecture (ModelGate, request ids, idempotency keys, ACU reservation): credible
+engineering, not customer endpoints, auth, or an SDK. There is no `/api/v1`, and no
+customer-facing API keys.
+
+So the platform is selling, on its pricing page, a product whose documentation does not
+exist. Three honest resolutions, and the choice is commercial rather than technical:
+build and document it, remove the price until it exists, or rename it to what a buyer
+actually gets today. The claim is left exactly as it was pending that decision, because
+removing a priced line item is a revenue decision and not a copy edit.
