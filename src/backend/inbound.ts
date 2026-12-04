@@ -13,6 +13,7 @@ if (typeof window !== "undefined") {
 // filtered out upstream (they feed the suppression ledger instead).
 
 import { createHash } from "crypto";
+import { isFeedbackReport } from "@/shared/arf";
 import { adminDb, adminConfigured } from "@/backend/firebase-admin";
 
 export type InboundMessage = {
@@ -145,7 +146,7 @@ export async function unreadCount(brandId: string): Promise<number> {
  *
  * Only a real delivery-status notification may suppress an address.
  */
-export type InboundKind = "bounce" | "auto-reply" | "human";
+export type InboundKind = "complaint" | "bounce" | "auto-reply" | "human";
 
 const DAEMON = /mailer-daemon|postmaster|daemon@/i;
 const NOREPLY = /no-?reply|do-?not-?reply/i;
@@ -168,6 +169,25 @@ export function classifyInbound(
   const t = (to || "").toLowerCase();
   const s = (subject || "").toLowerCase();
   const h = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v || "").toLowerCase()]));
+
+  // A COMPLAINT IS READ BEFORE EVERYTHING ELSE, and the reason is the same one
+  // written below about delivery notices, one level further in.
+  //
+  // A feedback report (RFC 5965) comes from the receiving provider's own mail
+  // system and is auto-submitted, so every branch under this one claimed it
+  // first — it was filed as a BOUNCE when the sender looked like a daemon,
+  // which records the wrong event and leaves the complaint rate at a
+  // structural zero, or as an AUTO-REPLY when it did not, which suppresses
+  // nothing at all. Somebody pressed "this is junk", their provider told us,
+  // and it was filed next to "I am on holiday until Monday".
+  //
+  // The marker is STRUCTURAL — `multipart/report; report-type=feedback-report`
+  // — so this branch cannot be reached by prose, and `isFeedbackReport` reads
+  // nothing else. A complaint is the most damaging signal a sending domain can
+  // collect and the most expensive one to misfile, in both directions.
+  if (isFeedbackReport(headers)) {
+    return { kind: "complaint", why: "it is an RFC 5965 feedback report: somebody reported this mail as spam" };
+  }
 
   // WHO SENT IT IS THE STRONGEST SIGNAL, AND IT MUST BE READ FIRST.
   //

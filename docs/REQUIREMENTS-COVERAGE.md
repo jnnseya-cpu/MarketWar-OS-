@@ -14338,3 +14338,141 @@ engines to change it already exist and have simply never run: `/api/blog/daily`,
 5. The content and AI-visibility engines pointed at marketwaros.com, measured with the
    platform's own `/dashboard/ai-visibility` and `organic-dominance`, after §188's `/fr`
    routing so the francophone market is reachable too.
+
+## 62. The complaint nobody could record, and the word "sent" that was not true (§191, 2026-12-04)
+
+**Owner's choice after §190: complaint intake plus delivery evidence.**
+
+Two defects with one cause: the platform could not tell the difference between what
+it had been **told** about a message and what it had **assumed**.
+
+### 1. A complaint could never be recorded
+
+`recordEvent({type: "complaint"})` has always done the right thing — suppress the
+address **globally and per brand**, because a complaint is about the shared sending
+IPs rather than one tenant's list — and `deliverability.ts` has carried
+`COMPLAINT_HALT_PCT = 0.3`, a threshold ten times stricter than the bounce one,
+correctly, because a complaint is the most damaging signal a sending domain can
+collect.
+
+**Nothing in the codebase ever called it.** The complaint rate was not low; it was
+structurally zero, and a platform reporting a healthy complaint rate it is
+incapable of measuring is worse than one reporting nothing, because the first is
+read as evidence.
+
+And the classifier made it worse in two directions. A feedback report arrives from
+the receiving provider's own mail system carrying `Auto-Submitted: auto-generated`,
+so `classifyInbound` filed it as:
+
+- a **bounce**, when the sender looked like a daemon — which suppresses the address
+  (right) but records the wrong event, inflating the bounce rate while the
+  complaint rate stays at zero; or
+- an **auto-reply**, when it did not — filed to the Inbox, **suppressing nothing at
+  all.** Somebody pressed "this is junk", their provider told us so, and it was
+  filed next to "I am on holiday until Monday".
+
+**`src/shared/arf.ts`** reads RFC 5965 feedback reports, and three decisions carry
+the weight:
+
+- **Recognition is structural**: `Content-Type: multipart/report;
+  report-type=feedback-report`. Never prose — the human-readable part says
+  different things at every provider, and matching on words would suppress live
+  customers when it is wrong. Both halves of the marker are required, because
+  `multipart/report` alone is a *delivery-status* notification and reading one as a
+  complaint would move every bounce into the stricter threshold and halt sending.
+- **The recipient comes from the VERP key we minted**, not from the report's claim.
+  This is not belt-and-braces: **Microsoft commonly redacts the recipient** before
+  sending the report, so for the largest reporter the VERP key is the *only* path.
+  A report with no recoverable recipient is filed for a person and suppresses
+  nothing — a guess here removes a paying customer for ever.
+- **`not-spam` is a correction, not a complaint.** A provider saying a message was
+  wrongly filed is good news, and suppressing on it would mean the complaint
+  pipeline removing a willing subscriber.
+
+`classifyInbound` gained a `complaint` kind, read **before every branch that used
+to claim it** — the same correction, one level further out, as the comment already
+in that function about delivery notices being auto-submitted.
+
+### 2. "Sent" meant "the relay took the bytes"
+
+`ok: true` in the send ledger means a 250 at the end of an SMTP conversation. It
+was read as *delivered* by everyone, including whoever wrote it. "Sent 2,129" was
+an acceptance count presented as a delivery count, and between those two facts sit
+the receiver's filtering, a junk placement, and a silent drop with no notice of any
+kind — Microsoft being the most frequent silent-dropper of the three.
+
+**`src/shared/delivery-state.ts`** replaces one boolean with five states, and the
+one that matters most is `unconfirmed`: accepted, no failure notice, nothing
+confirming arrival either. **The temptation is to call that delivered — every ESP
+does, and it is why their delivery rates read 99%.** It is the absence of bad news.
+
+- `delivered` requires **positive evidence**, and this platform has exactly one
+  source of it: a seed mailbox we own, read back over IMAP.
+- `CONFIRM_AFTER_HOURS = 72`, not 24, because a receiver may defer and retry for
+  days; settling early is the measurement lying in the direction that flatters us.
+- Terminal states are terminal: a bounce never becomes a delivery by waiting, and
+  a delivery never decays into an unknown. **A complaint outranks a bounce** —
+  both can arrive for one message, and the complaint is the fact that decides what
+  to do about the sending domain.
+- `arrivalReport()` computes the **failure** rate, which is measured, and returns
+  `null` for the arrival rate while any outcome is unknown, naming the share that
+  is unknown and the two settings that would make it answerable. The §135
+  precedent: a report with anything missing does not quote a rate.
+
+### And the Message-ID finally crosses the boundary
+
+Every message carried one, generated inside the builder and **discarded**. So when
+a delivery notice or a feedback report came back quoting it, the only join available
+was the recipient's address — which cannot tell two campaigns to the same person
+apart, so a complaint about January's campaign would be recorded against March's.
+This repository's recurring defect in its purest form.
+
+`messageIdFor()` is now exported and takes an explicit clock, so the **caller**
+mints it, writes it to the ledger and hands the same value to the wire.
+`markNotice()` joins an incoming notice to the send by that id, with the address as
+a **declared fallback**, and both the bounce and complaint branches call it — so a
+row stops reading `accepted` and starts reading `bounced` or `complained`. The
+bounce branch joins on the id the notice **quotes** (`In-Reply-To`/`References`),
+never the notice's own `Message-ID`, which is the id of the bounce the reporting
+server just wrote and would match nothing.
+
+`settleStale()` turns `accepted` into `unconfirmed` past the window — a change of
+word and not of fact, and the word is the point. `/api/health/email` now reports
+all five states plus the law, so what an operator reads is what is known.
+
+### Verified
+
+**15 tests, 21 of 21 mutants killed.** The fixtures are shaped like the reports
+providers actually send, including the redacted Microsoft case. Two of the tests had
+to be strengthened after the sweep survived them, and both weaknesses were the same
+kind — a fixture too weak for the real attack:
+
+- scanning **every** header for the marker survived, because "this is an abuse
+  report" does not contain the marker. The real attack is a header that quotes the
+  marker verbatim, which would let a customer suppress their own address by quoting
+  a specification.
+- preferring the **address** over the quoted id survived, because the test only ever
+  passed an id. The real caller passes both, and with the address preferred a
+  complaint about one campaign lands on another.
+
+A real defect in the parser was also caught by its own test: RFC 2045 permits a
+quoted parameter value and providers do quote this one —
+`report-type="feedback-report"` — so matching only the bare form meant a quoted
+report fell through to the branches below it and was filed as a bounce or an
+auto-reply. The exact failure the module exists to end, reintroduced by the module.
+
+12 gates pass, 2,510 tests (2,491 pass, the 12 environmental DNS failures), lint 0
+errors, typecheck and build clean.
+
+### What this does NOT do
+
+- **It changes nothing until `CRON_SECRET` is set.** The complaint intake runs off
+  the same `collectBounces` sweep as bounces, behind the same scheduler secret —
+  which is §190's finding and still the first thing to fix. The code is ready and
+  dark.
+- **Google Postmaster is a separate path.** `postmaster.ts` reads reputation and
+  complaint figures from Google's own tooling; it is not wired to produce
+  `complaint` events and nothing here changed that. Microsoft's JMRP and the other
+  ARF-based loops are what this covers.
+- **An arrival rate still cannot be computed**, by design, until seed mailboxes
+  exist. The report says so in the same sentence as the number it will not quote.
