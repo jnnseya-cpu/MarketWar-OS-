@@ -71,8 +71,10 @@ test("every plan on the price list has public claims, and nothing is a placehold
 test("ONLY a price of zero may be called included", () => {
   // The invariant, driven over the whole add-on table rather than asserted
   // about today's values — so it holds when a price changes.
+  let checked = 0;
   for (const [addon, table] of [["whiteLabel", sub.ADDONS.whiteLabelGbp], ["apiPackage", sub.ADDONS.apiPackageGbp]]) {
     for (const [planId, price] of Object.entries(table)) {
+      checked++;
       const claim = sub.addonClaim(addon, planId);
       assert.ok(claim, `${addon} on ${planId} is priced and must produce a claim`);
       if (price === 0) {
@@ -84,10 +86,42 @@ test("ONLY a price of zero may be called included", () => {
       }
     }
   }
+  // NOT VACUOUS. One of the two tables is deliberately empty now, so without
+  // this the loop above could pass having asserted nothing at all — which is
+  // the failure mode this repository keeps finding in its own instruments.
+  assert.ok(checked >= 3, `the invariant was checked against only ${checked} priced row(s)`);
+
   // A plan with no entry gets no sentence at all, rather than a guess.
   assert.equal(sub.addonClaim("whiteLabel", "free"), "");
   assert.equal(sub.addonClaim("apiPackage", "free"), "");
   assert.equal(sub.addonClaim("whiteLabel", "not_a_plan"), "");
+});
+
+test("the API package is NOT SOLD, because no public API is documented", () => {
+  // Owner's decision (2026-12-04): it was priced at £49/mo on Growth, £99/mo on
+  // Scale and included on Business, and `/developers` documents internal
+  // architecture rather than customer endpoints — no `/api/v1`, no customer API
+  // keys, no SDK. The price is withdrawn until the product exists.
+  assert.deepEqual(claims.API_PACKAGE_GBP, {}, "a price here publishes the claim again");
+  assert.deepEqual(sub.ADDONS.apiPackageGbp, {}, "and the engine must publish the same empty table");
+
+  // Not a single plan may advertise it, derived or written.
+  for (const id of PLAN_IDS) {
+    for (const c of sub.planClaims(id)) {
+      assert.doesNotMatch(c, /API package|API access|\bAPI\b/i, `${id} still sells an API: "${c}"`);
+    }
+  }
+  // And no pricing page may say it either.
+  for (const page of ["src/app/page.tsx", "src/app/choose-plan/page.tsx"]) {
+    assert.doesNotMatch(rendered(page), /API package|Optional API|API access \+ SSO/i, page);
+  }
+
+  // THE MECHANISM IS STILL INTACT — putting a price back publishes the claim,
+  // in one line, with the wording still derived from the number. Proven on the
+  // add-on that IS sold, which runs the identical code path.
+  assert.equal(sub.addonClaim("apiPackage", "growth"), "", "no price, no claim");
+  assert.equal(sub.addonClaim("whiteLabel", "scale"), "White-label — £99/mo add-on");
+  assert.equal(sub.addonClaim("whiteLabel", "enterprise"), "White-label included");
 });
 
 test("the exact false claim that was published cannot come back", () => {
@@ -95,11 +129,33 @@ test("the exact false claim that was published cannot come back", () => {
   const business = sub.planClaims("business");
   assert.ok(!business.includes("White-label included"), `Business still claims inclusion: ${business.join(" | ")}`);
   assert.ok(business.some((c) => /White-label — £149\/mo add-on/.test(c)), business.join(" | "));
-  // And the inclusion it DOES have, which nothing used to mention.
-  assert.ok(business.includes("API package included"), business.join(" | "));
+  // The API inclusion it briefly carried is gone with the price: the product
+  // it named does not exist, and an inclusion of nothing is still a claim.
+  assert.ok(!business.some((c) => /API/i.test(c)), business.join(" | "));
 
   // Enterprise is where white-label really is included (£0).
   assert.ok(sub.planClaims("enterprise").includes("White-label included"));
+});
+
+test("no claim names a service the platform has not got", () => {
+  // Written after inventing one. Removing the API line left the enterprise card
+  // with two claims, and the first replacement reached for was "Named account
+  // team + quarterly reviews" — a service promise with nothing behind it in the
+  // code or in any contract. Two true claims beat three with a guess in them.
+  const INVENTED = [
+    /named account (team|manager)/i, /quarterly (business )?review/i,
+    /\b24\/7\b/i, /dedicated (success|account) manager/i,
+    /money.back/i, /\bSLA\b/i, /phone support/i, /uptime/i,
+  ];
+  for (const id of PLAN_IDS) {
+    for (const c of sub.planClaims(id)) {
+      for (const bad of INVENTED) {
+        // `global` is a bespoke contract and may legitimately name SLAs.
+        if (id === "global") continue;
+        assert.doesNotMatch(c, bad, `${id}: "${c}" promises a service nothing backs`);
+      }
+    }
+  }
 });
 
 test("nothing public sells SSO, because nothing in the platform implements it", () => {

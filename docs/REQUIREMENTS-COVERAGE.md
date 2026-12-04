@@ -14579,3 +14579,88 @@ exist. Three honest resolutions, and the choice is commercial rather than techni
 build and document it, remove the price until it exists, or rename it to what a buyer
 actually gets today. The claim is left exactly as it was pending that decision, because
 removing a priced line item is a revenue decision and not a copy edit.
+
+## 64. The API package, withdrawn from sale (§193, 2026-12-04)
+
+**Owner, after §192 surfaced it: "Remove the API package price until it exists."**
+
+It was priced at **£49/mo on Growth, £99/mo on Scale and included on Business**, and
+there is no public API documented anywhere: `/developers` describes internal
+architecture — ModelGate, request ids, idempotency keys, ACU reservation — rather than
+customer endpoints, authentication or an SDK, and there is no `/api/v1` and no
+customer-facing API keys. The platform was selling, on its pricing page, a product
+whose documentation did not exist.
+
+### One edit, because §192 made it one edit
+
+`API_PACKAGE_GBP` is now `{}`. `addonClaim` returns `""` for a plan with no entry, so
+every API-package line disappeared from every public page from that single table — no
+page edits, nothing to miss. **Emptied rather than deleted, deliberately:** when the API
+genuinely exists, putting the prices back publishes the claims again in one line, with
+the wording still derived from the number.
+
+`/developers` keeps its **"Request API access"** button, which points at `/contact`.
+That is a conversation rather than a sold product, and it is honest: somebody who needs
+an API can ask for one.
+
+### And the unpriced half went too
+
+`"API access, scoped to your contract"` came off the Enterprise card with the price.
+The instruction was to stop selling the API package until it exists, and an unpriced API
+line sells the same undocumented thing — arguably worse, because there is no figure to
+negotiate against. The line is named in the source comment so it can be restored in one
+edit if it is wanted back as an opener for a bespoke contract.
+
+### THE FAULT THIS SECTION EXISTS TO PREVENT, COMMITTED WHILE PREVENTING IT
+
+Removing the API line left the Enterprise card with two claims, and the first
+replacement written for the third slot was **"Named account team + quarterly
+reviews"** — a service promise with nothing behind it in the code or in any contract.
+Invented, on a pricing page, in the same session as an audit whose entire subject is
+invented claims on pricing pages.
+
+It is out, and the gap is left as a gap: **two true claims beat three with a guess in
+them**, and the white-label inclusion is real and makes the third line anyway. A test
+now refuses a catalogue of claims nothing backs — named account teams, quarterly
+reviews, 24/7, dedicated success managers, money-back, SLAs, phone support, uptime —
+with `global` exempt, because a bespoke contract may legitimately name an SLA.
+
+### A stale count in the file every session reads first
+
+`AGENT_LIST.length` is **39**, and all 39 are real agent definitions with ids, roles and
+descriptions — so the public claim is right, because it is computed. `docs/STATE.md`
+already said 39. **`CLAUDE.md`'s repo map said 19**, and that is the file every session
+reads before doing anything: a wrong figure there is how a stale number gets typed into
+public copy by a future session. Corrected to 39.
+
+The older audit documents (`GO-LIVE.md`, `MANYCHAT-GAP-COVERAGE.md`,
+`PRODUCTION-AUDIT.md`) also say 19 agents and are left alone — they are point-in-time
+records, which is what archaeology is for.
+
+### Verified
+
+**12 tests, 12 of 13 mutants killed.** The surviving mutant is the non-vacuity guard's
+own threshold, and its equivalence is **proven rather than asserted**: a separate mutant
+empties the white-label table too, which leaves the invariant with nothing to check, and
+the guard fires with four failures. So the tripwire works; changing its number cannot be
+detected while real prices still exist, which is the correct behaviour for a tripwire.
+
+The non-vacuity guard was added for this change specifically: with one of the two add-on
+tables deliberately empty, the "only a price of zero may be called included" loop could
+otherwise have passed having asserted nothing at all — the failure mode this repository
+keeps finding in its own instruments.
+
+12 gates pass, 2,522 tests (2,503 pass, the 12 environmental DNS failures), lint 0
+errors, typecheck and build clean.
+
+### What the pricing pages now say
+
+| Plan | Published claims |
+|---|---|
+| Growth | Full 39-agent AI workforce · Search Dominance + SEO workbench · Competitor intel + lead recovery · Revenue Autopilot + own email sending |
+| Scale | **White-label — £99/mo add-on** · Approvals + collaboration workflow · Per-brand wallets + budget control · OMNIRANK + dedicated sending domains |
+| Business | **White-label — £149/mo add-on** · ROI + revenue-attribution ledger · Priority support · Agency + franchise hierarchy |
+| Enterprise | **White-label included** · Controlled wallets + org hierarchy · Onboarding, training + integrations |
+
+Every add-on sentence is derived from the table that bills. No API is sold. No SSO is
+sold. Nothing promises a service the platform has not got.

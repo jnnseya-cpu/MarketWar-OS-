@@ -57,7 +57,30 @@ const ADDON_LABEL: Record<AddonId, string> = {
  * bills them.
  */
 export const WHITE_LABEL_GBP: Readonly<Record<string, number>> = { scale: 99, business: 149, enterprise: 0 };
-export const API_PACKAGE_GBP: Readonly<Record<string, number>> = { growth: 49, scale: 99, business: 0 };
+/**
+ * THE API PACKAGE IS NOT SOLD, AND THIS EMPTY TABLE IS WHY.
+ *
+ * It was priced at £49/mo on Growth, £99/mo on Scale and included on Business
+ * — and there is no public API documented anywhere. `/developers` describes
+ * internal architecture (ModelGate, request ids, idempotency keys, ACU
+ * reservation): credible engineering, not customer endpoints, authentication or
+ * an SDK. There is no `/api/v1` and no customer-facing API keys.
+ *
+ * So the platform was selling, on its pricing page, a product whose
+ * documentation did not exist. Owner's decision (2026-12-04): remove the price
+ * until the product does.
+ *
+ * EMPTY RATHER THAN DELETED, deliberately. `addonClaim` returns "" for a plan
+ * with no entry, so every API-package line disappears from every public page
+ * from this one table — no page edits, nothing to miss. And when the API
+ * genuinely exists, putting the prices back here publishes the claims again, in
+ * one line, with the wording still derived from the number.
+ *
+ * `/developers` keeps its "Request API access" button, which points at
+ * `/contact`. That is a conversation rather than a sold product, and it is
+ * honest: somebody who needs an API can ask for one.
+ */
+export const API_PACKAGE_GBP: Readonly<Record<string, number>> = {};
 
 const ADDON_TABLE: Record<AddonId, Readonly<Record<string, number>>> = {
   whiteLabel: WHITE_LABEL_GBP,
@@ -104,7 +127,19 @@ export const PLAN_HIGHLIGHTS: Record<string, string[]> = {
   // "API access + SSO" used to sit here. SSO is gone because it does not exist;
   // Enterprise pricing is negotiated, so the API is named without a figure
   // rather than promised as an inclusion the add-on table does not grant.
-  enterprise: ["Controlled wallets + org hierarchy", "API access, scoped to your contract", "Onboarding, training + integrations"],
+  // "API access, scoped to your contract" came out with the price. The
+  // instruction was to stop selling the API package until it exists, and an
+  // unpriced API line on the enterprise card sells the same undocumented thing
+  // — arguably worse, because there is no figure to negotiate against. If it is
+  // wanted back as an opener for a bespoke contract, this is the line to
+  // restore; nothing else needs touching.
+  // NOTHING INVENTED TO FILL THE GAP. Taking the API line out left two claims
+  // here, and the first replacement written for the third slot was "Named
+  // account team + quarterly reviews" — a service promise with nothing behind
+  // it in the code or the contract. That is the exact fault this file exists to
+  // prevent, committed while fixing it. Two true claims beat three with a
+  // guess in them; the white-label inclusion is real and makes the third line.
+  enterprise: ["Controlled wallets + org hierarchy", "Onboarding, training + integrations"],
   corporate: ["Enterprise power at group scale", "Full controlled-wallet governance", "Dedicated onboarding + throughput"],
   global: ["Dedicated infrastructure", "White-glove implementation + bespoke SLAs", "Custom brands, users + channels"],
 };
