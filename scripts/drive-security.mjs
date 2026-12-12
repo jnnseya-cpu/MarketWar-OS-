@@ -106,6 +106,15 @@ try {
   ok("a soft-404 page is NOT read as a hit", hits.length === 3, `${deep.body.deep.requested.length} paths requested, ${hits.length} hits`);
   ok("the exposed secrets are ranked above the missing headers", deep.body.scan.findings[0].severity === "critical");
   ok("the headline leads with what is open", /tries first are open/.test(deep.body.headline), deep.body.headline);
+  // THE NUMBERS DESCRIBE THE LIST THEY SIT ABOVE. The merged response once
+  // carried the passive half's counts over both halves' findings, so the page
+  // printed "13 of 16 checks measured, 16 to fix" — impossible, and only
+  // visible once the result view was rendered with real output.
+  const c = deep.body.scan.counts;
+  ok("the counts describe the merged list, not half of it",
+    c.checked === deep.body.scan.findings.length && c.measured <= c.checked
+    && c.failed + c.warned + c.passed === c.measured,
+    `${c.measured} of ${c.checked} measured, ${c.failed} serious, ${c.warned} lesser, ${c.passed} already right, ${c.unknown} unknown`);
 
   console.log("\n4. THE PROMPT FOR WHATEVER BUILT THE SITE");
   ok("one numbered instruction per finding, bounded", /^1\. /m.test(deep.body.agentPrompt) && /Do not change anything that is not on this list/.test(deep.body.agentPrompt),

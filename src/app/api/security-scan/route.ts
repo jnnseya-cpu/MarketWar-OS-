@@ -139,8 +139,25 @@ export async function POST(req: NextRequest) {
   const deepFails = probe.findings.filter((f) => f.severity !== "ok");
   const prompts = all.filter((f) => f.severity !== "ok" && f.prompt).map((f) => f.prompt as string);
 
+  // THE COUNTS HAVE TO DESCRIBE THE LIST THEY ARE PRINTED ABOVE.
+  //
+  // `scan.counts` describes the passive half only, and this response replaces
+  // `scan.findings` with both halves merged — so the page printed "13 of 16
+  // checks measured · 16 to fix", which is arithmetically impossible and was
+  // visible the first time the result view was rendered with real output. One
+  // list, one set of numbers over it.
+  const measured = all.filter((f) => f.measured);
+  const counts = {
+    checked: all.length,
+    measured: measured.length,
+    failed: measured.filter((f) => f.severity === "critical" || f.severity === "high").length,
+    warned: measured.filter((f) => f.severity === "medium" || f.severity === "low").length,
+    passed: measured.filter((f) => f.severity === "ok").length,
+    unknown: all.length - measured.length,
+  };
+
   return NextResponse.json({
-    scan: { ...scan, findings: all },
+    scan: { ...scan, findings: all, counts },
     deep: { ran: probe.ok, ...probe },
     // Rebuilt over both tiers, because the first version only knew about the
     // passive half and the deep findings are the ones most worth handing to
