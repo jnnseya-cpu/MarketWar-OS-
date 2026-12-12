@@ -11853,8 +11853,18 @@ test("adsumo-gap routes: brand-scoped, and free work is never metered", () => {
   // the exact cost the canvas exists to remove.
   assert.ok(!canvasRoute.includes("meterAction"), "the canvas must never charge — no provider is called");
   assert.match(canvasRoute, /resolveBrandAccess\(req, brandId\)/);
-  // A posted document is forced onto the caller's own brand.
-  assert.match(canvasRoute, /return \{ \.\.\.\(posted as AdDoc\), brandId \}/);
+  // A posted document is forced onto the caller's own brand — and is now
+  // VALIDATED rather than cast on the way through (§194). This used to assert
+  // the literal `return { ...(posted as AdDoc), brandId }`, which was both the
+  // tenant guard and a stored-XSS hole: every other field of every layer was
+  // whatever the client sent, and one of them is interpolated into an SVG
+  // attribute. The brand is still forced, by argument instead of by spread.
+  assert.match(canvasRoute, /return docFromUntrusted\(posted, brandId\)/);
+  // CODE, NOT THE COMMENT ABOVE IT. The route explains the removed cast in
+  // prose, and a scan of the raw file reads that explanation as the cast — the
+  // same prose-read-as-code that this suite has now hit three times, caught
+  // here by its own run rather than in review.
+  assert.ok(!/posted as AdDoc/.test(codeOf(canvasRoute)), "the posted document is cast again instead of checked");
 
   const avatarRoute = readFileSync(new URL("../src/app/api/avatars/route.ts", import.meta.url), "utf8");
   // Gates, then wallet, then render. Any other order either charges for a
@@ -19795,10 +19805,23 @@ test("audit guard: a redirect cannot walk into the network", () => {
   // with the first check already passed. Every hop has to be re-checked.
   assert.ok(!/redirect: "follow"/.test(code), "redirects are followed without re-checking the destination");
   assert.match(code, /redirect: "manual"/, "the redirect chain is not being walked by hand");
-  assert.match(code, /blockedUrlReason\(current/, "a redirect hop is not re-checked against the guard");
-  assert.match(code, /resolvesPublicly\(new URL\(current\)/, "a redirect hop is not re-resolved");
+  // BOTH CHECKS NOW LIVE IN ONE EXPORTED GATE (§194), because the deep crawler
+  // had none at all: it fetched any origin's robots.txt and passed
+  // `redirect: "follow"`, so a public page answering 302 to the metadata
+  // service was fetched by the runtime and its body returned as page text. The
+  // two readers share `fetchRefusal` rather than each keeping their own copy.
+  assert.match(code, /await fetchRefusal\(current\)/, "a redirect hop is not re-checked against the guard");
+  const gate = code.slice(code.indexOf("export async function fetchRefusal"));
+  assert.match(gate, /blockedUrlReason\(rawUrl/, "the gate no longer checks the URL itself");
+  assert.match(gate, /resolvesPublicly\(hostname\)/, "the gate no longer re-resolves the hostname");
   // A name is not enough: evil.example.com can hold an A record of 169.254.169.254.
   assert.match(code, /dns/, "the hostname is never resolved, so only literal IPs are caught");
+
+  // AND THE SECOND READER, held to the same rule.
+  const deep = codeOf(readFileSync(new URL("../src/backend/deep-crawl.ts", import.meta.url), "utf8"));
+  assert.ok(!/redirect: "follow"/.test(deep), "the deep crawler hands its redirect chain to the runtime");
+  assert.match(deep, /redirect: "manual"/, "the deep crawler is not walking redirects by hand");
+  assert.match(deep, /await fetchRefusal\(current\)/, "the deep crawler does not consult the destination gate");
 });
 
 test("audit guard: a blocked address is refused before a socket opens, with a reason", async () => {
@@ -27258,7 +27281,13 @@ test("every process.env variable in the source is catalogued", async () => {
       const p = `${dir}/${name}`;
       if (statSync(p).isDirectory()) { walk(p); continue; }
       if (!/\.(ts|tsx|mjs|js)$/.test(name)) continue;
-      const src = readFileSync(p, "utf8");
+      // COMMENTS ARE NOT READS. A comment explaining the defect that
+      // `process.env.X || "a literal"` used to be is prose, and this scan read
+      // it as a variable named X that nobody had catalogued — prose read as
+      // code, for the third time in this repository's own instruments. The
+      // non-vacuity guard below (`found.size > 100`) is what keeps the strip
+      // from quietly blinding the scan.
+      const src = codeOf(readFileSync(p, "utf8"));
       for (const m of src.matchAll(/process\.env\.([A-Z0-9_]+)/g)) {
         if (!found.has(m[1])) found.set(m[1], p);
       }

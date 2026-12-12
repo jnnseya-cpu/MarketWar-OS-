@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  PLACEMENTS, placement, docFromAd, applyEdit, applyFix, refit, refitAll,
+  PLACEMENTS, placement, docFromAd, docFromUntrusted, applyEdit, applyFix, refit, refitAll, SVG_RESPONSE_HEADERS,
   checkDoc, renderSvg, fitAll, AD_CANVAS_DOCTRINE,
   type AdDoc, type Edit, type PlacementId, type CanvasFinding,
 } from "@/backend/ad-canvas";
@@ -55,10 +55,10 @@ export async function GET(req: NextRequest) {
     const doc = await loadDoc(brandId, id);
     if (!doc) return NextResponse.json({ error: "No such document." }, { status: 404 });
     if (url.searchParams.get("svg")) {
-      return new NextResponse(renderSvg(doc), {
-        status: 200,
-        headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      // THE THIRD GUARD, and it is the one that holds when the other two fail
+      // — `SVG_RESPONSE_HEADERS` in `backend/ad-canvas.ts`, so what this route
+      // promises is the same object a test can assert on.
+      return new NextResponse(renderSvg(doc), { status: 200, headers: SVG_RESPONSE_HEADERS });
     }
     return NextResponse.json({ doc, svg: renderSvg(doc), check: checkDoc(doc), placement: placement(doc.placementId) });
   }
@@ -181,8 +181,17 @@ export async function POST(req: NextRequest) {
  */
 async function resolveDoc(brandId: string, body: Record<string, unknown>): Promise<AdDoc | null> {
   const posted = body.doc;
-  if (posted && typeof posted === "object" && Array.isArray((posted as AdDoc).layers)) {
-    return { ...(posted as AdDoc), brandId };
+  if (posted && typeof posted === "object" && Array.isArray((posted as { layers?: unknown }).layers)) {
+    // READ, NOT CAST. This used to be `{ ...(posted as AdDoc), brandId }` — a
+    // whole document taken from a request body on the strength of `layers`
+    // being an array, with every other field whatever the client sent. One of
+    // those fields is interpolated into an SVG attribute, so a posted
+    // `weight: '700" onload="fetch(…document.cookie)'` rendered a live handler
+    // into a document that is injected into the dashboard with
+    // `dangerouslySetInnerHTML` and also served as `image/svg+xml` from this
+    // origin. `docFromUntrusted` clamps every field to what the renderer can
+    // draw and drops anything it does not recognise.
+    return docFromUntrusted(posted, brandId);
   }
   const id = typeof body.docId === "string" ? body.docId.trim() : "";
   return id ? loadDoc(brandId, id) : null;

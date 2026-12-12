@@ -33,6 +33,10 @@ const RUN = [
   "reconcile", "costs", "presenter", "privacy", "keys", "secrets",
   "commerce", "contacts", "bulk", "chain", "import", "index",
   "social", "deliver",
+  // Hermetic and fast (~10s): its own port, its own Chromium, no DNS. It is in
+  // the fast list because an XSS proof that only runs when somebody remembers
+  // to type its name is how the hole got in.
+  "xss",
 ];
 
 /** Hermetic but too slow for every run. Named, not hidden. */

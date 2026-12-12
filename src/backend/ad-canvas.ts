@@ -325,6 +325,23 @@ function anchorXY(l: Base, frame: Placement, blockW: number, blockH: number): { 
   return { x, y };
 }
 
+/**
+ * THE HEADERS THE RENDERED SVG MUST BE SERVED WITH.
+ *
+ * Here rather than inline in the route so the guarantee is testable: an SVG
+ * fetched directly is a DOCUMENT on our origin, so anything executable inside
+ * it runs with our cookies, and the site's own CSP does not apply to a response
+ * that sets its own headers. `default-src 'none'` plus `sandbox` means no
+ * script, no fetch, no frame, no plugin — the third guard behind validation and
+ * escaping, and the only one that still holds if both of those are defeated.
+ */
+export const SVG_RESPONSE_HEADERS: Record<string, string> = {
+  "Content-Type": "image/svg+xml; charset=utf-8",
+  "Cache-Control": "no-store",
+  "Content-Security-Policy": "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; sandbox",
+  "X-Content-Type-Options": "nosniff",
+};
+
 export function renderSvg(doc: AdDoc): string {
   const frame = placement(doc.placementId);
   const parts: string[] = [];
@@ -352,7 +369,7 @@ function renderImage(l: ImageLayer, frame: Placement): string {
   const { x, y } = anchorXY(l, frame, w, h);
   const preserve = l.fit === "cover" ? "xMidYMid slice" : "xMidYMid meet";
   const op = l.opacity != null ? ` opacity="${clamp01(l.opacity)}"` : "";
-  return `<image href="${esc(href)}" x="${round(x)}" y="${round(y)}" width="${round(w)}" height="${round(h)}" preserveAspectRatio="${preserve}"${op}/>`;
+  return `<image href="${esc(href)}" x="${round(x)}" y="${round(y)}" width="${round(w)}" height="${round(h)}" preserveAspectRatio="${esc(preserve)}"${op}/>`;
 }
 
 function renderShape(l: ShapeLayer, frame: Placement): string {
@@ -386,7 +403,20 @@ function renderText(l: TextLayer, frame: Placement): string {
     .map((line, i) => `<tspan x="${round(tx)}" dy="${i === 0 ? round(px * 0.8) : round(lh)}">${esc(line)}</tspan>`)
     .join("");
   out.push(
-    `<text x="${round(tx)}" y="${round(y)}" fill="${esc(l.colour)}" font-size="${round(px)}" font-weight="${l.weight}" text-anchor="${anchorAttr}" xml:space="preserve">${tspans}</text>`,
+    // EVERY ATTRIBUTE ESCAPED, INCLUDING THE ONES THE TYPES SAY ARE SAFE.
+    //
+    // `weight` is typed `400 | 500 | … | 900` and `anchorAttr` is derived from a
+    // union, so both looked safe — and a type is a compile-time promise about
+    // code, not a runtime fact about a request body. A posted document carried
+    // `weight: '700" onload="fetch(…document.cookie)'` straight into this
+    // attribute, and the result is injected into the dashboard with
+    // `dangerouslySetInnerHTML` AND served as `image/svg+xml` from our own
+    // origin. With `unsafe-inline` in the CSP, that handler runs.
+    //
+    // The document is validated now as well (`docFromUntrusted`), so this is
+    // the second of two independent guards: a builder that hands a string to a
+    // browser must not depend on its caller having checked.
+    `<text x="${round(tx)}" y="${round(y)}" fill="${esc(l.colour)}" font-size="${round(px)}" font-weight="${esc(String(l.weight))}" text-anchor="${esc(anchorAttr)}" xml:space="preserve">${tspans}</text>`,
   );
   return out.join("");
 }
@@ -921,6 +951,125 @@ export function refitAll(doc: AdDoc, ids: PlacementId[]): { placement: Placement
 // renderer will not survive — an unparseable colour, a negative size, an href
 // with a scheme we do not allow.
 // ---------------------------------------------------------------------------
+/** The only font weights this canvas will render. */
+export const WEIGHTS = [400, 500, 600, 700, 800, 900] as const;
+// Copied from the `Anchor` union rather than remembered: the first attempt
+// invented "mid-left"/"mid-center"/"mid-right", which do not exist, and the
+// compiler refused it. A whitelist that does not match the type it guards
+// silently rewrites valid input to the default.
+const ANCHORS = ["top-left", "top-center", "top-right", "center-left", "center", "center-right", "bottom-left", "bottom-center", "bottom-right"] as const;
+const ALIGNS = ["left", "center", "right"] as const;
+// The compiler caught that `role` was missing from the validated layer — a
+// required field this validator would have dropped, which would have made every
+// posted document unrenderable. Whitelisted like everything else.
+const ROLES = ["background", "product", "band", "headline", "subhead", "offer", "cta", "logo", "legal", "free"] as const;
+const FITS = ["cover", "contain"] as const;
+
+const pick = <T extends readonly (string | number)[]>(allowed: T, v: unknown, dflt: T[number]): T[number] =>
+  (allowed as readonly unknown[]).includes(v) ? (v as T[number]) : dflt;
+const frac = (v: unknown, dflt: number): number =>
+  typeof v === "number" && Number.isFinite(v) ? Math.max(-4, Math.min(4, v)) : dflt;
+const text = (v: unknown, max: number): string =>
+  typeof v === "string" ? v.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").slice(0, max) : "";
+const colour = (v: unknown, dflt: string): string =>
+  typeof v === "string" && parseHex(v) ? v : dflt;
+
+/**
+ * A DOCUMENT FROM A REQUEST BODY, CHECKED — never cast.
+ *
+ * THE VULNERABILITY THIS CLOSES. The route's `resolveDoc` accepted
+ * `body.doc` on one condition — that `layers` was an array — and then spread it
+ * into an `AdDoc` with the brand id overridden. Nothing else was looked at. So
+ * every field of every layer was whatever the client sent, including the ones
+ * interpolated into SVG attributes, and a posted `weight` of
+ * `700" onload="…` rendered an executable handler into a document that is
+ * injected into the dashboard DOM and served from our own origin.
+ *
+ * `check:casts` has been counting these for a reason: "a type assertion is the
+ * programmer promising the compiler something nobody verified". This is that
+ * promise, broken, with a browser on the other end.
+ *
+ * Every field is clamped to what the renderer can draw: weights to the six it
+ * supports, anchors and alignments to their unions, colours through `parseHex`,
+ * fractions to a sane range, strings capped with control characters stripped.
+ * An unknown layer kind is dropped rather than guessed at.
+ */
+export function docFromUntrusted(input: unknown, brandId: string): AdDoc | null {
+  if (!input || typeof input !== "object") return null;
+  const d = input as Record<string, unknown>;
+  if (!Array.isArray(d.layers)) return null;
+
+  const layers: AdDoc["layers"] = [];
+  for (const raw of (d.layers as unknown[]).slice(0, 40)) {
+    if (!raw || typeof raw !== "object") continue;
+    const l = raw as Record<string, unknown>;
+    const base = {
+      id: text(l.id, 64) || `l${layers.length}`,
+      x: frac(l.x, 0.1),
+      y: frac(l.y, 0.1),
+      w: frac(l.w, 0.8),
+      anchor: pick(ANCHORS, l.anchor, "top-left"),
+      role: pick(ROLES, l.role, "free") as (typeof ROLES)[number],
+      ...(l.hidden === true ? { hidden: true } : {}),
+      ...(l.pinned === true ? { pinned: true } : {}),
+    };
+    if (l.kind === "text") {
+      layers.push({
+        ...base, kind: "text",
+        text: text(l.text, 2_000),
+        sizeEm: frac(l.sizeEm, 0.08),
+        colour: colour(l.colour, "#ffffff"),
+        weight: pick(WEIGHTS, l.weight, 700) as 400 | 500 | 600 | 700 | 800 | 900,
+        align: pick(ALIGNS, l.align, "left"),
+        lineHeight: frac(l.lineHeight, 1.15),
+        ...(l.uppercase === true ? { uppercase: true } : {}),
+      });
+    } else if (l.kind === "shape") {
+      layers.push({
+        ...base, kind: "shape",
+        h: frac(l.h, 0.1),
+        colour: colour(l.colour, "#000000"),
+        ...(typeof l.opacity === "number" ? { opacity: frac(l.opacity, 1) } : {}),
+        ...(typeof l.radiusEm === "number" ? { radiusEm: frac(l.radiusEm, 0) } : {}),
+      });
+    } else if (l.kind === "image") {
+      // The scheme check is `safeHref`'s job at render time; this keeps the
+      // field a bounded string so nothing else can hide in it.
+      layers.push({
+        ...base, kind: "image",
+        href: text(l.href, 2_000),
+        fit: pick(FITS, l.fit, "cover"),
+        ...(typeof l.h === "number" ? { h: frac(l.h, 0.3) } : {}),
+        ...(typeof l.opacity === "number" ? { opacity: frac(l.opacity, 1) } : {}),
+      });
+    }
+    // Any other `kind` is dropped: a renderer that guesses is a renderer that
+    // can be given something it did not expect.
+  }
+
+  // TWO DEFECTS THE CAST THAT USED TO BE HERE WAS HIDING. This block ended
+  // `} as AdDoc` with a `...({} as AdDoc)` spread at the top, and that pair of
+  // assertions silenced the compiler on both: `origin` — a REQUIRED field,
+  // documented "where the artwork came from — never guessed" — was absent, so
+  // every validated document would have arrived at the checks with it
+  // undefined; and `headline`, which `AdDoc` does not have, was being set.
+  // Written out properly, the compiler states both.
+  const originKind = pick(["generated", "uploaded", "blank"] as const, (d.origin as Record<string, unknown> | undefined)?.kind, "blank");
+  const originRaw = (d.origin && typeof d.origin === "object" ? d.origin : {}) as Record<string, unknown>;
+  const provider = text(originRaw.provider, 64);
+  const prompt = text(originRaw.prompt, 2_000);
+
+  return {
+    id: text(d.id, 64) || "doc",
+    brandId,
+    placementId: pick(PLACEMENTS.map((p) => p.id), d.placementId, "feed-square") as PlacementId,
+    background: colour(d.background, "#0b0f1a"),
+    layers,
+    origin: { kind: originKind, ...(provider ? { provider } : {}), ...(prompt ? { prompt } : {}) },
+    ...(text(d.updatedAt, 40) ? { updatedAt: text(d.updatedAt, 40) } : {}),
+  };
+}
+
 export type Edit =
   | { op: "set-text"; layerId: string; text: string }
   | { op: "set-colour"; layerId: string; colour: string }

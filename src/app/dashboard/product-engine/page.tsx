@@ -182,7 +182,7 @@ export default function ProductEnginePage() {
             onClear={() => activeBrand && updateBrand(activeBrand.id, { productImageUrl: undefined })}
           />
           <BrandAssetUploader
-            brandId={activeBrand?.id} assetType="logo" label="Logo" accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            brandId={activeBrand?.id} assetType="logo" label="Logo" accept="image/png,image/jpeg,image/webp"
             currentUrl={activeBrand?.logoUrl}
             onUploaded={(url) => activeBrand && updateBrand(activeBrand.id, { logoUrl: url })}
             onClear={() => activeBrand && updateBrand(activeBrand.id, { logoUrl: undefined })}

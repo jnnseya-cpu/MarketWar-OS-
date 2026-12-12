@@ -158,6 +158,42 @@ test("a collection nobody wrote a rule for is denied, not allowed", async (t) =>
   await rt.assertFails(setDoc(doc(signedIn, "a_collection_invented_in_this_test", "x"), { v: 1 }));
 });
 
+test("an agency_admin claim reads only the businesses it is linked to", async (t) => {
+  const why = need(); if (why) return t.skip(why);
+  // THE CLAIM IS NOT A MASTER KEY. The read condition used to be
+  // `request.auth.token.role == 'agency_admin'` with nothing else — one claim,
+  // any agency, every business document on the platform — while the comment
+  // directly above it said "agency admins of the same agency". The claim is
+  // never issued today, so this was latent; it is exactly the kind of latency
+  // that ends when somebody wires up agency sign-in and trusts the comment.
+  await seed(async (db) => {
+    await setDoc(doc(db, "businesses", "biz-a"), { ownerId: "owner-a", agencyId: "agency-1", revenue: 120000 });
+    await setDoc(doc(db, "businesses", "biz-b"), { ownerId: "owner-b", agencyId: "agency-2", revenue: 90000 });
+    // No agencyId at all — the shape every existing document has.
+    await setDoc(doc(db, "businesses", "biz-c"), { ownerId: "owner-c", revenue: 50000 });
+  });
+
+  const agency1 = testEnv.authenticatedContext("staff-1", { role: "agency_admin", agencyId: "agency-1" }).firestore();
+  await rt.assertSucceeds(getDoc(doc(agency1, "businesses", "biz-a")));
+  await rt.assertFails(getDoc(doc(agency1, "businesses", "biz-b")),
+    "an agency admin read a business belonging to a DIFFERENT agency");
+  await rt.assertFails(getDoc(doc(agency1, "businesses", "biz-c")),
+    "an agency admin read a business with no agency link at all");
+
+  // The claim without the matching field is the whole original hole.
+  const unlinked = testEnv.authenticatedContext("staff-x", { role: "agency_admin" }).firestore();
+  for (const id of ["biz-a", "biz-b", "biz-c"]) {
+    await rt.assertFails(getDoc(doc(unlinked, "businesses", id)),
+      `an agency_admin claim with no agencyId read ${id}`);
+  }
+
+  // And the owner's own access is untouched — a fix that closed the owner out
+  // would be a regression dressed as a security improvement.
+  const owner = testEnv.authenticatedContext("owner-a", {}).firestore();
+  await rt.assertSucceeds(getDoc(doc(owner, "businesses", "biz-a")));
+  await rt.assertFails(getDoc(doc(owner, "businesses", "biz-b")), "an owner read another owner's business");
+});
+
 // ---------------------------------------------------------------------------
 // STORAGE — the rules this session already fixed one defect in, by reading.
 // ---------------------------------------------------------------------------

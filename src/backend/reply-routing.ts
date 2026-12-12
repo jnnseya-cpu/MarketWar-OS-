@@ -33,6 +33,7 @@ if (typeof window !== "undefined") {
 // a different name.
 
 import { createHmac } from "crypto";
+import { secretOrEmpty } from "@/backend/secret-source";
 
 /** The host whose MX we control. Owner-side infrastructure, set once. */
 export const replyHost = (): string =>
@@ -214,7 +215,14 @@ export async function replyVerdict(input: {
 const slugId = (s: string): string =>
   String(s ?? "").trim().toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
 
-const SECRET = () => process.env.EMAIL_TRACKING_SECRET || process.env.CRON_SECRET || "mw-dev-reply-secret";
+// NO LITERAL FALLBACK — and this one was the sharpest of the three. It signed
+// the VERP bounce addresses that attribute a delivery failure to ONE recipient,
+// so with the key public an attacker could forge a bounce address for any
+// address they chose, send a delivery notice to it, and have that recipient
+// suppressed. A bounce or a complaint suppresses GLOBALLY, across every tenant
+// on the shared sending pool (§191) — so one forged address per entry of a
+// competitor's list would have silenced it platform-wide.
+const SECRET = () => secretOrEmpty("EMAIL_TRACKING_SECRET");
 
 /** Six characters of an HMAC — enough that the mailbox is not guessable. */
 const tag = (id: string): string =>
