@@ -74,7 +74,7 @@ const csp = [
 //   A nonce must appear inside the HTML on every script tag. In the App Router
 //   that means `headers()`, and a layout calling `headers()` is dynamically
 //   rendered. The two JSON-LD components that need it sit in the ROOT layout,
-//   so all 95 statically rendered pages would become dynamic — latency,
+//   so all 96 statically rendered pages would become dynamic — latency,
 //   hosting cost and cacheability traded for the header. That is the owner's
 //   decision, and it should be made on measurements.
 //
