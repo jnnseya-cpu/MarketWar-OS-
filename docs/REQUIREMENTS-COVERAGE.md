@@ -15194,3 +15194,80 @@ reading genuine output field for field with only the network stubbed.
 - **Nothing is scheduled yet.** A scan is a thing you run; re-running it on a schedule and
   telling the owner the day something changed is what a subscription should be, and it is not
   built.
+
+---
+
+## 68. A list of businesses in, a list of drafts out (§199, 2026-12-12)
+
+**Owner: "All."** — taken as: do everything that does not need me.
+
+§196 gave the wedge a mechanism and drafted one message at a time. The diagnosis
+is one outbound message in eight months, and a tool that drafts one at a time
+keeps it that way, so `action: "draft-batch"` takes a list and returns a list.
+
+### Every address ends in exactly one bucket
+
+`drafted`, `refused` (with the reason), `failed` (with the error), or
+`notReached` (named, not dropped). A batch that silently loses its tail is a
+reported success that never happened, which is this repository's oldest defect
+class — so the counts are asserted by the driver:
+`drafted + refused + failed + notReached === asked`.
+
+**Bounded in both directions**, because each address is a crawl of somebody
+else's server: eight a call, five when a security scan comes with it (two more
+requests per address), serialised, and a 45s wall clock inside the route's own
+60s ceiling. A list longer than the cap is truncated **and the response says so**.
+
+### The message can now draw on the security scan
+
+"Anybody can send email that looks like it came from you" is sharper and more
+urgent than a meta description, and it is a **public fact** — a DNS record the
+recipient can check in a minute without talking to us. Three rules keep it
+defensible rather than alarming:
+
+1. **Passive findings only.** A `securityScan()` result contains no probe
+   findings by construction, and `securityPointsWorthMaking` *also* excludes
+   them by label. Being wrong here would mean telling a stranger we went looking
+   inside their site. We did not, and the test that holds this is the one named
+   in capitals.
+2. **Serious only.** Critical and high. A missing Permissions-Policy is real and
+   is not a reason to interrupt somebody who has never heard of us.
+3. **The opening sentence says what was read** — "what your site serves any
+   visitor, plus your public DNS records" — because a security finding sent to a
+   stranger that does not describe itself accurately reads as a threat.
+
+**One deliberate behaviour change:** a site scoring above `QUIET_ABOVE` now gets
+a message *if* the scan found something serious. The quiet rule exists to stop
+us interrupting people with nothing; it is not a reason to withhold the one
+thing that costs them money. A business whose website scores 92 and whose domain
+anybody can forge invoices from is the business most worth telling.
+
+### Verified
+
+**13 tests** in `tests/audit-outreach.test.mjs` — the 8 from §196 unchanged,
+proving the audit-only path did not move — and **`npm run drive:outreach`: 16
+proven, 0 broken** against four real servers (badly built, well built, dead, and
+the metadata service).
+
+**Two of the driver's own assertions were wrong about correct behaviour** on the
+first run, and both are the "fixture wrong, not code wrong" class this session
+keeps hitting: over plain-http loopback even a well-built site fails the HTTPS
+check so it is drafted rather than left alone; and an unreadable site is a
+REFUSAL carrying the crawler's own sentence, not a thrown failure — `failed` is
+only for an exception. Corrected to what the batch actually guarantees.
+
+**Also:** the caps live in `backend/audit-outreach.ts`. `export const BATCH_CAP`
+in a Next route file is a type error — a route may only export its handlers and
+segment config — and a test that wants to assert the bound needs somewhere to
+read it from. And `draftOne`'s return type is written down rather than inferred:
+TypeScript collapsed the two returns into one object with optional properties,
+so `"failed" in one` narrowed nothing and every field downstream read as
+possibly undefined.
+
+### Still open
+
+- **Nothing has been sent.** That is the owner's call and it needs a real list,
+  a real sender and a real decision; the platform drafts and records
+  `identified`, and `contacted` still means a message that actually left.
+- **No list source.** Addresses come in as an array. Sourcing 100 UK trades
+  businesses with websites is the enrichment chain's job and needs keys.
