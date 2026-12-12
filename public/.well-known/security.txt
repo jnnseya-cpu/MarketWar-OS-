@@ -1,0 +1,18 @@
+# MarketWar OS — https://www.marketwaros.com
+#
+# RFC 9116. If you have found a security problem on this site, this file is how
+# you tell us. There is no bounty programme and no legal threat either: report
+# it and we will fix it.
+#
+# CONTACT IS A URL, NOT AN INVENTED MAILBOX. A security.txt naming an address
+# that bounces is worse than none — the finder believes they have told somebody
+# and nobody has been told. The contact page reaches the operator.
+
+Contact: https://www.marketwaros.com/contact
+Expires: 2027-12-12T00:00:00.000Z
+Preferred-Languages: en, fr
+Canonical: https://www.marketwaros.com/.well-known/security.txt
+
+# Operated by JNN Global Ltd, registered in England and Wales, company number
+# 15405437. Registered with the UK Information Commissioner's Office, C2089949.
+# https://www.marketwaros.com/terms

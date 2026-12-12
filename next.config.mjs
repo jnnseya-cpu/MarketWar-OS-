@@ -64,6 +64,45 @@ const csp = [
   "object-src 'none'",
 ].join("; ");
 
+// THE POLICY WE WANT, SHIPPED WHERE IT CANNOT BREAK ANYTHING YET.
+//
+// Our own security scanner reports the enforced policy above as CRITICAL, and
+// it is right: `'unsafe-inline'` in `script-src` gives away most of what the
+// header is for. The remedy our own report prints — a per-request nonce — is
+// NOT a free change here, and saying so is better than quietly making it:
+//
+//   A nonce must appear inside the HTML on every script tag. In the App Router
+//   that means `headers()`, and a layout calling `headers()` is dynamically
+//   rendered. The two JSON-LD components that need it sit in the ROOT layout,
+//   so all 95 statically rendered pages would become dynamic — latency,
+//   hosting cost and cacheability traded for the header. That is the owner's
+//   decision, and it should be made on measurements.
+//
+// So the strict policy ships as REPORT-ONLY first, exactly as the remedy in
+// `shared/security-copy.ts` tells our own customers to do it. It blocks
+// nothing. Browsers post what it WOULD have blocked to `/api/csp-report`, and
+// `GET /api/csp-report` answers "could we enforce this today?" from those
+// reports rather than from an argument.
+//
+// It differs from the enforced policy in exactly one directive — no
+// `'unsafe-inline'` in `script-src` — because a report-only policy that
+// differs in several ways cannot tell you which difference caused a report.
+const cspReportOnly = [
+  "default-src 'self'",
+  `script-src 'self'${DEV_EVAL} https://www.googletagmanager.com ${META}`,
+  "style-src 'self' 'unsafe-inline'",
+  `img-src 'self' data: blob: ${GA} ${MEDIA} ${META_IMG}`,
+  "font-src 'self' data:",
+  `media-src 'self' blob: data: ${MEDIA}`,
+  `connect-src 'self' https: ${GA}`,
+  "frame-src 'self' https://www.googletagmanager.com https://www.youtube.com https://www.youtube-nocookie.com",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+  "report-uri /api/csp-report",
+].join("; ");
+
 const securityHeaders = [
   { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
   { key: "X-Content-Type-Options", value: "nosniff" },
@@ -84,6 +123,7 @@ const securityHeaders = [
   { key: "Permissions-Policy", value: "camera=(self), microphone=(self), geolocation=()" },
   { key: "X-DNS-Prefetch-Control", value: "on" },
   { key: "Content-Security-Policy", value: csp },
+  { key: "Content-Security-Policy-Report-Only", value: cspReportOnly },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
   // Launch audit D-07: without this, any other origin may embed our responses
   // as a subresource. `same-site` rather than `same-origin` because the app is

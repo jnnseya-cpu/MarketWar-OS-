@@ -162,9 +162,17 @@ export async function POST(req: NextRequest) {
     // Rebuilt over both tiers, because the first version only knew about the
     // passive half and the deep findings are the ones most worth handing to
     // whatever built the site.
+    //
+    // AND IT COUNTS WHAT IT LISTS. The first real run — against marketwaros.com
+    // itself — said "4 issue(s) were found" above three numbered instructions.
+    // The count included an UNKNOWN finding (subresource integrity, on a page
+    // with no third-party scripts to pin), which is neither a pass nor a
+    // problem and has no fix to hand anybody. A prompt whose own arithmetic is
+    // wrong invites the model reading it to go looking for a fourth thing that
+    // does not exist.
     agentPrompt: prompts.length
       ? [
-          `The website ${scan.finalUrl || url} was security-scanned and ${all.filter((f) => f.severity !== "ok").length} issue(s) were found. It is built with ${scan.platform.label}${scan.platform.edge !== "none" ? ` behind ${scan.platform.edge}` : ""}. Fix them in this order, smallest change first, and show me the diff for each before moving on.`,
+          `The website ${scan.finalUrl || url} was security-scanned and ${all.filter((f) => f.severity !== "ok" && f.severity !== "unknown").length} issue(s) were found. It is built with ${scan.platform.label}${scan.platform.edge !== "none" ? ` behind ${scan.platform.edge}` : ""}. Fix them in this order, smallest change first, and show me the diff for each before moving on.`,
           "",
           ...prompts.map((p, i) => `${i + 1}. ${p}`),
           "",
