@@ -3355,7 +3355,13 @@ test("the trader's details clear the blocker only when the footer can print them
   };
   const NAME = { NEXT_PUBLIC_LEGAL_ENTITY_NAME: "JNN Groupe Ltd" };
 
-  const nameOnly = await resolve(NAME, "name-only");
+  // "NO ADDRESS" IS NOW SPELT WITH AN EMPTY STRING, not by leaving it unset.
+  // The registered office has a committed value (the owner supplied it), so
+  // unset means "this deployment's operator" — exactly as it does for the ICO
+  // registration. Set-but-empty is how an operator says "state nothing for me",
+  // and that is the state this assertion is about: a trading name with no
+  // geographic address still names nobody.
+  const nameOnly = await resolve({ ...NAME, NEXT_PUBLIC_REGISTERED_ADDRESS: "", NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS: "" }, "name-only");
   assert.equal(nameOnly.configured, false, "a name with no address names no trader");
   const without = lc.launchReport(lc.readLaunchEnv({ ...base, ...NAME }, undefined,
     { legalEntityName: nameOnly.name, legalEntityAddress: nameOnly.address }));
