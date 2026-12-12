@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireAuth } from "@/backend/guard";
+import { requireAuthEnforced } from "@/backend/guard";
 import { spendThisMonth, spendVerdict, MONTHLY_CEILING_USD } from "@/backend/ai-spend";
 
 // What the PLATFORM is spending, as opposed to what customers are.
@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 15;
 
 export async function GET(req: NextRequest) {
-  const auth = await requireAuth(req, { scope: "platform_admin" });
+  const auth = await requireAuthEnforced(req, { scope: "platform_admin" });
   if (!auth.ok) return NextResponse.json({ error: auth.error }, { status: auth.status });
 
   const summary = spendThisMonth();

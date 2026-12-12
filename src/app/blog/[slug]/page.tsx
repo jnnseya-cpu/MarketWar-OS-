@@ -116,9 +116,9 @@ export default async function BlogArticlePage({ params }: { params: Promise<{ sl
   return (
     <div className="min-h-screen">
       <SiteHeader />
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbLd) }} />
-      {faqLd && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(faqLd) }} />}
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd).replace(/</g, "\\u003c").replace(/>/g, "\\u003e") }} />
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbLd).replace(/</g, "\\u003c").replace(/>/g, "\\u003e") }} />
+      {faqLd && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(faqLd).replace(/</g, "\\u003c").replace(/>/g, "\\u003e") }} />}
       <article className="mx-auto max-w-3xl px-5 py-16">
         <Link href="/blog" className="text-sm font-semibold text-emerald-400 hover:text-emerald-300">← All articles</Link>
         <div className="mb-3 mt-5 flex items-center gap-2 text-[11px]">

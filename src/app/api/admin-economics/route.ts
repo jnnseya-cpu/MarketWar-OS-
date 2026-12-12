@@ -3,7 +3,7 @@ import {
   ownerDashboard, demoOwnerDashboard, recyclingRoi, exportCharges,
   ACU_RULES, COST_CONTROLS, REVENUE_LAYERS, type LedgerEntry,
 } from "@/backend/admin-economics";
-import { requireAuth } from "@/backend/guard";
+import { requireAuthEnforced } from "@/backend/guard";
 import { adminDb } from "@/backend/firebase-admin";
 import { query as auditQuery } from "@/backend/audit-log";
 import { platformKpis } from "@/shared/platform-kpis";
@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
   try {
     // Owner-only economics (provider cost + gross margin). Enforced in production;
     // open in zero-config demo. Requires the platform_admin scope when live.
-    const auth = await requireAuth(req, { scope: "platform_admin" });
+    const auth = await requireAuthEnforced(req, { scope: "platform_admin" });
     if (!auth.ok) return NextResponse.json({ error: auth.error }, { status: auth.status });
     let body: Record<string, unknown> = {};
     try { body = await req.json(); } catch { return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 }); }
@@ -99,7 +99,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireAuth(req, { scope: "platform_admin" });
+  const auth = await requireAuthEnforced(req, { scope: "platform_admin" });
   if (!auth.ok) return NextResponse.json({ error: auth.error }, { status: auth.status });
   return NextResponse.json({
     engine: "Platform-Owner Economics Engine — the utility-company back office",

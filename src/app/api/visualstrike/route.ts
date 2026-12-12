@@ -62,6 +62,12 @@ async function POSTImpl(req: NextRequest) {
 
   // --- verify: the Identity Lock guarantee, measured -------------------------
   if (action === "verify") {
+    // Authenticated: this fetches two caller-supplied URLs server-side, so an
+    // open version would be an unauthenticated SSRF probe and status-code oracle
+    // for internal services. (Deeper fix: route both fetches through the
+    // net-guard safeFetch, same as the crawler — tracked follow-up.)
+    const auth = await requireAuth(req);
+    if (!auth.ok) return NextResponse.json({ error: auth.error }, { status: auth.status });
     const sourceUrl = s("sourceUrl");
     const renderedUrl = s("renderedUrl");
     if (!sourceUrl || !renderedUrl) {

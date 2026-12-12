@@ -80,7 +80,14 @@ export type ExecuteInput = {
   /** Stable across retries of the SAME withdrawal. A UUID from the client. */
   requestId: string;
   country?: string;
-  /** Settled, unreversed, past the hold. The caller computes it from the wallet. */
+  /**
+   * Settled, unreversed, past-hold balance — the withdrawal ceiling.
+   * MUST be computed server-side from the creator's OWN wallet (`creatorWallet`),
+   * NEVER taken from a request body. The only balance check below is
+   * `amount > availablePence`, so a client-supplied value here is a direct drain
+   * of the platform float. Both callers (`creator-engine.requestPayout` and the
+   * share2earn route) derive it from the wallet.
+   */
   availablePence: number;
   /** Where the money goes — an account reference the provider understands. */
   destination: string;
