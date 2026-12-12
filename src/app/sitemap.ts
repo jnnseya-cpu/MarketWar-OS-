@@ -20,6 +20,9 @@ const SITE = siteOrigin();
 const STATIC: { path: string; priority: number; changeFrequency: MetadataRoute.Sitemap[number]["changeFrequency"] }[] = [
   { path: "", priority: 1.0, changeFrequency: "weekly" },
   { path: "/audit", priority: 0.95, changeFrequency: "monthly" },
+  // The second front door, and the same priority: it answers a question small
+  // businesses already ask themselves and rarely get a straight answer to.
+  { path: "/security", priority: 0.95, changeFrequency: "monthly" },
   { path: "/features", priority: 0.9, changeFrequency: "monthly" },
   { path: "/how-it-works", priority: 0.9, changeFrequency: "monthly" },
   { path: "/choose-plan", priority: 0.9, changeFrequency: "weekly" },

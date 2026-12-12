@@ -95,6 +95,16 @@ export default function SiteMobileNav() {
               >
                 Free website audit
               </Link>
+              {/* And the security scan beside it, quieter: the same shape of
+                  offer — something true about their own site before anything is
+                  asked for — but it is the second thing a stranger wants, not
+                  the first. */}
+              <Link
+                href="/security"
+                className="block rounded-xl border border-emerald-500/30 px-4 py-3 text-center text-sm font-bold text-emerald-200 hover:bg-emerald-500/10"
+              >
+                Free security scan
+              </Link>
 
               {FOOTER_NAV.map((col) => (
                 <div key={col.title}>

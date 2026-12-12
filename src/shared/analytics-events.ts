@@ -49,6 +49,12 @@ export const MW_EVENTS: MwEvent[] = [
 
   // --- The free audit: the front door of the whole acquisition machine -----
   { name: "audit_started", means: "Somebody typed a website in and ran the free audit.", meta: { custom: "AuditStarted" } },
+  // The second front door (§198). Same shape of event as the audit: somebody
+  // put their own address in and ran something before being asked for
+  // anything. Registered here BEFORE it was fired anywhere, because the two
+  // audit events above were dropped silently for months for want of exactly
+  // this line.
+  { name: "security_scan_run", means: "Somebody ran the free security scan on a website.", meta: { custom: "SecurityScanRun" } },
   { name: "audit_lead", means: "They gave an address to receive the full report. A real lead.", meta: "Lead" },
   // THESE TWO WERE BEING FIRED AND DROPPED.
   //
