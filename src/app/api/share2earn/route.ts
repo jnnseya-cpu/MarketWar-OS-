@@ -34,7 +34,7 @@ import {
   getProduct, getPolicy, claimProduct, promotionDecision, discoverable, setProductPaused, deleteProduct, claimableProgrammes,
 } from "@/backend/promotable";
 import { joinShare2Earn, JOIN_DOCTRINE, bandFor } from "@/backend/share2earn-signup";
-import { getCreator, getCreatorByToken, listSubscriptions, getProgramme, subscribe } from "@/backend/creator-engine";
+import { getCreator, getCreatorByToken, listSubscriptions, getProgramme, subscribe, creatorWallet } from "@/backend/creator-engine";
 import { SIGNUP_DOORS, UPGRADE_PATH } from "@/shared/creator-program";
 import { getBrandById } from "@/backend/brand-store";
 import { resolveBrandAccess } from "@/backend/brand-access";
@@ -283,13 +283,20 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    // BALANCE AUTHORITY IS THE SERVER'S, NEVER THE CLIENT'S. The withdrawable
+    // balance is recomputed here from THIS creator's own wallet; any
+    // `availablePence` in the request body is ignored. Trusting a client-supplied
+    // balance let a crafted request name its own ceiling and drain the platform
+    // float — executePayout's only balance check is `amount > availablePence`.
+    const wallet = await creatorWallet(me);
+    const serverAvailablePence = Math.max(0, Math.round((wallet?.payableGbp ?? 0) * 100));
     const out = await executePayout({
       creatorId: me,
       railId: str("railId"),
       amountPence: Math.max(0, Math.round(num("amountPence"))),
       requestId: str("requestId"),
       country: str("country") || undefined,
-      availablePence: Math.max(0, Math.round(num("availablePence"))),
+      availablePence: serverAvailablePence,
       destination: str("destination"),
       nowISO,
     });

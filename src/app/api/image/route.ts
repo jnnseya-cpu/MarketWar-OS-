@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { generateImage, imageProviderStatus, extractBrandTheme, estimateImageCost } from "@/backend/image-gateway";
 import { DEFAULT_CREATIVE_OPTIONS, IMAGE_PROVIDERS, type CreativeOptions, type ImageGenerationRequest, type ImageQuality } from "@/shared/creative";
 import { requireAuth, rateLimit, clientKey } from "@/backend/guard";
-import { meterAction, creditAcus, ACTION_COST_ACU } from "@/backend/wallet";
+import { meterAction, creditAcus } from "@/backend/wallet";
 
 // AI Visual Creation Engine API (multi-provider image gateway).
 // POST { action: "generate", ... } → N brand-safe creative variants
@@ -133,8 +133,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ variants: results, mode });
     } catch (e) {
       // Charged and nothing delivered is the one outcome that must not survive.
+      // Refund EXACTLY what was debited (`charged`), not a recomputed list price:
+      // a customer on a locked/deferred lower price was charged less than
+      // `ACTION_COST_ACU.image * meterVariants`, so refunding the list price
+      // minted ACUs on every failed render.
       const auth = await requireAuth(req);
-      if (auth.ok) await creditAcus(auth.uid || "", ACTION_COST_ACU.image * meterVariants).catch(() => {});
+      if (auth.ok && charged > 0) await creditAcus(auth.uid || "", charged).catch(() => {});
       throw e;
     }
   }

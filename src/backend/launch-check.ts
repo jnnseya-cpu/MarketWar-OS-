@@ -108,6 +108,8 @@ export type LaunchEnv = {
   sendingConfigured: boolean;
 };
 
+import { LEGAL_ENTITY } from "@/shared/legal-entity";
+
 export function readLaunchEnv(
   env: NodeJS.ProcessEnv = process.env,
   /**
@@ -121,6 +123,20 @@ export function readLaunchEnv(
     adminInitError?: string | null;
     /** When a Stripe delivery last verified here. Omitted by callers that cannot read it. */
     stripeWebhookVerifiedAt?: string | null;
+  },
+  /**
+   * WHAT THIS BUILD WILL DISPLAY, as opposed to what the process happens to
+   * hold. Defaults to the values `shared/legal-entity.ts` captured, which are
+   * the same literal reads the Terms page renders from.
+   *
+   * A parameter rather than a direct read so the boundary itself is testable:
+   * the gate must stay red when the variables are in the ENVIRONMENT and not in
+   * the BUILD, which is what a dashboard change without a redeploy looks like —
+   * and which used to turn it green while the page still named nobody.
+   */
+  build: { legalEntityName: string; legalEntityAddress: string } = {
+    legalEntityName: LEGAL_ENTITY.name,
+    legalEntityAddress: LEGAL_ENTITY.address,
   },
 ): LaunchEnv {
   const s = (k: string) => (env[k] || "").trim();
@@ -141,7 +157,16 @@ export function readLaunchEnv(
     cronSecret: s("CRON_SECRET"),
     humanCheckSecret: s("HUMAN_CHECK_SECRET"),
     aiMonthlyCeilingUsd: s("AI_MONTHLY_CEILING_USD"),
-    legalEntityName: s("NEXT_PUBLIC_LEGAL_ENTITY_NAME"),
+    // FROM THE BUILD, NOT THE REQUEST. `s()` is a computed-key lookup, which
+    // Next cannot inline, so this reported whatever the running process held —
+    // while `/terms` printed what the BUILD held. Driven on a production server
+    // with the values in the environment and absent from the build, this
+    // blocker went green while the page still said the trader is not named: a
+    // go-live check passing for a reason unrelated to what it tests, on the one
+    // finding that exists because of a legal obligation. The comment below
+    // records the PREVIOUS version of the same defect, when this read a
+    // variable name the page did not use.
+    legalEntityName: build.legalEntityName,
     // READ THE NAME THE PAGE READS.
     //
     // This checked NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS and told the
@@ -153,7 +178,7 @@ export function readLaunchEnv(
     // whole point is a legal obligation. The rendered name comes first; the
     // longer spelling is still accepted so anyone who already set it is not
     // punished for having read the old instruction.
-    legalEntityAddress: s("NEXT_PUBLIC_REGISTERED_ADDRESS") || s("NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS"),
+    legalEntityAddress: build.legalEntityAddress,
     vercelEnv: s("VERCEL_ENV"),
     // WHAT THE TRACKING TOKENS ARE SEALED WITH, and whether anything is
     // configured to send in the first place. Read together because the finding
@@ -356,7 +381,7 @@ export function launchReport(env: LaunchEnv): LaunchReport {
       id: "no-legal-entity", severity: "blocker",
       title: "The trader behind the site is not named",
       consequence: "A UK site selling to the public must identify the trader — legal name, geographic address, company number where one exists — before the customer is bound. The Terms currently say those details are not published here, which is honest but is not compliance, and it is also the first thing a cautious buyer looks for before entering a card.",
-      fix: "Set NEXT_PUBLIC_LEGAL_ENTITY_NAME and NEXT_PUBLIC_REGISTERED_ADDRESS (plus NEXT_PUBLIC_COMPANY_NUMBER and NEXT_PUBLIC_VAT_NUMBER if they apply), then redeploy. These are the exact names components/LegalEntity.tsx reads — setting any other spelling satisfies nothing.",
+      fix: "Set NEXT_PUBLIC_LEGAL_ENTITY_NAME and NEXT_PUBLIC_REGISTERED_ADDRESS (plus NEXT_PUBLIC_COMPANY_NUMBER and NEXT_PUBLIC_VAT_NUMBER if they apply), THEN REDEPLOY — they are baked into the build, so setting them in the dashboard alone changes nothing on the page, and this check will keep saying so until the next deployment. They are the exact names shared/legal-entity.ts reads; any other spelling satisfies nothing.",
     });
   }
 

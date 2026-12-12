@@ -14908,3 +14908,171 @@ the XSS hole — and one named the two per-hop guard calls that now live inside 
 - **Owner action:** `EMAIL_TRACKING_SECRET` and `CONNECTIONS_SECRET` to 32+ random characters, in
   the admin control centre or the hosting dashboard. Until then, in production, tracking tokens are
   not minted and a connection cannot be saved — a refusal, by design, rather than a published key.
+
+---
+
+## 66. The money path, walked end to end for the first time (§195, 2026-12-12)
+
+**Owner, after being told that eight months and one outbound message is a distribution
+problem rather than a product problem: *"Yes, switch to the money path and clear the
+blockers."***
+
+`docs/STATE.md` had carried the same sentence for months — the commercial loop is
+*"proven in parts, never end to end with a buyer"* — and the reason was mechanical, not
+mysterious. **With no Firebase Admin credentials there is no durable wallet, so the
+Stripe webhook correctly refuses to acknowledge a credit it cannot persist.** It answers
+500 so Stripe redelivers, rather than 200 while the ACUs vanish with the process. That
+refusal is right, and it meant the one step that decides whether this is a business —
+money in, plan out, credits spendable — **had never been executed anywhere, by anyone.**
+
+A Firestore **emulator** closes that gap, and the one that got started for §194's rules
+work is what made this possible on the same day. Google's own client libraries read
+`FIRESTORE_EMULATOR_HOST` and send every operation there instead of to Google, so a
+project id is all the SDK needs. The store is real — real transactions, real documents,
+real idempotency — and thrown away afterwards.
+
+### The emulator path, and the two guards on it
+
+`backend/firebase-admin.ts` gained the only branch that initialises without a credential.
+It is **announced** (`adminDiagnostics.emulator` carries the host, so every health report
+names it rather than appearing production-configured), and it **refuses to coexist with
+live money**: a `sk_live_`/`rk_live_` Stripe key beside an emulator host does not
+initialise at all, because a real payment must never be credited to a datastore that
+will be deleted. Both variables are in `ENV_TUNING`, where the list says what they are
+for and that no deployment ever sets them.
+
+### What `npm run drive:money` proves — 12 of 12, against a production build
+
+A real `next start`, a genuine HMAC signature over a genuine Stripe event shape posted at
+the live route, and **the balance read back by a second process**, because a route
+reporting its own success is not persistence.
+
+| | |
+|---|---|
+| A £49 invoice is accepted, verified and acknowledged | 200, 980 ACUs |
+| The credit and the plan are **durable** | balance 0 → 980, plan `growth`, read by a different client against the same Firestore |
+| The allowance matches the published pricing law | £49 × 20% × 100 = 980, and 980 landed (§174) |
+| A **redelivery** does not credit twice | repeat acknowledged, balance unchanged |
+| A **forged** delivery is refused and credits nothing | 400, balance unchanged |
+| The credits can be **spent** and the balance falls | 980 → 955 through the real engine, persisted |
+| A charge **beyond the balance** takes nothing | refused at 956 against 955 |
+| **Next month's** invoice credits again | 955 → 1,935 |
+| A paying customer is **protected from a mid-cycle price rise** | see below |
+
+Not proven, and not claimed: Stripe's acceptance of a live key, the DEPLOYED build's
+30-second webhook ceiling (§185), and a real card. Those are named at the end of every
+run rather than left to inference.
+
+### THE DEFECT THIS FOUND, and it had disabled a shipped feature for everybody
+
+`applyWebhookOutcome`'s transactional write set `planId` and **never set `cycle`**. The
+demo branch had the same hole from the other direction: it called
+`creditAcus(id, amount, outcome.planId)` and omitted the cycle argument that function has
+always accepted. The webhook is the **only** way a plan is activated in production, so
+**every paying customer there could ever be had `cycle: null`** — and `price-locks.ts`
+reads exactly that:
+
+```ts
+const onAPlan = Boolean(w && w.cycle && w.planId && w.planId !== "free");
+```
+
+False for all of them. So §175's mid-cycle price protection — built, tested, documented —
+answered *"this wallet has no subscription cycle, so the current price applies"* for every
+subscriber. **A provider-cost correction would have raised the price mid-month for the
+people who had already paid for that month: the precise harm that mechanism exists to
+prevent.** Recurring defect class #1 in its purest form: a value that exists on one side
+of a boundary and never crosses it. It was on `outcome.cycle`, it was stamped inside
+`lastCredit`, and it never reached `wallet.cycle`.
+
+**Why no test caught it is the more useful half.** `tests/price-locks.test.mjs` hands the
+engine a wallet built by hand — `{ cycle: "monthly", planId: "growth", … }` — and proves
+the engine right about that shape. The engine *was* right. **Nothing produced that
+shape**, and the file even asserts that `{ cycle: null, planId: "growth" }` gets no
+deferral, which is correct in isolation and was a description of every real customer. A
+hand-written fixture cannot catch that by construction, so the new test **builds the
+wallet through `applyWebhookOutcome` and feeds the result to the engine** — the two halves
+joined, no fixture in between.
+
+### The other join nobody was holding: checkout ↔ webhook
+
+`createSubscriptionCheckout` stamps the org id on the session and on the subscription;
+`orgIdFromEvent` reads it back off the event. The two lived in different files with
+nothing between them, and if they ever drifted the failure is the worst one on this path:
+**the customer pays, Stripe records a green delivery, the signature verifies, and the
+credit goes nowhere because there is no wallet to find.**
+
+`orgIdFromEvent` moved verbatim from the webhook route into `stripe-billing.ts`, beside
+the rest of Stripe's event shape, so `tests/checkout-request.test.mjs` can take the body
+the real builder produces, turn it into the events Stripe would send, and run them through
+the real reader. Both shapes are covered — `checkout.session.completed`, which carries the
+session's fields, and `invoice.paid`, **which carries none of them** and relies on
+`subscription_data[metadata]`, so a stamp on the session alone would credit month one and
+silently stop. Each of the three stamps is asserted **independently sufficient**, because
+a mutation sweep showed that asserting them together let a renamed key survive behind
+`client_reference_id`. Redundancy only ever exercised together is one working path and two
+unknowns.
+
+Also asserted: `mode: "subscription"` (not a one-off payment), the interval, the amount
+**in pence from the price table**, the success and cancel URLs, and — with no key — a demo
+link that says what to set rather than a 200 with no URL, which is how a willing buyer
+walks away.
+
+**`npm run mutate:money`: 7 of 7 killed**, including a renamed metadata key, a dropped
+subscription stamp, an annual plan billed monthly, a £49 plan sold for 49 pence, and the
+cycle defect above.
+
+### THE LAUNCH GATE WAS PASSING FOR THE WRONG REASON
+
+Driven, not read: a production server with `NEXT_PUBLIC_LEGAL_ENTITY_NAME` and
+`NEXT_PUBLIC_REGISTERED_ADDRESS` **present in the environment and absent from the build**
+answered
+
+- `GET /api/health/live` → the trading-identity blocker **gone**, `goPublic` clear
+- `GET /terms` → *"The operating entity's registered details are not yet published here."*
+
+The page renders a module-scope constant Next bakes into the build; the check read the same
+names through `s("NEXT_PUBLIC_…")`, a computed-key lookup Next **cannot** inline, so it read
+the live process. **An owner who pastes the values into the hosting dashboard and does not
+redeploy was told the legal blocker was cleared while the site still named nobody.** The
+comment already beside that finding records the *previous* version of the same defect, when
+it checked a variable name the page did not read — right name, wrong moment.
+
+`shared/legal-entity.ts` is now the single source: literal reads captured at module load,
+consumed by both the Terms page and the gate, which takes them as an injectable third
+argument so the boundary itself is testable. The fix text now says **THEN REDEPLOY** and
+why. Measured, so it is no longer an assumption: these values cannot be set without a
+deployment.
+
+### Verified
+
+**19 new assertions across three files** (`tests/checkout-request.test.mjs`,
+`tests/price-locks.test.mjs`, `tests/ico-registration.test.mjs`), **12 of 12 driver steps**,
+**7 of 7 money mutants killed**, and the build-vs-request fix mutation-checked on its own.
+**12 gates pass. 2,544 tests: 2,523 pass, 8 skip loudly, 12 fail — the same 12 DNS failures,
+confirmed by diffing the failure list name-by-name against the clean worktree baseline.**
+Lint, typecheck and build clean; `verify:drivers` 390 behaviours across 15 drivers, 0 broken.
+
+**Five of my own instruments were wrong, and the pattern is worth recording because it is
+now the dominant one:** I drove a production server that was serving **the build from before
+my fix**, so every step failed for a reason that was not the code — the driver now refuses to
+run when any source file is newer than `.next/BUILD_ID`, because a red run for a reason that
+is not the code is how people learn to ignore red runs. My step-2 assertion read
+`wallet.creditedAcu`, a field this route has never returned, so a delivery that credited 980
+ACUs reported as *"charged and served nothing"* — **and the same wrong field was already in
+`drive:commercial-loop`, where it would have cried wolf on the one deployment that works.**
+My price-lock fixture dated the rise two days *before* the payment, so the engine correctly
+answered `paid_after` and the step failed on correct behaviour. And four existing tests broke
+on behaviour-preserving changes and were rebound to the new source of truth rather than
+weakened.
+
+### Still open, and now precisely stated
+
+- **The trading identity needs two values only the owner has** — the registered address, and
+  the company number if one exists. They must go in Vercel and be followed by a redeploy;
+  the mechanism is proven, the data is missing, and I will not invent a company number in a
+  contract.
+- **Stripe's live key and the deployed webhook ceiling** are production facts:
+  `/api/health/stripe` answers the first, and Stripe's own dashboard (Developers → Webhooks →
+  send test event) answers the second.
+- **`CRON_SECRET`** still gates 16 scheduled routes, and `EMAIL_TRACKING_SECRET` /
+  `CONNECTIONS_SECRET` now refuse rather than improvise (§194).

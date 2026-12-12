@@ -43,9 +43,13 @@ async function authorise(req: NextRequest): Promise<{ ok: true; who: string } | 
   // route that only checks `x-cron-secret` is armed and never fires.
   const cron = cronAuthorised(req);
   if (cron.ok) return { ok: true, who: "scheduler" };
-  const auth = await requireAuth(req);
-  if (!auth.ok) return { ok: false, status: auth.status, error: `Unauthorised — ${cron.reason}. Sign in, or call it as the scheduler.` };
-  return { ok: true, who: auth.uid || "operator" };
+  // The manual trigger runs the sweep across EVERY brand and debits each owner's
+  // wallet, so it is not a normal-user action: only the scheduler (cron secret)
+  // or a platform admin may fire it. A plain signed-in user must not force
+  // off-schedule, cross-tenant spend.
+  const auth = await requireAuth(req, { scope: "platform_admin" });
+  if (!auth.ok) return { ok: false, status: auth.status, error: `Unauthorised — ${cron.reason}. Call it as the scheduler, or sign in as a platform admin.` };
+  return { ok: true, who: auth.uid || "admin" };
 }
 
 async function tick(nowISO: string) {

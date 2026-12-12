@@ -153,6 +153,40 @@ const keyLooksValid = Boolean(privateKey && /-----BEGIN [A-Z ]*PRIVATE KEY-----/
 
 let adminInitError: string | null = null;
 
+/**
+ * THE FIRESTORE EMULATOR — the one way to initialise without a credential, and
+ * the reason the money path can finally be proven.
+ *
+ * For eight months the honest answer to "does a payment provision the account?"
+ * was "nobody knows", and the reason was mechanical rather than mysterious:
+ * with no Admin credentials there is no durable wallet, so the Stripe webhook
+ * CORRECTLY refuses to acknowledge a credit it cannot persist (answering 500 so
+ * Stripe redelivers, rather than 200 while the ACUs vanish with the process).
+ * That refusal is right, and it meant the one step that matters most —
+ * money in, plan out — had never been executed anywhere.
+ *
+ * Google's own client libraries read `FIRESTORE_EMULATOR_HOST` and send every
+ * operation to that address instead of to Google, with no credential involved.
+ * So when it is set, a project id is the only thing the SDK needs. That is not
+ * a relaxation of the credential rules: it is a different destination.
+ *
+ * TWO GUARDS, because a throwaway datastore must never be mistaken for the
+ * real one:
+ *
+ *   • It is ANNOUNCED. `adminDiagnostics.emulator` carries the host, so every
+ *     health report names it. A deployment that somehow ended up here says so
+ *     in the first place an operator looks, rather than appearing configured.
+ *   • IT REFUSES TO COEXIST WITH LIVE MONEY. A live Stripe key plus an emulator
+ *     is the one combination that could take a real payment and write the
+ *     credit somewhere that will be thrown away. It does not initialise; it
+ *     records why, and the platform degrades exactly as it does with no
+ *     credentials at all — which is the safe state, not a new one.
+ */
+const emulatorHost = (process.env.FIRESTORE_EMULATOR_HOST || "").trim();
+const liveStripeKey = /^(sk|rk)_live_/.test((process.env.STRIPE_SECRET_KEY || "").trim());
+const emulatorProject = projectId || (process.env.FIRESTORE_EMULATOR_PROJECT || "").trim();
+const useEmulator = Boolean(emulatorHost && emulatorProject && !hasCreds && !liveStripeKey);
+
 // Initialise DEFENSIVELY. A malformed credential must NEVER crash the whole app —
 // cert() throwing here would 500 every route that imports this module. We catch,
 // record the exact reason, and degrade to demo mode (no persistence) so the site
@@ -170,8 +204,20 @@ if (hasCreds) {
       app = null;
     }
   }
+} else if (useEmulator) {
+  try {
+    app = getApps()[0] ?? initializeApp({ projectId: emulatorProject });
+    credSource = `firestore emulator at ${emulatorHost}`;
+  } catch (e) {
+    adminInitError = `The Firestore emulator at ${emulatorHost} could not be initialised: ${(e as Error).message}`;
+    app = null;
+  }
 } else {
-  adminInitError = `Missing credentials — projectId:${Boolean(projectId)} clientEmail:${Boolean(clientEmail)} privateKey:${Boolean(privateKey)}. Paste the whole service-account JSON into FIREBASE_PRIVATE_KEY.`;
+  adminInitError = emulatorHost && liveStripeKey
+    ? `FIRESTORE_EMULATOR_HOST is set (${emulatorHost}) alongside a LIVE Stripe key. Refusing both: a real payment must never be credited to a datastore that will be thrown away. Unset one of them.`
+    : emulatorHost && !emulatorProject
+      ? `FIRESTORE_EMULATOR_HOST is set (${emulatorHost}) but no project id is. Set FIREBASE_PROJECT_ID or FIRESTORE_EMULATOR_PROJECT.`
+      : `Missing credentials — projectId:${Boolean(projectId)} clientEmail:${Boolean(clientEmail)} privateKey:${Boolean(privateKey)}. Paste the whole service-account JSON into FIREBASE_PRIVATE_KEY.`;
 }
 
 // True only when the Admin SDK actually initialised — so callers that guard on
@@ -184,6 +230,13 @@ export const adminConfigured = Boolean(app);
 export const adminDiagnostics = {
   configured: Boolean(app),
   source: credSource,
+  /**
+   * The emulator host, when this process is talking to one — null in every
+   * normal deployment. Named rather than merely absent, because "configured"
+   * and "configured against a datastore that will be deleted" must never read
+   * the same in a health report.
+   */
+  emulator: useEmulator ? emulatorHost : null,
   hasProjectId: Boolean(projectId),
   hasClientEmail: Boolean(clientEmail),
   hasPrivateKey: Boolean(privateKey),

@@ -7880,8 +7880,15 @@ test("public site: the Terms name who the customer is contracting with", () => {
   // It identifies nobody, and UK law requires the legal name, registered address
   // and company number of a business trading online.
   const entity = readFileSync(new URL("../src/components/LegalEntity.tsx", import.meta.url), "utf8");
-  assert.match(entity, /NEXT_PUBLIC_LEGAL_ENTITY_NAME/);
-  assert.match(entity, /NEXT_PUBLIC_COMPANY_NUMBER/);
+  // THE VARIABLES MOVED TO ONE SOURCE, and this page now consumes it — because
+  // the go-live gate read these names at REQUEST time while this page read them
+  // from the BUILD, so the two disagreed whenever they were set without a
+  // redeploy (§195). The property is unchanged: the page is driven by those
+  // variables and renders nothing it was not given.
+  const source = readFileSync(new URL("../src/shared/legal-entity.ts", import.meta.url), "utf8");
+  assert.match(source, /NEXT_PUBLIC_LEGAL_ENTITY_NAME/);
+  assert.match(source, /NEXT_PUBLIC_COMPANY_NUMBER/);
+  assert.match(entity, /@\/shared\/legal-entity/, "the Terms page no longer reads the one source for the trader");
   // Never a plausible placeholder: an invented company number in a contract is
   // a fabrication in the one document where it is least defensible.
   assert.doesNotMatch(entity, /\b\d{7,8}\b/, "no invented company number");

@@ -290,3 +290,69 @@ test("with no store configured nothing is deferred by default, and nothing throw
   const timing = await locks.notePriceChange("avatar", 180, 100, "test");
   assert.ok(["immediate", "cleared"].includes(timing), timing);
 });
+
+// ---------------------------------------------------------------------------
+// THE JOIN THIS FILE WAS MISSING, AND IT IS WHY THE FEATURE SHIPPED DEAD.
+//
+// Every test above hands `lockedPriceAcu` a wallet built by hand —
+// `{ cycle: "monthly", planId: "growth", subscriptionCreditedAt: … }` — and
+// proves the engine is right about that shape. The engine WAS right. Nothing
+// ever produced that shape.
+//
+// `applyWebhookOutcome` is the only way a plan is activated: in production the
+// Stripe webhook is the sole writer. Its wallet write set `planId` and never
+// `cycle`, and the demo branch called `creditAcus` without the cycle argument
+// it has always accepted. So every paying customer had `cycle: null`, and
+// `onAPlan` — `Boolean(w && w.cycle && w.planId && w.planId !== "free")` — was
+// false for all of them. Line 112 of this file even asserts that
+// `{ cycle: null, planId: "growth" }` gets NO deferral, which is correct in
+// isolation and was a description of every real subscriber.
+//
+// A hand-written fixture cannot catch that, by construction. This test builds
+// the wallet THROUGH the payment path and feeds the result to the engine, so
+// the two halves are joined and the gap closes the moment either side moves.
+// Found by `npm run drive:money`, which ran the payment against a real
+// datastore for the first time.
+// ---------------------------------------------------------------------------
+test("THE WALLET A REAL PAYMENT PRODUCES IS ONE THE PRICE LOCK RECOGNISES", async () => {
+  const wallet = await import("../src/backend/wallet.ts");
+  const orgId = `lock-join-${Date.now().toString(36)}`;
+  const paidAt = "2026-10-05T09:00:00.000Z";
+
+  // The outcome `handleStripeEvent` produces for a £49 monthly invoice.
+  const applied = await wallet.applyWebhookOutcome(orgId, {
+    eventId: `evt_join_${Date.now().toString(36)}`,
+    eventType: "invoice.paid",
+    handled: true,
+    action: "renew",
+    planId: "growth",
+    cycle: "monthly",
+    acusAllocated: 980,
+    ledgerEntry: { type: "subscription_allocation", direction: "credit", amountAcu: 980, idempotencyKey: "join" },
+    payment: { amountMinor: 4900, currency: "GBP" },
+  });
+  assert.equal(applied.applied, true, `the payment was not applied: ${applied.reason}`);
+
+  const w = await wallet.getWallet(orgId);
+  assert.equal(w.planId, "growth");
+  assert.equal(w.cycle, "monthly",
+    "the payment path produced a wallet with no billing cycle — every price-lock test above then describes a customer that cannot exist");
+
+  // AND THE CONSEQUENCE, not just the field. A rise landing after this payment
+  // must not reach the cycle it was already paid for.
+  const riseAfterPayment = {
+    kind: "llm", fromAcu: 5, toAcu: 8, at: "2026-10-20T09:00:00.000Z", by: "admin", providerCostGbp: 0.02,
+  };
+  const r = locks.lockedPriceAcu({
+    currentAcu: 8,
+    providerCostGbp: 0.02,
+    rise: riseAfterPayment,
+    // subscriptionCreditedAt is stamped by the payment itself; overridden here
+    // only so the assertion does not depend on the clock this test runs at.
+    wallet: { ...w, subscriptionCreditedAt: paidAt },
+    nowISO: "2026-10-30T12:00:00.000Z",
+  });
+  assert.equal(r.deferred, true,
+    `a customer who paid through the real payment path was refused the protection: ${r.refusedDeferral} — ${r.why}`);
+  assert.equal(r.acu, 5, "they were charged the risen price for a cycle they had already paid for");
+});

@@ -710,6 +710,29 @@ export async function applyWebhookOutcome(orgId: string, outcome: WebhookOutcome
         owedAcu: owedBefore - settled + unrecovered,
         lifetimeCreditedAcu: cur.lifetimeCreditedAcu + credit,
         planId: outcome.planId ?? cur.planId,
+        // THE CYCLE, WHICH NEVER CROSSED THIS BOUNDARY — found by driving the
+        // money path against a real datastore for the first time.
+        //
+        // `outcome.cycle` is parsed from the Stripe event and stamped into
+        // `lastCredit`, and the wallet's own `cycle` field was never written
+        // here. The webhook is the ONLY way a plan is activated in production,
+        // so every real subscriber had `cycle: null` — and
+        // `price-locks.ts:162` reads exactly that:
+        //
+        //     onAPlan = Boolean(w && w.cycle && w.planId && w.planId !== "free")
+        //
+        // False for everybody, so §175's mid-cycle price protection answered
+        // "this wallet has no subscription cycle, so the current price applies"
+        // for every paying customer there could ever be. A provider-cost
+        // correction would have raised the price mid-month for the people who
+        // had already paid for that month — the precise harm that mechanism was
+        // built to prevent, built, tested, and connected to nothing.
+        //
+        // Treated exactly like `planId`: set when the event carries one, kept
+        // otherwise, and still overridden by `entitlementPatch` below, which
+        // nulls it on a downgrade. A top-up carries no cycle and so moves
+        // nothing.
+        cycle: outcome.cycle ?? cur.cycle,
         // A payment clears any lapse: paying again is the whole point.
         ...(activatesPlan ? { lapsedAt: null, graceUntil: null } : {}),
         // An annual payment schedules its remaining instalments. A RENEWAL
@@ -781,7 +804,13 @@ export async function applyWebhookOutcome(orgId: string, outcome: WebhookOutcome
   const before = await getWallet(id);
   const owedBefore = Math.max(0, Math.round(before.owedAcu || 0));
   const settled = Math.min(owedBefore, credit);
-  const credited = await creditAcus(id, credit - settled, outcome.planId);
+  // THE CYCLE HERE TOO, and it mattered more than the durable path did: this is
+  // the branch every test ran on. `creditAcus` has taken a cycle argument all
+  // along and this call omitted it, so demo mode produced the same
+  // `cycle: null` wallet as production — which is why no test ever saw the
+  // defect. "The path a customer takes is the path that was tested" only holds
+  // if the two paths agree.
+  const credited = await creditAcus(id, credit - settled, outcome.planId, outcome.cycle ?? undefined);
   const taken = Math.min(credited.balanceAcu, reversal);
   const unrecovered = reversal - taken;
   const patch = {
