@@ -17,7 +17,7 @@ if (typeof window !== "undefined") {
 import { detectRenderGap, classifyBlock, type RenderGap, type BlockVerdict } from "@/backend/render-gap";
 import { TITLE_MIN, TITLE_MAX, DESC_MIN, DESC_MAX, DESC_THIN, titleOk, descriptionOk, descriptionThin } from "@/shared/seo-limits";
 import { aiReadability } from "@/shared/ai-readability";
-import { blockedUrlReason, blockedAddressReason, MAX_REDIRECTS } from "@/shared/net-guard";
+import { blockedUrlReason, blockedAddressReason, normaliseHttpUrl, MAX_REDIRECTS } from "@/shared/net-guard";
 import { refuseResponseEncoding, RefusedEncodingError, REQUESTED_ENCODING } from "@/shared/hostile-encoding";
 
 export type Severity = "pass" | "warn" | "fail";
@@ -115,12 +115,13 @@ export type CrawlReport = {
   error?: string;
 };
 
-function normaliseUrl(raw: string): string | null {
-  const t = (raw || "").trim();
-  if (!t) return null;
-  const withScheme = /^https?:\/\//i.test(t) ? t : `https://${t}`;
-  try { const u = new URL(withScheme); return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : null; } catch { return null; }
-}
+// Delegated to `shared/net-guard.ts`, which owns every rule about what a
+// fetchable address is. This was four lines here and the same four in the
+// security scan, including the same hole: a non-http scheme was PREFIXED rather
+// than refused, so `file:///etc/passwd` turned into a request to a host called
+// "file" and the person was told it "could not be read" instead of being told
+// that only http and https can be audited.
+const normaliseUrl = (raw: string): string | null => normaliseHttpUrl(raw);
 
 /**
  * Does this hostname resolve somewhere we are allowed to fetch?
@@ -173,13 +174,19 @@ async function resolvesPublicly(hostname: string): Promise<string | null> {
 /**
  * Fetch a page the PUBLIC asked us to fetch.
  *
+ * EXPORTED because there are now three readers — the audit, the deep crawler
+ * and the security scan — and §194's finding was that the deep crawler had its
+ * own fetcher with no destination gate at all. One guarded fetcher, used by
+ * everything, or the next feature adds the hole back. The security scan needs
+ * the response HEADERS, which is the one thing `crawlSite` does not return.
+ *
  * Redirects are followed by hand rather than by `redirect: "follow"`, because
  * following automatically re-introduces exactly what the checks above prevent: a
  * public URL that answers 302 to http://169.254.169.254/ is fetched by the
  * runtime with no further questions asked. Every hop is checked as if it were
  * the address originally typed in.
  */
-async function fetchPage(url: string, timeoutMs = 12_000): Promise<{ status: number; finalUrl: string; html: string; ms: number; headers: Headers | null } | null> {
+export async function fetchPage(url: string, timeoutMs = 12_000): Promise<{ status: number; finalUrl: string; html: string; ms: number; headers: Headers | null } | null> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   const start = Date.now();

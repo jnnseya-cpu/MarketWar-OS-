@@ -37,6 +37,8 @@ const RUN = [
   // the fast list because an XSS proof that only runs when somebody remembers
   // to type its name is how the hole got in.
   "xss",
+  // The website security scan, both tiers, against its own pair of servers.
+  "security",
 ];
 
 /** Hermetic but too slow for every run. Named, not hidden. */

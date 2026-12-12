@@ -92,6 +92,33 @@ const BLOCKED_SUFFIXES = [".local", ".internal", ".localhost", ".home.arpa"];
 const BLOCKED_NAMES = new Set(["localhost", "metadata", "metadata.google.internal"]);
 
 /**
+ * The typed address, normalised — or null when it is not a web address at all.
+ *
+ * ONE PLACE, because two readers had the same four lines and therefore the same
+ * hole: the scheme test only recognised http(s), so anything else was PREFIXED
+ * rather than refused and `file:///etc/passwd` became a request to a host
+ * called "file". Harmless by luck, and the person was told the site "could not
+ * be read" when the truth is that only http and https can be audited — a
+ * refusal for the wrong reason, which is this repository's second catalogued
+ * defect class.
+ *
+ * A scheme that is not http(s) returns null here; the caller then asks
+ * `blockedUrlReason` for the sentence to show.
+ */
+export function normaliseHttpUrl(raw: string): string | null {
+  const t = (raw || "").trim();
+  if (!t) return null;
+  // Any scheme at all, including the ones we will not follow.
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(t)?.[1]?.toLowerCase();
+  if (scheme && scheme !== "http" && scheme !== "https") return null;
+  const withScheme = scheme ? t : `https://${t}`;
+  try {
+    const u = new URL(withScheme);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : null;
+  } catch { return null; }
+}
+
+/**
  * The reason this URL may not be fetched, or null when it is allowed.
  *
  * Returns a SENTENCE, because this is shown to a member of the public who most

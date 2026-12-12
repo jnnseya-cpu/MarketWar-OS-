@@ -80,6 +80,7 @@
     "drive:defects": "node scripts/drive-defects.mjs",
     "drive:xss": "node --import tsx scripts/drive-xss.mjs",
     "drive:money": "node --import tsx scripts/drive-money.mjs",
+    "drive:security": "NODE_ENV=test node --import tsx scripts/drive-security.mjs",
     "mutate:security": "node scripts/mutate-security.mjs",
     "mutate:money": "node scripts/mutate-money.mjs"
   },
