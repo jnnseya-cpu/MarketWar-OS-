@@ -39,6 +39,8 @@ const RUN = [
   "xss",
   // The website security scan, both tiers, against its own pair of servers.
   "security",
+  // A list of businesses into a list of drafts, with the refusals explained.
+  "outreach",
 ];
 
 /** Hermetic but too slow for every run. Named, not hidden. */
