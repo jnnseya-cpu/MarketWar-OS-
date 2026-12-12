@@ -15367,3 +15367,116 @@ warnings: `CRON_SECRET` and `AI_MONTHLY_CEILING_USD`.
 - **`CONNECTIONS_SECRET`** and **`AUDIT_QUOTA_SALT`** — both refuse rather than improvise
   (§194), so the features behind them are off rather than insecure.
 - **A real card.** Everything up to the charge is proven; the charge itself is not.
+
+## 70. Our own scanner's findings about us, executed as the AI builder it writes prompts for (§201, 2026-12-12)
+
+The owner pasted back the agent prompt that `/security` generated for `marketwaros.com` — the exact
+artefact §197 exists to produce — and asked for it to be carried out. It named three fixes "smallest
+change first", required the diff for each before moving on, and ended: *"Do not change anything that is
+not on this list. If a fix cannot be made in this codebase because the hosting platform controls it,
+say so instead of writing code that will not take effect."* That instruction is honoured literally
+below, including where it meant writing no code at all.
+
+**THE PROMPT SAID "4 ISSUE(S)" ABOVE THREE INSTRUCTIONS, AND THAT WAS OUR BUG.** The count summed
+every finding whose severity was not `ok`, and `"unknown"` is a severity this scanner deliberately
+has: a probe path that answered 500 is not "not served", and §198 added `unknown` rather than let a
+broken server read as a clean one. An `unknown` is not an issue to fix — it is a measurement that did
+not land — so a prompt that counts it tells the builder to fix something nobody can name. One
+predicate in `src/app/api/security-scan/route.ts`, now `f.severity !== "ok" && f.severity !==
+"unknown"`. **This is the recurring defect in its usual direction: the instrument disagreeing with the
+report it prints, and disagreeing upward.**
+
+### Item 3 — `security.txt`, and the mailbox that must exist
+
+`public/.well-known/security.txt` is served by Next's static handler as `text/plain` with no build
+step to arrange, which answers the prompt's "make sure the build copies it to the deployed output":
+nothing copies it, the directory IS the deployed output.
+
+`Contact:` is **`https://www.marketwaros.com/contact`**, a URL rather than an invented address. RFC
+9116 permits either, and the choice is not cosmetic: **a security.txt naming a mailbox that bounces is
+worse than having none**, because a researcher who finds something real concludes nobody is listening
+and publishes instead. The `/contact` page exists and is monitored. `Expires` is 2027-12-12,
+`Preferred-Languages` is `en, fr` (French is the premier translation, §188), and `Canonical` names the
+file's own URL so a copy served from anywhere else is detectable as a copy.
+
+### Item 2 — a Content-Security-Policy, shipped report-only exactly as asked
+
+The site has had a CSP for months. The scanner's finding is narrower and correct: `script-src` carries
+`'unsafe-inline'`, which is the directive that makes the rest of the policy decorative against
+injected script. **Removing it is a one-word change that would have broken the site**, and the
+evidence for that is now recorded rather than assumed.
+
+What needs inline script today: `SiteJsonLd` and `FaqJsonLd` (in the ROOT layout, so on all 98
+pages), `CookieConsent` (the tag loaders, after consent), and **Next's own bootstrap and flight-data
+scripts, which no application change removes**.
+
+So `next.config.mjs` now emits `Content-Security-Policy-Report-Only` ALONGSIDE the enforced header.
+`cspReportOnly` differs from `csp` in exactly two ways — no `'unsafe-inline'` in `script-src`, plus
+`report-uri /api/csp-report` — and is built from the same string so the two cannot drift apart
+silently. `src/backend/csp-reports.ts` normalises a report to `{directive, blocked}` and counts
+distinct kinds in memory, capped at `MAX_KINDS = 200`: **violations are attacker-influenced volume and
+must never become unbounded database writes**, which is the same reasoning that bounds every other
+public write on this platform. `src/app/api/csp-report/route.ts` accepts the POST from any visitor
+(rate-limited, 16 KB cap, **always 204 — a report endpoint that returns an error teaches a browser to
+stop reporting**) and gates the GET behind platform-admin or a `CRON_SECRET` bearer.
+
+**`verdict()` RETURNS `safeToEnforce: null` ON AN EMPTY LIST, AND SAYS WHY.** An empty report list is
+equally consistent with "nothing breaks" and "nobody visited", and a boolean cannot hold that
+difference. This is the §190 lesson in a new place: a check that passes for a reason unrelated to what
+it tests.
+
+**Driven on a production build in a real browser**, over `/`, `/security`, `/audit` and `/terms`: both
+headers served, **0 enforced blocks**, the JSON-LD still in the DOM, every page still interactive, and
+**96 statically rendered pages, before the change and after — which is the entire point of
+report-only**. The only build delta is one more DYNAMIC route: the reporting endpoint itself. The report
+endpoint received 9 posts, and `GET /api/csp-report` answered `safeToEnforce: false` on **1 distinct
+violation: `script-src-elem` / `inline`**. That one line is the whole decision: enforcing today breaks
+inline script on every page.
+
+**ENFORCEMENT IS AN OWNER DECISION BECAUSE IT HAS A PRICE.** The fix is a per-request nonce; a nonce
+must be read in the root layout via `headers()`; `headers()` makes the layout dynamic; **all 96 static pages
+become dynamic**, costing the static delivery that makes this site fast and cheap. The alternative,
+`'strict-dynamic'` with hashes, cannot cover Next's per-build flight data. So the policy stays
+report-only until the verdict says otherwise, and the verdict is published rather than guessed.
+
+### Item 1 — the DNS record, which this codebase cannot write
+
+DMARC is the scanner's one CRITICAL about us: `v=DMARC1; p=none` with **no `rua=`**, so our From is
+spoofable and we are told nothing about it. The prompt itself demanded the right sequence — *"list the
+services first and ask me to confirm the list before writing the records"* — and that is where this
+item correctly stops. **A `p=quarantine` published while one legitimate sender is missing from SPF
+stops this company's own invoices being delivered**, and only the owner knows whether anything sends
+as the domain besides our pool. `MW_DMARC_RUA` is unset, so the aggregate reports have nowhere to go
+even at `p=none`. The question and the exact record are in the reply; **no code was written, because
+no code can take effect here** — which is the clause the prompt asked to be honoured instead of
+pretending.
+
+### Verified
+
+`tests/csp-rollout.test.mjs` — **9 tests**: both report shapes are understood and the directive reduced
+to its name, a blocked host is reduced to its origin and the page loses its query string (**a
+violation counter must not become a log of which pages visitors read**), repeats are counted rather
+than stored, the cap evicts the RAREST and never the newest, an empty list yields `null` and not
+`true`, a script violation refuses enforcement while a style-only one does not, the two policies
+differ in exactly the one directive and the report-only one carries `report-uri`, the POST is accepted
+from an anonymous caller and 204s on junk/oversized/empty bodies while the GET refuses one, and the
+`security.txt` names a Contact whose page EXISTS IN THIS REPOSITORY with an Expires still in the
+future.
+
+**`npm run mutate:csp` — 10 mutants, 10 killed, 0 survived.** The interesting one is recorded in that
+script: the first "POST demands a credential" mutant inserted `requireAuth` and **SURVIVED, correctly
+** — with no Firebase Admin `requireAuth` returns `{ok:true, enforced:false}`, so the mutant refused
+nobody. That is the trap STATE.md §7 names in one line and it is the second time this session a
+mutant has measured something other than what it was aimed at. Rewritten to check the bearer header
+directly, it dies.
+
+Full suite **2,583 tests** at the 12-failure DNS baseline, diffed by name; `verify:drivers` 423
+behaviours across 17 drivers, 0 broken; 11 gates pass; `npm run build` exit 0 with **96 static pages, unchanged**;
+the one build delta is `/api/csp-report` arriving as a dynamic route.
+
+**AND THE COUNT ITSELF WAS WRONG THE FIRST TIME I MEASURED IT.** An earlier run of this work read
+"95 static pages" out of the build log with a grep whose alternation silently missed the first and last
+rows of Next's route tree. Re-measured with one instrument across three build logs — before the CSP
+work, after it, and after the tests — the answer is 96 every time. It changes no decision, which is
+exactly why it is recorded: **the instrument was wrong by a small amount in the direction of a
+rounder-sounding number**, and that is the same class as every other entry in §6 of STATE.md.
