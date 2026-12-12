@@ -99,3 +99,72 @@ test("it is catalogued, so the one diagnostic that answers 'what does this deplo
   assert.equal(entry.secret, false, "a public register entry is not a credential");
   assert.equal(entry.group, "Legal");
 });
+
+// ---------------------------------------------------------------------------
+// THE GO-LIVE GATE READS THE BUILD, NOT THE REQUEST.
+//
+// Measured on a production server, not reasoned about: with
+// NEXT_PUBLIC_LEGAL_ENTITY_NAME and NEXT_PUBLIC_REGISTERED_ADDRESS present in
+// the server's environment but absent from the build,
+//
+//   GET /api/health/live  →  the trading-identity blocker GONE, goPublic clear
+//   GET /terms            →  "registered details are not yet published here"
+//
+// because the page renders a module-scope constant Next bakes in, while the
+// check used `s("NEXT_PUBLIC_…")` — a computed-key lookup Next cannot inline,
+// so it read the live process. An owner who pastes the values into the hosting
+// dashboard and does not redeploy was therefore told the legal blocker was
+// cleared while the site still named nobody. That is the same defect class as
+// the comment already beside this finding (which checked a variable name the
+// page did not read), one level deeper: right name, wrong moment.
+// ---------------------------------------------------------------------------
+test("A DASHBOARD CHANGE WITH NO REDEPLOY DOES NOT CLEAR THE TRADING-IDENTITY BLOCKER", async () => {
+  const { readLaunchEnv, launchReport } = await import("../src/backend/launch-check.ts");
+
+  // The environment an owner would have after pasting the values in and NOT
+  // redeploying: the variables are set in the process, and the build has
+  // nothing. Only `VERCEL_ENV=production` makes this a public-launch check.
+  const envWithValues = {
+    VERCEL_ENV: "production",
+    NEXT_PUBLIC_LEGAL_ENTITY_NAME: "Set In The Dashboard Ltd",
+    NEXT_PUBLIC_REGISTERED_ADDRESS: "1 Dashboard Street, London",
+  };
+  const notInTheBuild = { legalEntityName: "", legalEntityAddress: "" };
+
+  const stale = launchReport(readLaunchEnv(envWithValues, undefined, notInTheBuild));
+  const staleFinding = stale.findings.find((f) => f.id === "no-legal-entity");
+  assert.ok(staleFinding, "the gate cleared the legal blocker from variables the page cannot see");
+  assert.equal(staleFinding.severity, "blocker");
+  assert.match(staleFinding.fix, /REDEPLOY/,
+    "the fix must say a redeploy is required, or the owner repeats the same mistake");
+
+  // And once it IS in the build, the blocker goes — including when the live
+  // environment has nothing, which is what a Vercel build-time variable looks
+  // like from inside a running server.
+  const inTheBuild = { legalEntityName: "Really In The Build Ltd", legalEntityAddress: "2 Build Road, London" };
+  const fresh = launchReport(readLaunchEnv({ VERCEL_ENV: "production" }, undefined, inTheBuild));
+  assert.equal(fresh.findings.some((f) => f.id === "no-legal-entity"), false,
+    "the blocker survived a build that does name the trader");
+});
+
+test("the page and the gate read ONE source for the trader's details", async () => {
+  // Not a grep for a variable name: both modules are imported and asked.
+  // `shared/legal-entity.ts` captures the literal reads at module load, so this
+  // also pins the semantics — a later edit that makes either side re-read
+  // `process.env` per request puts the two back out of step.
+  const shared = await import("../src/shared/legal-entity.ts");
+  const component = await import("../src/components/LegalEntity.tsx");
+  assert.equal(component.legalEntityConfigured, shared.legalEntityConfigured,
+    "the Terms page and the shared source disagree about whether the trader is named");
+
+  const before = shared.legalEntityConfigured;
+  process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME = "Changed After Load Ltd";
+  process.env.NEXT_PUBLIC_REGISTERED_ADDRESS = "3 Late Lane";
+  try {
+    assert.equal(shared.legalEntityConfigured, before,
+      "the trading identity was re-read after module load — in a real build that value is baked in, so a module that re-reads it reports something the page will never show");
+  } finally {
+    delete process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME;
+    delete process.env.NEXT_PUBLIC_REGISTERED_ADDRESS;
+  }
+});

@@ -3321,28 +3321,61 @@ test("the trader's details clear the blocker only when the footer can print them
   const { readFileSync } = await import("node:fs");
   const lc = await import("../src/backend/launch-check.ts");
   const component = readFileSync(new URL("../src/components/LegalEntity.tsx", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../src/shared/legal-entity.ts", import.meta.url), "utf8");
 
-  // The names the RENDERER reads are the names the check must accept.
-  assert.match(component, /NEXT_PUBLIC_REGISTERED_ADDRESS/);
-  assert.match(component, /NEXT_PUBLIC_LEGAL_ENTITY_NAME/);
+  // ONE SOURCE NOW, and this test is why it had to become one (§195). The check
+  // read these names at REQUEST time while the page read them from the BUILD,
+  // so on a production server with the values in the environment and absent
+  // from the build, the blocker went green while the page still said the trader
+  // is not named. Both sides read `shared/legal-entity.ts`; the names the
+  // RENDERER reads are still the names the check must accept.
+  assert.match(source, /NEXT_PUBLIC_REGISTERED_ADDRESS/);
+  assert.match(source, /NEXT_PUBLIC_LEGAL_ENTITY_NAME/);
+  assert.match(component, /@\/shared\/legal-entity/, "the footer no longer reads the shared source");
+
+  // And the whole path is driven: environment → the module both sides read →
+  // the gate. A fresh import per case, because the module captures its values
+  // at load exactly as a build bakes them in.
+  const resolve = async (env, tag) => {
+    const saved = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      const m = await import(`../src/shared/legal-entity.ts?case=${tag}`);
+      return { name: m.LEGAL_ENTITY.name, address: m.LEGAL_ENTITY.address, configured: m.legalEntityConfigured };
+    } finally {
+      for (const k of Object.keys(env)) delete process.env[k];
+      Object.assign(process.env, saved);
+    }
+  };
 
   const base = {
     VERCEL_ENV: "production",
     STRIPE_SECRET_KEY: "sk_live_x", STRIPE_WEBHOOK_SECRET: "whsec_x",
-    ANTHROPIC_API_KEY: "k", NEXT_PUBLIC_LEGAL_ENTITY_NAME: "JNN Groupe Ltd",
+    ANTHROPIC_API_KEY: "k",
   };
-  const without = lc.launchReport(lc.readLaunchEnv({ ...base }));
+  const NAME = { NEXT_PUBLIC_LEGAL_ENTITY_NAME: "JNN Groupe Ltd" };
+
+  const nameOnly = await resolve(NAME, "name-only");
+  assert.equal(nameOnly.configured, false, "a name with no address names no trader");
+  const without = lc.launchReport(lc.readLaunchEnv({ ...base, ...NAME }, undefined,
+    { legalEntityName: nameOnly.name, legalEntityAddress: nameOnly.address }));
   assert.ok(without.findings.some((x) => x.id === "no-legal-entity"),
     "with no address the trader is not named and that is a blocker");
 
   // The name the page reads clears it...
-  const withRendered = lc.launchReport(lc.readLaunchEnv({ ...base, NEXT_PUBLIC_REGISTERED_ADDRESS: "1 High St, London" }));
+  const rendered = await resolve({ ...NAME, NEXT_PUBLIC_REGISTERED_ADDRESS: "1 High St, London" }, "rendered");
+  assert.equal(rendered.configured, true, "the address the footer prints did not configure the trader");
+  const withRendered = lc.launchReport(lc.readLaunchEnv({ ...base }, undefined,
+    { legalEntityName: rendered.name, legalEntityAddress: rendered.address }));
   assert.ok(!withRendered.findings.some((x) => x.id === "no-legal-entity"),
     "the address the footer prints must be the address that clears the blocker");
 
   // ...and so does the older spelling, because somebody may have set it on the
   // strength of the instruction that was wrong.
-  const withLegacy = lc.launchReport(lc.readLaunchEnv({ ...base, NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS: "1 High St, London" }));
+  const legacy = await resolve({ ...NAME, NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS: "1 High St, London" }, "legacy");
+  assert.equal(legacy.configured, true, "the older spelling stopped being accepted");
+  const withLegacy = lc.launchReport(lc.readLaunchEnv({ ...base }, undefined,
+    { legalEntityName: legacy.name, legalEntityAddress: legacy.address }));
   assert.ok(!withLegacy.findings.some((x) => x.id === "no-legal-entity"));
 });
 

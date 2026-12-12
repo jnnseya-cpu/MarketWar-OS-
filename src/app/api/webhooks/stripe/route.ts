@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   verifyStripeSignature, handleStripeEvent, brandRevenueFromEvent, demoStripe, webhookEndpointUrl,
-  HANDLED_EVENTS, SUBSCRIBE_EVENTS, type StripeEventLike,
+  HANDLED_EVENTS, SUBSCRIBE_EVENTS, orgIdFromEvent, type StripeEventLike,
 } from "@/backend/stripe-billing";
 import { recordEvent } from "@/backend/ledger";
 import { applyWebhookOutcome } from "@/backend/wallet";
@@ -12,24 +12,6 @@ import { getWallet } from "@/backend/wallet";
 import { adminAuth, adminConfigured } from "@/backend/firebase-admin";
 import { clickIdsFromMetadata } from "@/shared/click-attribution";
 import { withStoreDeadline } from "@/shared/store-failure";
-
-// Locate the org whose wallet a payment credits. MarketWar-created checkouts stamp
-// the id three ways (client_reference_id + metadata.orgId + metadata.marketwar_org_id)
-// so both the initial session event and every recurring invoice can find it.
-function orgIdFromEvent(event: StripeEventLike): string {
-  const obj = (event.data?.object ?? {}) as Record<string, unknown>;
-  const meta = (obj.metadata as Record<string, unknown> | undefined) ?? {};
-  const candidates = [
-    obj.client_reference_id,
-    meta.orgId,
-    meta.marketwar_org_id,
-    // invoice.paid nests subscription metadata under lines/subscription_details.
-    ((obj.subscription_details as Record<string, unknown> | undefined)?.metadata as Record<string, unknown> | undefined)?.orgId,
-    ((obj.subscription_details as Record<string, unknown> | undefined)?.metadata as Record<string, unknown> | undefined)?.marketwar_org_id,
-  ];
-  for (const c of candidates) { if (typeof c === "string" && c.trim()) return c.trim(); }
-  return "";
-}
 
 /**
  * When the money actually moved, according to Stripe.

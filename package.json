@@ -79,7 +79,9 @@
     "drive:french": "node scripts/drive-french.mjs",
     "drive:defects": "node scripts/drive-defects.mjs",
     "drive:xss": "node --import tsx scripts/drive-xss.mjs",
-    "mutate:security": "node scripts/mutate-security.mjs"
+    "drive:money": "node --import tsx scripts/drive-money.mjs",
+    "mutate:security": "node scripts/mutate-security.mjs",
+    "mutate:money": "node scripts/mutate-money.mjs"
   },
   "dependencies": {
     "firebase": "^12.16.0",

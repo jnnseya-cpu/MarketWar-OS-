@@ -51,6 +51,15 @@ const SLOW = {
 
 /** Needs something this container has not got; each one says so itself now. */
 const BLOCKED_HERE = {
+  // THE MONEY PATH, and the one driver whose precondition is worth stating in
+  // full: it needs a Firestore EMULATOR, because without a durable store the
+  // Stripe webhook rightly refuses to acknowledge a credit it cannot persist —
+  // which is exactly why "does a payment provision the account?" had never been
+  // answered. It is not in RUN because 600+ packages of emulator do not belong
+  // in this repo's dependencies; it prints the two commands to start one and
+  // claims nothing when there is none. Run it by hand before any release that
+  // touches billing: `npm run drive:money`.
+  "drive:money": "needs a Firestore emulator (it prints how to start one) and a fresh production build",
   "drive:capi": "needs Firebase Admin",
   "drive:loop": "needs the platform running on :3000",
   "drive:modules": "needs the platform running on :3000",

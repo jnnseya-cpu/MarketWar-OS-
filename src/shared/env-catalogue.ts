@@ -185,6 +185,31 @@ export const ENV_CATALOGUE: EnvVar[] = [
  * a readiness report would bury the fourteen that actually gate a feature.
  */
 export const ENV_TUNING: string[] = [
+  // THE PROOF HARNESS FOR THE MONEY PATH, and nothing else. Set these two and
+  // `firebase-admin` initialises against a local Firestore emulator instead of
+  // Google — Google's own client libraries read the first name and change
+  // destination, so no credential is involved and no real data can be touched.
+  // It exists because the Stripe webhook rightly refuses to acknowledge a
+  // credit it cannot persist, which meant "a payment provisions the account"
+  // had never been executed anywhere. `npm run drive:money` sets both.
+  //
+  // Neither is ever set on a deployment. If one somehow were, two things
+  // happen: `adminDiagnostics.emulator` names the host in every health report,
+  // and a LIVE Stripe key beside it refuses to initialise at all rather than
+  // crediting real money to a datastore that will be thrown away.
+  // AN ACCEPTED ALIAS, NOT A KEY TO ADD. An earlier version of the go-live
+  // check told operators to set this longer name while the page read
+  // NEXT_PUBLIC_REGISTERED_ADDRESS; the instruction was corrected and the long
+  // name kept working, so nobody who followed the old docs is punished for it.
+  // It is here rather than in ENV_CATALOGUE because that list is what an owner
+  // works through — adding an alias to it would tell them to set a second
+  // variable for a value they have already set, and would move a count three
+  // documents quote. Listed all the same: `shared/legal-entity.ts` reads it as
+  // a literal now, and an accepted variable that appears on no list is one
+  // nobody can audit.
+  "NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS",
+  "FIRESTORE_EMULATOR_HOST",
+  "FIRESTORE_EMULATOR_PROJECT",
   // How long one DNS query may take while a campaign waits on it, default 4s
   // with a single try. `backend/address-verify.ts` resolves every recipient
   // domain before a send, and the DEFAULT Node resolver retries for several

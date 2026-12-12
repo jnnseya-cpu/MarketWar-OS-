@@ -496,3 +496,29 @@ export function demoStripe() {
     ],
   };
 }
+
+// WHOSE WALLET A PAYMENT CREDITS — here, with the rest of Stripe's event shape.
+//
+// This lived in the webhook route, one file away from `createSubscriptionCheckout`
+// which writes the very fields it reads. Nothing held the two together, and the
+// failure mode if they ever drifted is the worst one on the money path: the
+// payment succeeds, Stripe records a 200, and the credit goes nowhere because
+// the org id could not be found. Moved verbatim so a test can assert the join
+// (`tests/checkout-request.test.mjs`) instead of two files agreeing by luck.
+// Locate the org whose wallet a payment credits. MarketWar-created checkouts stamp
+// the id three ways (client_reference_id + metadata.orgId + metadata.marketwar_org_id)
+// so both the initial session event and every recurring invoice can find it.
+export function orgIdFromEvent(event: StripeEventLike): string {
+  const obj = (event.data?.object ?? {}) as Record<string, unknown>;
+  const meta = (obj.metadata as Record<string, unknown> | undefined) ?? {};
+  const candidates = [
+    obj.client_reference_id,
+    meta.orgId,
+    meta.marketwar_org_id,
+    // invoice.paid nests subscription metadata under lines/subscription_details.
+    ((obj.subscription_details as Record<string, unknown> | undefined)?.metadata as Record<string, unknown> | undefined)?.orgId,
+    ((obj.subscription_details as Record<string, unknown> | undefined)?.metadata as Record<string, unknown> | undefined)?.marketwar_org_id,
+  ];
+  for (const c of candidates) { if (typeof c === "string" && c.trim()) return c.trim(); }
+  return "";
+}

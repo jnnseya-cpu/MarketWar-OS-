@@ -93,7 +93,8 @@ test("THE THREE BLOCKERS IN THE DOCUMENT ARE THE THREE THE GATE REPORTS", async 
   // a check that passes for a reason unrelated to what it tests — the exact
   // fault this file exists to prevent elsewhere.
   const lc = await import("../src/backend/launch-check.ts");
-  const empty = lc.launchReport(lc.readLaunchEnv({ VERCEL_ENV: "production" }));
+  const empty = lc.launchReport(lc.readLaunchEnv({ VERCEL_ENV: "production" }, undefined,
+    { legalEntityName: "", legalEntityAddress: "" }));
   const blockers = empty.findings.filter((f) => f.severity === "blocker");
 
   assert.equal(blockers.length, 3, `the gate reports ${blockers.length} blockers on an empty production environment: ${blockers.map((b) => b.id).join(", ")}`);
@@ -123,9 +124,14 @@ test("THE THREE BLOCKERS IN THE DOCUMENT ARE THE THREE THE GATE REPORTS", async 
     NEXT_PUBLIC_LEGAL_ENTITY_NAME: "A Company Ltd",
     NEXT_PUBLIC_REGISTERED_ADDRESS: "1 Street, London",
   };
+  // THE TRADING IDENTITY IS BAKED INTO THE BUILD, so setting it in `asLive`
+  // alone can no longer clear that blocker — and that is the point of the third
+  // argument. Simulating it here as "set, and deployed" is what the document
+  // instructs the owner to do; `tests/ico-registration.test.mjs` holds the
+  // other half, that the environment WITHOUT a redeploy does not clear it.
   const ready = lc.launchReport(lc.readLaunchEnv(asLive, {
     adminConfigured: true, stripeWebhookVerifiedAt: new Date().toISOString(),
-  }));
+  }, { legalEntityName: "A Company Ltd", legalEntityAddress: "1 Street, London" }));
   assert.equal(ready.blockers, 0, `still blocked by: ${ready.findings.filter((f) => f.severity === "blocker").map((f) => f.title).join("; ")}`);
   assert.equal(ready.goPublic, true);
 });

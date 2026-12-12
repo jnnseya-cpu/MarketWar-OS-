@@ -1,4 +1,5 @@
 import { icoRegistration } from "@/shared/site";
+import { LEGAL_ENTITY, legalEntityConfigured } from "@/shared/legal-entity";
 
 // Who the customer is actually contracting with.
 //
@@ -14,12 +15,13 @@ import { icoRegistration } from "@/shared/site";
 // invented company number in a contract is a fabrication in the one document
 // where fabrication is least defensible.
 
-const NAME = process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME || "";
-const NUMBER = process.env.NEXT_PUBLIC_COMPANY_NUMBER || "";
-const ADDRESS = process.env.NEXT_PUBLIC_REGISTERED_ADDRESS || "";
-const VAT = process.env.NEXT_PUBLIC_VAT_NUMBER || "";
+// ONE SOURCE, shared with the go-live check — see `shared/legal-entity.ts` for
+// the defect that made this a shared module: the check read these names at
+// REQUEST time while this page reads them from the BUILD, so the two disagreed
+// whenever they were set in the dashboard without a redeploy.
+const { name: NAME, number: NUMBER, address: ADDRESS, vat: VAT } = LEGAL_ENTITY;
 
-export const legalEntityConfigured = Boolean(NAME && ADDRESS);
+export { legalEntityConfigured };
 
 /**
  * The data-protection registration, rendered whether or not the trading

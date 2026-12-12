@@ -169,7 +169,13 @@ if (!WHSEC) {
     method: "POST", headers: { "content-type": "application/json", "stripe-signature": sig }, body: payload,
   });
   const body = await res.json().catch(() => ({}));
-  const credited = body?.wallet?.creditedAcu ?? body?.creditedAcu;
+  // `outcome.acusAllocated` FIRST, because that is what the route returns.
+  // Reading only the other two meant that on a deployment where the credit
+  // LANDS, this step would report "the delivery verified but nothing was
+  // credited — this is the charged-and-served-nothing state": a false alarm on
+  // the money path, firing precisely when the platform started working.
+  // `npm run drive:money` found it by making the credit land.
+  const credited = body?.outcome?.acusAllocated ?? body?.wallet?.creditedAcu ?? body?.creditedAcu;
   // A CREDIT THAT CANNOT PERSIST MUST NOT BE ACKNOWLEDGED, and this route is
   // right to refuse. Without Firebase Admin there is no durable wallet, so
   // returning 200 would tell Stripe the payment was handled while the ACUs
