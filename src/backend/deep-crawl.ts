@@ -26,7 +26,8 @@ if (typeof window !== "undefined") {
 //   honoured. Fetching a customer's site faster than their server likes is a
 //   way to make their monitoring page us at 3am.
 
-import { crawlSite, type CrawlReport } from "@/backend/crawler";
+import { crawlSite, fetchRefusal, type CrawlReport } from "@/backend/crawler";
+import { MAX_REDIRECTS } from "@/shared/net-guard";
 import { parseRobots, robotsAllows, crawlDelayMs, OUR_AGENT, type RobotsFile } from "@/backend/robots";
 import { extractPage, mergeExtractions, type SiteExtraction } from "@/backend/site-extract";
 import { detectRenderGap } from "@/backend/render-gap";
@@ -55,29 +56,76 @@ export type DeepCrawlResult = {
   note: string;
 };
 
-async function get(url: string, timeoutMs: number): Promise<{ status: number; text: string; finalUrl: string } | null> {
+// THE FIFTH RULE, and it should have been the first: IT ONLY FETCHES THE PUBLIC
+// INTERNET.
+//
+// Every destination this module reaches came from outside: the URL a caller
+// typed, the sitemap that URL's server published, the links in its HTML, the
+// stylesheet it references. None of it was checked. `crawlSite` refuses private
+// addresses before opening a socket and re-checks every redirect hop by hand —
+// and then this function, in the same module tree, fetched
+// `${origin}/robots.txt` for any origin at all and passed `redirect: "follow"`,
+// so a public page answering `302 -> http://169.254.169.254/latest/meta-data/`
+// was fetched by the runtime with no questions asked and its body returned to
+// the caller as page text. The guard existed; this reader simply never called
+// it. Now both readers share `fetchRefusal` and both follow redirects by hand.
+type Fetched = {
+  status: number;
+  text: string;
+  finalUrl: string;
+  /**
+   * WHY WE DID NOT GO THERE, when the destination gate said no.
+   *
+   * Returned rather than folded into `null` because "refused" and "did not
+   * answer" are different facts and a crawl report that cannot tell them apart
+   * is lying to the customer about their own site — and, just as important, a
+   * TEST cannot tell them apart either: a redirect into the metadata service
+   * looks exactly like a timeout from any sandbox that cannot route there, so a
+   * test asserting only `ok === false` would pass with the guard deleted.
+   */
+  refused?: string;
+};
+
+async function get(url: string, timeoutMs: number): Promise<Fetched | null> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      signal: ctrl.signal, redirect: "follow",
-      headers: {
-        "User-Agent": UA, Accept: "text/html,text/plain,text/css,*/*",
-        // Stated rather than inherited — see `shared/hostile-encoding.ts`.
-        "Accept-Encoding": REQUESTED_ENCODING,
-      },
-    });
-    // THE SAME REFUSAL AS THE SINGLE-PAGE READER, for the same reason: this walks
-    // several pages of a site chosen by the caller, so it is the WIDER exposure
-    // of the two. A coding we never requested is not decoded; the page is
-    // reported as unread rather than as empty, which is what `return null` means
-    // to every caller here already.
-    if (refuseResponseEncoding(res.headers.get("content-encoding"))) {
-      try { await res.body?.cancel(); } catch { /* finished; nothing decoded either way */ }
-      return null;
+    let current = url;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const refused = await fetchRefusal(current);
+      if (refused) return { status: 0, text: "", finalUrl: current, refused };
+
+      const res = await fetch(current, {
+        // MANUAL, so the hop above is re-run for every address in the chain.
+        signal: ctrl.signal, redirect: "manual",
+        headers: {
+          "User-Agent": UA, Accept: "text/html,text/plain,text/css,*/*",
+          // Stated rather than inherited — see `shared/hostile-encoding.ts`.
+          "Accept-Encoding": REQUESTED_ENCODING,
+        },
+      });
+
+      const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+      if (location) {
+        try { await res.body?.cancel(); } catch { /* nothing read either way */ }
+        // Resolved against the current URL so a relative Location still works.
+        try { current = new URL(location, current).toString(); } catch { return null; }
+        continue;
+      }
+
+      // THE SAME REFUSAL AS THE SINGLE-PAGE READER, for the same reason: this
+      // walks several pages of a site chosen by the caller, so it is the WIDER
+      // exposure of the two. A coding we never requested is not decoded; the
+      // page is reported as unread rather than as empty, which is what
+      // `return null` means to every caller here already.
+      if (refuseResponseEncoding(res.headers.get("content-encoding"))) {
+        try { await res.body?.cancel(); } catch { /* finished; nothing decoded either way */ }
+        return null;
+      }
+      const text = await res.text();
+      return { status: res.status, text: text.slice(0, 1_500_000), finalUrl: current };
     }
-    const text = await res.text();
-    return { status: res.status, text: text.slice(0, 1_500_000), finalUrl: res.url || url };
+    return null; // redirect chain longer than the cap
   } catch { return null; } finally { clearTimeout(t); }
 }
 
@@ -155,7 +203,7 @@ export async function deepCrawl(rawUrl: string, opts: DeepCrawlOptions = {}): Pr
   const audit = await crawlSite(start);
 
   const robotsRes = await get(`${origin}/robots.txt`, perRequestMs);
-  const robots: RobotsFile = robotsRes && robotsRes.status < 400
+  const robots: RobotsFile = robotsRes && !robotsRes.refused && robotsRes.status < 400
     ? parseRobots(robotsRes.text, true)
     : parseRobots("", false);
   const delay = crawlDelayMs(robots);
@@ -171,10 +219,10 @@ export async function deepCrawl(rawUrl: string, opts: DeepCrawlOptions = {}): Pr
 
   const sitemapRes = await get(`${origin}/sitemap.xml`, perRequestMs);
   const entryRes = await get(start, perRequestMs);
-  const entryHtml = entryRes?.text || "";
+  const entryHtml = entryRes && !entryRes.refused ? entryRes.text : "";
 
   const candidates = discoverUrls({
-    sitemapXml: sitemapRes && sitemapRes.status < 400 ? sitemapRes.text : "",
+    sitemapXml: sitemapRes && !sitemapRes.refused && sitemapRes.status < 400 ? sitemapRes.text : "",
     html: entryHtml, base: start, host, cap: maxPages * 4,
   });
 
@@ -204,8 +252,12 @@ export async function deepCrawl(rawUrl: string, opts: DeepCrawlOptions = {}): Pr
     if (pages.length > 0 && delay > 0) await sleep(delay);
 
     const res = url === start && entryRes ? entryRes : await get(url, perRequestMs);
-    if (!res || res.status >= 400) {
-      pages.push({ url, status: res?.status ?? 0, ok: false, skipped: `HTTP ${res?.status ?? "no response"}` });
+    if (!res || res.refused || res.status >= 400) {
+      pages.push({
+        url, status: res?.status ?? 0, ok: false,
+        // The refusal in the customer's own words, not "HTTP 0".
+        skipped: res?.refused || `HTTP ${res?.status ?? "no response"}`,
+      });
       continue;
     }
 
@@ -219,7 +271,10 @@ export async function deepCrawl(rawUrl: string, opts: DeepCrawlOptions = {}): Pr
           const cssUrl = new URL(href, url).toString();
           if (sameHost(cssUrl, host)) {
             const cssPath = new URL(cssUrl).pathname;
-            if (robotsAllows(robots, cssPath).allowed) css = (await get(cssUrl, perRequestMs))?.text.slice(0, 300_000) || "";
+            if (robotsAllows(robots, cssPath).allowed) {
+              const sheet = await get(cssUrl, perRequestMs);
+              css = sheet && !sheet.refused ? sheet.text.slice(0, 300_000) : "";
+            }
           }
         } catch { /* a stylesheet we cannot reach is not a crawl failure */ }
       }

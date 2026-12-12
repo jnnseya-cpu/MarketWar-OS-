@@ -24,10 +24,27 @@ service cloud.firestore {
 
     // businesses (v3.0 spec 6.2.2): owner full access; agency admins of the
     // same agency may read. BVI/diagnostic fields are service-written.
+    //
+    // "OF THE SAME AGENCY" WAS IN THE COMMENT AND NOT IN THE RULE. The read
+    // condition was `request.auth.token.role == 'agency_admin'` on its own: one
+    // claim, any agency, EVERY business document in the platform — every
+    // competitor's revenue, diagnostics and contact records, through a direct
+    // client connection with the API not in the path. Latent only because
+    // nothing in `src/` calls `setCustomUserClaims`, so the claim is never
+    // issued; a single line of future code that issues it would have opened the
+    // whole collection, silently, with the comment still claiming otherwise.
+    //
+    // Now the link must be ON THE DOCUMENT and MATCH THE CLAIM. `get(key,
+    // default)` is used on both sides because a field or claim that is absent
+    // raises an error in rules evaluation rather than reading as null, and the
+    // defaults are chosen so that two absences can never compare equal: an
+    // unlinked document has '' and is refused before any comparison happens.
     match /businesses/{businessId} {
       allow read: if request.auth != null
         && (resource.data.ownerId == request.auth.uid
-            || request.auth.token.role == 'agency_admin');
+            || (request.auth.token.get('role', '') == 'agency_admin'
+                && resource.data.get('agencyId', '') != ''
+                && resource.data.get('agencyId', '') == request.auth.token.get('agencyId', '')));
       allow create: if request.auth != null
         && request.resource.data.ownerId == request.auth.uid;
       allow update, delete: if request.auth != null

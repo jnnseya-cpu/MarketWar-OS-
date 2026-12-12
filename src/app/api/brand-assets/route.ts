@@ -54,7 +54,7 @@ export async function POST(req: NextRequest) {
 
   const parsed = parseDataUrl(dataUrl);
   if (!parsed) return NextResponse.json({ error: "Send the file as a base64 data: URL" }, { status: 400 });
-  if (!ALLOWED.test(parsed.mime)) return NextResponse.json({ error: `Unsupported file type (${parsed.mime}). Use PNG/JPG/WEBP/SVG/GIF or MP4/WEBM.` }, { status: 415 });
+  if (!ALLOWED.test(parsed.mime)) return NextResponse.json({ error: `Unsupported file type (${parsed.mime}). Use PNG/JPG/WEBP/GIF or MP4/WEBM.` }, { status: 415 });
   if (parsed.buffer.length > MAX_BYTES) return NextResponse.json({ error: "File too large — max 8 MB per asset." }, { status: 413 });
 
   const isImage = parsed.mime.startsWith("image/") && parsed.mime !== "image/svg+xml" && parsed.mime !== "image/gif";

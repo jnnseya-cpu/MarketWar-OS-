@@ -83,7 +83,27 @@ function keyFor(secret: string, purpose: string): Buffer {
  *
  * Returns `v2.<base64url(iv ‖ tag ‖ ciphertext)>`.
  */
+/**
+ * The shortest key this primitive will use.
+ *
+ * NOT A STYLE RULE — IT IS THE WHOLE CONTROL. Three callers resolved their key
+ * with `process.env.X || "mw-dev-something-secret"`, a literal in a public
+ * repository, so with the variable unset the sealing key was public knowledge
+ * and every token was forgeable. `secret-source.ts` now refuses to hand out a
+ * key in production, which means callers can arrive here with `""` — and
+ * `keyFor("")` is a perfectly good, perfectly WELL-KNOWN key.
+ *
+ * So the refusal lives at the primitive too. Both token families seal through
+ * this one function, so one guard covers everything that will ever use it, and
+ * a future caller cannot reintroduce the fault by forgetting to check.
+ */
+export const MIN_SECRET_LENGTH = 16;
+
 export function sealToken(parts: readonly string[], purpose: string, secret: string): string {
+  // NO KEY, NO TOKEN. An empty string is returned rather than a token sealed
+  // under a key anybody can derive; the callers' contract is already that an
+  // absent token means the link is not built.
+  if (!secret || secret.length < MIN_SECRET_LENGTH) return "";
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", keyFor(secret, purpose), iv);
   const body = Buffer.concat([cipher.update(parts.join(SEP), "utf8"), cipher.final()]);
@@ -104,6 +124,9 @@ export function isOpaqueToken(token: string): boolean {
  * on one hands an attacker a way to fill the error log.
  */
 export function openToken(token: string, purpose: string, secret: string): string[] | null {
+  // AND NOTHING VERIFIES WITHOUT A KEY. This is the half that matters: a token
+  // accepted under a well-known key is a forged token accepted.
+  if (!secret || secret.length < MIN_SECRET_LENGTH) return null;
   if (!isOpaqueToken(token)) return null;
   try {
     // TWO EQUIVALENT MUTANTS LIVE IN THE NEXT TWO LINES, recorded rather than

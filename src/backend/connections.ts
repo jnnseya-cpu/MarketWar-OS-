@@ -14,6 +14,7 @@ if (typeof window !== "undefined") {
 // non-secret metadata (e.g. the connected phone number) only.
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "crypto";
+import { secretFor, secretOrEmpty } from "@/backend/secret-source";
 import { adminDb, adminConfigured } from "@/backend/firebase-admin";
 
 export type Provider = "whatsapp" | "meta_ads" | "google_ads" | "zernio";
@@ -37,20 +38,52 @@ const keyOf = (brandId: string, p: Provider) => `${brandId}::${p}`;
 const docId = (k: string) => k.replace(/[/.]/g, "_");
 
 // ---- encryption ----
-function encKey(): Buffer {
-  const secret = process.env.CONNECTIONS_SECRET || process.env.EMAIL_TRACKING_SECRET || "mw-dev-connections-secret";
+/**
+ * THE KEY PROTECTING EVERY CUSTOMER'S INTEGRATION CREDENTIALS AT REST.
+ *
+ * It used to end `|| "mw-dev-connections-secret"` — a string literal in a
+ * public repository. `firestore.rules` describes these rows as "ENCRYPTED at
+ * rest", and with the variable unset they were encrypted with a key anybody
+ * who could read the source already had. A copy of the collection plus this
+ * file was every customer's WhatsApp token and every ad-platform OAuth token.
+ *
+ * Now: production with no key REFUSES, so a credential is never written under
+ * a key that is not secret; development gets a random per-process key, so a
+ * locally saved connection stops decrypting after a restart — which is the
+ * correct cost, in the one environment where it is free.
+ */
+function encKey(): Buffer | null {
+  const secret = secretOrEmpty("CONNECTIONS_SECRET", ["EMAIL_TRACKING_SECRET"]);
+  if (!secret) return null;
   return createHash("sha256").update(secret).digest(); // 32 bytes
 }
+
+/** The refusal to show a person, naming the variable and nothing else. */
+export function encryptionUnavailable(): string {
+  const r = secretFor("CONNECTIONS_SECRET", ["EMAIL_TRACKING_SECRET"]);
+  return r.ok ? "" : r.reason;
+}
 function encrypt(plain: string): string {
+  const key = encKey();
+  // THROWS RATHER THAN STORING. A caller that cannot encrypt must not write
+  // the plaintext, and must not write it under a published key either.
+  //
+  // It propagates to whoever calls `saveConnection`, and today nothing does —
+  // the save path is exported and not yet wired to a route. `encryptionUnavailable()`
+  // is the sentence to show when it is, and it names the variable rather than
+  // leaking a stack.
+  if (!key) throw new Error(encryptionUnavailable());
   const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", encKey(), iv);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
   const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString("base64")}:${tag.toString("base64")}:${enc.toString("base64")}`;
 }
 function decrypt(blob: string): string {
+  const key = encKey();
+  if (!key) throw new Error(encryptionUnavailable());
   const [ivB, tagB, dataB] = blob.split(":");
-  const decipher = createDecipheriv("aes-256-gcm", encKey(), Buffer.from(ivB, "base64"));
+  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(ivB, "base64"));
   decipher.setAuthTag(Buffer.from(tagB, "base64"));
   return Buffer.concat([decipher.update(Buffer.from(dataB, "base64")), decipher.final()]).toString("utf8");
 }

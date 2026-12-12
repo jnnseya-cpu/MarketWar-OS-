@@ -201,7 +201,7 @@ export default function OnboardingPage() {
                 <p className="mb-2 text-sm font-semibold text-slate-200">Your logo <span className="font-normal text-slate-500">— so every ad is on-brand from day one</span></p>
                 {brandId ? (
                   <BrandAssetUploader
-                    brandId={brandId} assetType="logo" label="Logo" accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    brandId={brandId} assetType="logo" label="Logo" accept="image/png,image/jpeg,image/webp"
                     currentUrl={intake.logoUrl}
                     onUploaded={(url) => set({ logoUrl: url })}
                     onClear={() => set({ logoUrl: undefined })}

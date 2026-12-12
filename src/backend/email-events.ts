@@ -16,6 +16,7 @@ if (typeof window !== "undefined") {
 // be forged to poison a brand's stats or suppress a rival's list.
 
 import { createHash, createHmac, timingSafeEqual } from "crypto";
+import { secretOrEmpty } from "@/backend/secret-source";
 import { sealToken, openToken, isOpaqueToken } from "@/backend/opaque-token";
 import { FieldPath } from "firebase-admin/firestore";
 import { timed } from "@/backend/store-health";
@@ -42,7 +43,17 @@ export type EmailEvent = {
 const mem: EmailEvent[] = [];
 const MEM_CAP = 5000;
 
-const SECRET = () => process.env.EMAIL_TRACKING_SECRET || process.env.CRON_SECRET || "mw-dev-tracking-secret";
+// NO LITERAL FALLBACK. This used to end in `|| "mw-dev-tracking-secret"`, a
+// string in a public repository — so with the variable unset, which was the
+// default, anybody who could read the source could mint a token for any brand
+// and any address: forge opens and clicks, poison the deliverability figures,
+// unsubscribe anybody from anybody. In production a missing key now REFUSES
+// (see `secret-source.ts`); in development it is random per process.
+//
+// `CRON_SECRET` is no longer accepted as a stand-in either. One secret doing
+// two jobs means rotating the scheduler credential silently invalidates every
+// tracking link already in somebody's inbox.
+const SECRET = () => secretOrEmpty("EMAIL_TRACKING_SECRET");
 
 // --- OPAQUE TRACKING TOKEN ---------------------------------------------------
 //
@@ -76,6 +87,10 @@ export function signToken(brandId: string, email: string, campaign = ""): string
  * stops immediately and the mail already in people's inboxes keeps working.
  */
 export function verifyToken(token: string): { brandId: string; email: string; campaign: string } | null {
+  // NO KEY, NOTHING VERIFIES. The sealed path is refused by `openToken`, but
+  // the legacy HMAC reader below builds its own comparison and would otherwise
+  // accept a signature computed with an empty key — which anybody can compute.
+  if (!SECRET()) return null;
   if (isOpaqueToken(token)) {
     const parts = openToken(token, TRACKING_PURPOSE, SECRET());
     if (!parts) return null;
@@ -430,6 +445,40 @@ export function unsubscribeUrl(brandId: string, email: string, campaign = "", ba
   return `${base}/api/track/unsubscribe?t=${signToken(brandId, email, campaign)}`;
 }
 
+// --- THE CLICK DESTINATION IS PART OF WHAT IS SIGNED ----------------------
+//
+// The tracking token authenticates the RECIPIENT. It said nothing at all about
+// where the click goes, and the redirector took its destination from a separate
+// `u=` query parameter that nothing covered. So
+// `https://<our sending domain>/api/track/click?u=https://evil.example/login`
+// was a redirect through our own authenticated domain to anywhere on the
+// internet — the exact primitive a phishing page wants, borrowing the domain
+// reputation that the whole sending stack exists to build. Worse, the old route
+// redirected even when the token was missing or forged ("so the link works"),
+// which made it usable by someone who had never received a message from us.
+//
+// One HMAC over (token, destination) fixes the class rather than the instance: a
+// destination that was not in the message cannot be signed, and a signature
+// lifted from one link does not transfer to another URL or another recipient.
+/** Signature binding one destination to one recipient's token. */
+export function signClickTarget(token: string, url: string): string {
+  const key = SECRET();
+  if (!key || !token || !url) return "";
+  // NUL-separated so (token="a", url="b") and (token="ab", url="") cannot
+  // produce the same signed string — neither value can contain a NUL.
+  return createHmac("sha256", key).update(`click\u0000${token}\u0000${url}`).digest("base64url").slice(0, 27);
+}
+
+/** Constant-time check of that signature. False whenever there is no key. */
+export function clickTargetSigned(token: string, url: string, sig: string): boolean {
+  const expected = signClickTarget(token, url);
+  if (!expected || !sig) return false;
+  try {
+    const a = Buffer.from(sig), b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b);
+  } catch { return false; }
+}
+
 // Rewrite an outgoing HTML body to enable open + click tracking for ONE recipient:
 //  • append a 1x1 open-pixel just before </body> (or at the end),
 //  • wrap every http(s) link through the click redirector (preserving the target),
@@ -444,7 +493,7 @@ export function injectTracking(html: string, brandId: string, email: string, cam
   const wrapped = html.replace(/href\s*=\s*"(https?:\/\/[^"]+)"/gi, (_m, url: string) => {
     // Don't double-wrap our own tracking links.
     if (url.includes("/api/track/")) return `href="${url}"`;
-    return `href="${base}/api/track/click?t=${token}&u=${encodeURIComponent(url)}"`;
+    return `href="${base}/api/track/click?t=${token}&u=${encodeURIComponent(url)}&s=${signClickTarget(token, url)}"`;
   });
 
   const tail = pixel + unsub;

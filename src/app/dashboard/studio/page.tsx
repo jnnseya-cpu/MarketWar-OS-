@@ -142,7 +142,7 @@ export default function StudioPage() {
         <p className="mb-4 text-sm text-slate-400">Upload once, reuse everywhere. Your logo is overlaid on every creative; your colours theme it; your product photo can be the base. Saved to your brand — available from the start.</p>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <BrandAssetUploader
-            brandId={activeBrand.id} assetType="logo" label="Logo" accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            brandId={activeBrand.id} assetType="logo" label="Logo" accept="image/png,image/jpeg,image/webp"
             currentUrl={activeBrand.logoUrl}
             onUploaded={(url) => updateBrand(activeBrand.id, { logoUrl: url })}
             onClear={() => updateBrand(activeBrand.id, { logoUrl: undefined })}

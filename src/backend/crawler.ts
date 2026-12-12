@@ -136,6 +136,25 @@ function normaliseUrl(raw: string): string | null {
  */
 const guardOpts = () => ({ allowLoopback: process.env.NODE_ENV === "test" });
 
+/**
+ * THE WHOLE DESTINATION GATE, IN ONE CALL, EXPORTED.
+ *
+ * Both checks together — the URL's own shape and the addresses DNS returns for
+ * it — because either on its own is bypassable: a literal passes the name
+ * checks, and a name like `metadata.attacker.example` resolving to
+ * 169.254.169.254 passes the literal checks. The deep crawler fetches far more
+ * URLs than this file does (robots.txt, sitemap.xml, every discovered link, the
+ * entry stylesheet) and had NO gate at all, so this is exported rather than
+ * copied: one rulebook, used by both readers.
+ */
+export async function fetchRefusal(rawUrl: string): Promise<string | null> {
+  const blocked = blockedUrlReason(rawUrl, guardOpts());
+  if (blocked) return blocked;
+  let hostname = "";
+  try { hostname = new URL(rawUrl).hostname; } catch { return "That does not look like a website address."; }
+  return await resolvesPublicly(hostname);
+}
+
 async function resolvesPublicly(hostname: string): Promise<string | null> {
   try {
     const dns = await import("node:dns/promises");
@@ -167,8 +186,7 @@ async function fetchPage(url: string, timeoutMs = 12_000): Promise<{ status: num
   try {
     let current = url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      if (blockedUrlReason(current, guardOpts())) return null;
-      if (await resolvesPublicly(new URL(current).hostname)) return null;
+      if (await fetchRefusal(current)) return null;
 
       const res = await fetch(current, {
         signal: ctrl.signal,

@@ -77,7 +77,9 @@
     "lock:update": "node --import tsx scripts/update-lock.mjs",
     "verify:drivers": "node scripts/verify-drivers.mjs",
     "drive:french": "node scripts/drive-french.mjs",
-    "drive:defects": "node scripts/drive-defects.mjs"
+    "drive:defects": "node scripts/drive-defects.mjs",
+    "drive:xss": "node --import tsx scripts/drive-xss.mjs",
+    "mutate:security": "node scripts/mutate-security.mjs"
   },
   "dependencies": {
     "firebase": "^12.16.0",

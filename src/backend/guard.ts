@@ -14,6 +14,7 @@ if (typeof window !== "undefined") {
 // Rate limiting is ALWAYS on (in-memory token bucket per IP+route) so a single
 // caller can never trigger a denial-of-wallet on the AI endpoints, even in demo.
 
+import { timingSafeEqual } from "crypto";
 import { adminAuth, adminConfigured } from "@/backend/firebase-admin";
 import { record as recordSecurityEvent } from "@/backend/sentinel";
 import type { Role, Scope } from "@/shared/roles";
@@ -208,13 +209,35 @@ export async function requireAuth(req: Request, opts?: { scope?: Scope }): Promi
 // So: the bearer, or the explicit header for a non-Vercel scheduler. Nothing
 // else. FAILS CLOSED when CRON_SECRET is unset — a scheduled route with no
 // secret configured is not "open to the scheduler", it is open.
+/**
+ * Equality that does not leak the answer through how long it took.
+ *
+ * `===` on strings in V8 compares byte by byte and returns at the first
+ * difference, so the time it takes reveals how many leading characters were
+ * right. Against a credential an attacker can submit repeatedly — and the cron
+ * routes have no rate limit, by design, because the scheduler calls them — that
+ * turns a 2^256 guess into a few hundred requests per character. The bearer
+ * compare below had the same shape, so both go through here.
+ *
+ * Length is compared first and separately: `timingSafeEqual` THROWS on unequal
+ * lengths rather than returning false, which would be a 500 instead of a 401.
+ * Length is not the secret; its content is.
+ */
+function constantTimeEqual(given: string, expected: string): boolean {
+  try {
+    const a = Buffer.from(given, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  } catch { return false; }
+}
+
 export function cronAuthorised(req: Request): { ok: boolean; reason: string } {
   const secret = process.env.CRON_SECRET || "";
   if (!secret) {
     return { ok: false, reason: "CRON_SECRET is not set on this deployment, so no caller can be recognised as the scheduler." };
   }
   const bearer = (req.headers.get("authorization") || "").trim();
-  if (bearer === `Bearer ${secret}`) return { ok: true, reason: "vercel cron bearer" };
-  if ((req.headers.get("x-cron-secret") || "") === secret) return { ok: true, reason: "x-cron-secret header" };
+  if (constantTimeEqual(bearer, `Bearer ${secret}`)) return { ok: true, reason: "vercel cron bearer" };
+  if (constantTimeEqual(req.headers.get("x-cron-secret") || "", secret)) return { ok: true, reason: "x-cron-secret header" };
   return { ok: false, reason: "no valid scheduler credential on the request" };
 }
