@@ -65,6 +65,22 @@ async function POSTImpl(req: NextRequest) {
     if (!authed.ok) return NextResponse.json({ error: authed.error }, { status: authed.status });
   }
 
+  // A creator may read ONLY their own wallet/subscriptions. creatorId is a
+  // sha256 of the email — guessable from a known partner's address — so a
+  // body-supplied id is honoured only when it is the caller's OWN, or when the
+  // caller holds platform_admin. Logged-out creators use the token-gated
+  // partner_portal action instead. Demo mode (unenforced) has no real accounts.
+  const creatorReadTarget = async (): Promise<{ id: string } | { error: string; status: number }> => {
+    const reqId = s("creatorId");
+    if (!authed || !authed.enforced) return { id: reqId };
+    const ownId = authed.email ? makeCreatorId(authed.email) : "";
+    if (reqId && reqId === ownId) return { id: ownId };
+    if (!reqId) return ownId ? { id: ownId } : { error: "No creator identity on this session.", status: 401 };
+    const admin = await requireAuth(req, { scope: "platform_admin" });
+    if (!admin.ok) return { error: "You can only read your own creator account.", status: 403 };
+    return { id: reqId };
+  };
+
   switch (action) {
     case "create_programme": {
       if (!s("brandId") || !s("name")) return NextResponse.json({ error: "brandId and name are required" }, { status: 400 });
@@ -127,15 +143,20 @@ async function POSTImpl(req: NextRequest) {
       if (!cid || !s("programmeId")) return NextResponse.json({ error: "creatorId (or email) and programmeId required" }, { status: 400 });
       return NextResponse.json(await subscribe(cid, s("programmeId"), nowISO));
     }
-    case "subscriptions":
-      return NextResponse.json({ subscriptions: await listSubscriptions(s("creatorId")) });
+    case "subscriptions": {
+      const t = await creatorReadTarget();
+      if ("error" in t) return NextResponse.json({ error: t.error }, { status: t.status });
+      return NextResponse.json({ subscriptions: await listSubscriptions(t.id) });
+    }
 
     case "record_conversion": {
       if (!s("code")) return NextResponse.json({ error: "code is required" }, { status: 400 });
       return NextResponse.json(await recordConversion({ code: s("code"), grossGbp: num("grossGbp"), refundsGbp: num("refundsGbp"), feesGbp: num("feesGbp"), referredRef: s("referredRef"), idempotencyKey: s("idempotencyKey"), velocity: num("velocity"), nowISO }));
     }
     case "wallet": {
-      const w = await creatorWallet(s("creatorId"));
+      const t = await creatorReadTarget();
+      if ("error" in t) return NextResponse.json({ error: t.error }, { status: t.status });
+      const w = await creatorWallet(t.id);
       return w ? NextResponse.json(w) : NextResponse.json({ error: "No creator account" }, { status: 404 });
     }
     case "payout": {

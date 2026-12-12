@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { rateLimit, clientKey } from "@/backend/guard";
 import { requireAuth } from "@/backend/guard";
+import { resolveBrandAccess } from "@/backend/brand-access";
 import { readSpend } from "@/backend/agent-spend";
 import { listEvents } from "@/backend/ledger";
 import { agentEconomics, AGENT_ECONOMICS_DOCTRINE, MIN_RUNS_TO_JUDGE, PENCE_PER_ACU } from "@/shared/agent-economics";
@@ -43,10 +44,17 @@ export async function POST(req: NextRequest) {
 
   // Revenue is optional and brand-scoped. Without a brand there is no revenue to
   // join against, and every line correctly reports `cost_only` rather than zero.
+  // Revenue is brand-scoped, so the caller must own the brand it asks about —
+  // otherwise this leaks a competitor's attributed-revenue ledger. The wallet
+  // above is already the caller's own; this gates the revenue join the same way
+  // the sibling /api/results route does on every verb.
   const brandId = typeof b.brandId === "string" ? b.brandId.trim() : "";
-  const revenue = brandId
-    ? (await listEvents(brandId).catch(() => [])).map((e) => ({ source: e.source, amountGbp: e.amountGbp, at: e.at }))
-    : [];
+  let revenue: { source: string; amountGbp: number; at: string }[] = [];
+  if (brandId) {
+    const access = await resolveBrandAccess(req, brandId);
+    if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
+    revenue = (await listEvents(brandId).catch(() => [])).map((e) => ({ source: e.source, amountGbp: e.amountGbp, at: e.at }));
+  }
 
   const sinceISO = typeof b.sinceISO === "string" && Number.isFinite(Date.parse(b.sinceISO)) ? b.sinceISO : undefined;
   return NextResponse.json(agentEconomics({ spend, revenue, sinceISO }));
