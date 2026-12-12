@@ -15271,3 +15271,99 @@ possibly undefined.
   `identified`, and `contacted` still means a message that actually left.
 - **No list source.** Addresses come in as an array. Sourcing 100 UK trades
   businesses with websites is the enrichment chain's job and needs keys.
+
+---
+
+## 69. The trader is named (§200, 2026-12-12)
+
+**Owner: "JNN GLOBAL LTD / Company number 15405437 / Fairford Road, Kingstanding,
+Birmingham, United Kingdom, B44 8DJ"**, then **"update all public info if required."**
+
+This closes the launch blocker that has stood since §184, and it closes it with data
+rather than with code: the mechanism has been right since §198, and what was missing was
+three facts only the owner had.
+
+### Committed, exactly the way the ICO number is committed
+
+`shared/legal-entity.ts` now states the operator's own details, following the pattern
+`site.ts` established for `ICO_FALLBACK = "C2089949"`:
+
+- **Unset means this deployment's operator.** The owner supplied these for publication on
+  their own site; leaving them in an environment variable means the one page a cautious
+  buyer reads says "not yet published here" until somebody remembers.
+- **An override wins**, so a different operator running this code publishes theirs.
+- **Set-but-empty publishes NOTHING**, because somebody who sets the variable to an empty
+  string is saying "state nothing for me", and printing JNN Global Ltd on their legal page
+  would be a lie in the document where lying matters most.
+- **The VAT number has no fallback and must never get one.** Nobody has said this company
+  is VAT registered, and inventing a VAT number is a criminal matter rather than an
+  embarrassment.
+
+These are not secrets. A UK company's registered office and number are on the public
+register, and stating them on the website is a legal obligation (Companies Act 2006 s.82;
+Electronic Commerce (EC Directive) Regulations 2002 reg. 6). Withholding them is the thing
+with a cost. As with the ICO number, this is **what the owner supplied, not verified
+against the register from this container**, which has no DNS.
+
+### What a visitor now sees
+
+> The Service is operated by **JNN Global Ltd**, registered in England and Wales, company
+> number **15405437**, registered office **Fairford Road, Kingstanding, Birmingham, United
+> Kingdom, B44 8DJ**. Your contract for the Service is with that entity. Registered with
+> the UK Information Commissioner's Office, registration number **C2089949**.
+
+### And what a machine now reads
+
+The `Organization` node gained `legalName`, `identifier` (the company number), a
+`PostalAddress`, and — the one that matters most — **the Companies House record as a
+`sameAs`**:
+
+```
+https://find-and-update.company-information.service.gov.uk/company/15405437
+```
+
+**Derived from the number rather than typed**, so the two can never disagree, and only
+when the number has the UK eight-character shape: a URL built from a malformed number
+points at nothing, or worse, at somebody else's company. This is the strongest entity
+signal a business can publish because it is the only one nobody can self-certify — the
+registrar asserts it. The platform's own AI-visibility module tells customers to publish
+exactly this, and the site published none of it, which was the fifth time marketwaros.com
+failed a check it sells.
+
+`SiteJsonLd` also stopped reading `process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME` directly and
+reads the shared source, or it would have published nothing on a build whose trading name
+comes from the module — the §198 defect, one file over.
+
+### Two of my own tests changed shape, and neither was weakened
+
+1. **"The registered address has no fallback"** was written an hour before the owner
+   supplied one, and forbade any address-shaped literal in that file. That was the right
+   guard while the only way an address could appear was invention. The property worth
+   holding now is different and stricter: what is published is EXACTLY what was supplied,
+   another operator's deployment never shows it, and the VAT number still has none.
+2. **"A name with no address names no trader"** set the name and left the address unset.
+   That state no longer exists — unset means the operator's own, as it does for the ICO
+   number — so the case is now spelt with an empty string, which is how an operator says
+   "state nothing for me".
+
+### Production, measured on the same day
+
+The owner ran the three checks. **`/api/health/stripe`: GREEN** — live key valid, webhook
+secret well formed, signature round trip verified, and a **self-delivery to the real
+endpoint answered 200 in 1,957ms**: DNS, TLS, middleware and the signature check all
+passed. The §185 ceiling is deployed and working, which closes the outstanding item that
+has read "the outcome is unknown from here" since the deadline passed.
+
+**`/api/health/live`** showed Firebase Admin configured (real, not an emulator), AI
+connected, 14 of 14 capabilities live, and the deployed commit `2c3ba89` — this session's
+own mirror, so the deployment tracks `main`. One blocker (this one, now closed) and two
+warnings: `CRON_SECRET` and `AI_MONTHLY_CEILING_USD`.
+
+### Still open
+
+- **`CRON_SECRET`** — 16 scheduled routes still refuse every call. This is now the single
+  largest unrealised capability in the platform.
+- **`AI_MONTHLY_CEILING_USD`** — nothing caps the platform's own unpaid AI spend.
+- **`CONNECTIONS_SECRET`** and **`AUDIT_QUOTA_SALT`** — both refuse rather than improvise
+  (§194), so the features behind them are off rather than insecure.
+- **A real card.** Everything up to the charge is proven; the charge itself is not.

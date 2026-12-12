@@ -168,3 +168,110 @@ test("the page and the gate read ONE source for the trader's details", async () 
     delete process.env.NEXT_PUBLIC_REGISTERED_ADDRESS;
   }
 });
+
+// ---------------------------------------------------------------------------
+// THE TRADING NAME IS STATED; THE ADDRESS IS NOT INVENTED.
+//
+// The owner supplied "JNN Global Ltd", so it is written down the way the ICO
+// registration is written down — a public fact about this deployment's
+// operator, with an override for anybody else running this code. The
+// registered office is NOT, and this file is where that asymmetry is held:
+// an address is not a fact anybody can infer, and an invented one in a contract
+// is a fabrication in the document where fabrication matters least excusably.
+// ---------------------------------------------------------------------------
+test("the operator's trading name is published, and a different operator overrides it", async () => {
+  const saved = process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME;
+  const load = async (tag) => (await import(`../src/shared/legal-entity.ts?name=${tag}`)).LEGAL_ENTITY;
+  try {
+    delete process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME;
+    const ours = await load("unset");
+    assert.equal(ours.name, "JNN Global Ltd", "the operator's own trading name is not stated");
+
+    process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME = "Someone Else Ltd";
+    assert.equal((await load("override")).name, "Someone Else Ltd", "an override did not win");
+
+    // SET-BUT-EMPTY IS SOMEBODY SAYING "state no trading name for me", and
+    // printing ours on their legal page would be a lie about who they are.
+    process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME = "";
+    assert.equal((await load("empty")).name, "", "an empty override fell back to the operator's own name");
+  } finally {
+    if (saved === undefined) delete process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME; else process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME = saved;
+  }
+});
+
+test("THE TRADER IS NAMED IN FULL, AND A DIFFERENT OPERATOR IS NEVER SHOWN OURS", async () => {
+  // THIS TEST CHANGED SHAPE RATHER THAN RELAXING. It was written an hour before
+  // the owner supplied the registered office, and it forbade any address-shaped
+  // literal in this file — the right guard while the only way an address could
+  // appear was invention. Now there is a real one, supplied by the owner, the
+  // property worth holding is different: that what is published is EXACTLY what
+  // was supplied, that another operator's deployment never shows it, and that
+  // the VAT number still has no fallback because we have not been given one.
+  const load = async (tag) => import(`../src/shared/legal-entity.ts?full=${tag}`);
+  const saved = {
+    name: process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME,
+    addr: process.env.NEXT_PUBLIC_REGISTERED_ADDRESS,
+    legacy: process.env.NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS,
+    num: process.env.NEXT_PUBLIC_COMPANY_NUMBER,
+    vat: process.env.NEXT_PUBLIC_VAT_NUMBER,
+    ch: process.env.NEXT_PUBLIC_COMPANIES_HOUSE_URL,
+  };
+  try {
+    for (const k of ["NEXT_PUBLIC_LEGAL_ENTITY_NAME", "NEXT_PUBLIC_REGISTERED_ADDRESS", "NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS", "NEXT_PUBLIC_COMPANY_NUMBER", "NEXT_PUBLIC_VAT_NUMBER", "NEXT_PUBLIC_COMPANIES_HOUSE_URL"]) delete process.env[k];
+
+    const mod = await load("ours");
+    assert.equal(mod.LEGAL_ENTITY.name, "JNN Global Ltd");
+    assert.equal(mod.LEGAL_ENTITY.number, "15405437");
+    assert.equal(mod.LEGAL_ENTITY.address, "Fairford Road, Kingstanding, Birmingham, United Kingdom, B44 8DJ");
+    assert.equal(mod.legalEntityConfigured, true, "the trader is still not named");
+
+    // A VAT NUMBER WE WERE NEVER GIVEN STAYS ABSENT. Inventing one is a
+    // criminal matter rather than an embarrassment.
+    assert.equal(mod.LEGAL_ENTITY.vat, "", "a VAT number appeared from nowhere");
+
+    // The register link is DERIVED from the number, so the two cannot drift.
+    assert.equal(mod.companiesHouseUrl(), "https://find-and-update.company-information.service.gov.uk/company/15405437");
+
+    // AND THE GO-LIVE GATE GOES GREEN ON THIS BLOCKER. The whole point.
+    const lc = await import("../src/backend/launch-check.ts");
+    const report = lc.launchReport(lc.readLaunchEnv({ VERCEL_ENV: "production" }, undefined,
+      { legalEntityName: mod.LEGAL_ENTITY.name, legalEntityAddress: mod.LEGAL_ENTITY.address }));
+    assert.equal(report.findings.some((f) => f.id === "no-legal-entity"), false,
+      "the trading-identity blocker survived a build that names the trader in full");
+  } finally {
+    for (const [k, v] of [["NEXT_PUBLIC_LEGAL_ENTITY_NAME", saved.name], ["NEXT_PUBLIC_REGISTERED_ADDRESS", saved.addr], ["NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS", saved.legacy], ["NEXT_PUBLIC_COMPANY_NUMBER", saved.num], ["NEXT_PUBLIC_VAT_NUMBER", saved.vat], ["NEXT_PUBLIC_COMPANIES_HOUSE_URL", saved.ch]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
+test("another operator's deployment publishes THEIR details, or none", async () => {
+  const load = async (tag) => import(`../src/shared/legal-entity.ts?other=${tag}`);
+  const saved = { name: process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME, addr: process.env.NEXT_PUBLIC_REGISTERED_ADDRESS, num: process.env.NEXT_PUBLIC_COMPANY_NUMBER, ch: process.env.NEXT_PUBLIC_COMPANIES_HOUSE_URL };
+  try {
+    process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME = "Someone Else Ltd";
+    process.env.NEXT_PUBLIC_REGISTERED_ADDRESS = "1 Other Street, Leeds, LS1 1AA";
+    process.env.NEXT_PUBLIC_COMPANY_NUMBER = "87654321";
+    delete process.env.NEXT_PUBLIC_COMPANIES_HOUSE_URL;
+    const theirs = await load("set");
+    assert.equal(theirs.LEGAL_ENTITY.name, "Someone Else Ltd");
+    assert.equal(theirs.LEGAL_ENTITY.address, "1 Other Street, Leeds, LS1 1AA");
+    assert.equal(theirs.companiesHouseUrl(), "https://find-and-update.company-information.service.gov.uk/company/87654321",
+      "the register link still pointed at the operator's own company");
+
+    // SET-BUT-EMPTY: they have said "state nothing for me". Showing JNN Global
+    // Ltd on somebody else's legal page would be a lie about who they are.
+    process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME = "";
+    process.env.NEXT_PUBLIC_REGISTERED_ADDRESS = "";
+    process.env.NEXT_PUBLIC_COMPANY_NUMBER = "";
+    const silent = await load("empty");
+    assert.equal(silent.LEGAL_ENTITY.name, "");
+    assert.equal(silent.LEGAL_ENTITY.address, "");
+    assert.equal(silent.legalEntityConfigured, false);
+    assert.equal(silent.companiesHouseUrl(), "", "a register link was published for a company that was never named");
+  } finally {
+    for (const [k, v] of [["NEXT_PUBLIC_LEGAL_ENTITY_NAME", saved.name], ["NEXT_PUBLIC_REGISTERED_ADDRESS", saved.addr], ["NEXT_PUBLIC_COMPANY_NUMBER", saved.num], ["NEXT_PUBLIC_COMPANIES_HOUSE_URL", saved.ch]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});

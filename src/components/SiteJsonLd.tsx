@@ -13,10 +13,15 @@
 // machines that cannot tell an aspiration from a fact.
 
 import { legalEntityConfigured } from "@/components/LegalEntity";
+import { LEGAL_ENTITY, companiesHouseUrl } from "@/shared/legal-entity";
 import { siteOrigin, isPublicProfileUrl } from "@/shared/site";
 
 const SITE = siteOrigin();
-const ENTITY = process.env.NEXT_PUBLIC_LEGAL_ENTITY_NAME || "";
+// FROM THE ONE SOURCE, not a second read of the same variable. This used to
+// read `process.env` directly, so it would have published nothing on a build
+// whose trading name comes from `shared/legal-entity.ts` — the two halves of
+// the same fact disagreeing, which is §198's defect one file over.
+const ENTITY = LEGAL_ENTITY.name;
 
 /**
  * Profiles that are verifiably the same organisation.
@@ -32,7 +37,11 @@ const SAME_AS: string[] = [
   process.env.NEXT_PUBLIC_SOCIAL_FACEBOOK,
   process.env.NEXT_PUBLIC_SOCIAL_INSTAGRAM,
   process.env.NEXT_PUBLIC_SOCIAL_YOUTUBE,
-  process.env.NEXT_PUBLIC_COMPANIES_HOUSE_URL,
+  // THE PUBLIC REGISTER, derived from the company number so the two can never
+  // disagree. This is the strongest entry in the list precisely because it is
+  // the one nobody can self-certify: the registrar asserts it, not us. An
+  // override still wins, for a different operator.
+  companiesHouseUrl(),
 ]
   .map((v) => (v || "").trim())
   // An https URL or nothing — see `isPublicProfileUrl`. One implementation, in
@@ -98,6 +107,18 @@ export default function SiteJsonLd() {
       // Only when the operating entity is actually configured — a legalName we
       // invented would be a fabrication in machine-readable form.
       ...(legalEntityConfigured && ENTITY ? { legalName: ENTITY } : {}),
+      // THE REGISTERED OFFICE, in machine-readable form, for the same reason
+      // the legal name is: an assistant asked "who operates marketwaros.com"
+      // can answer with a company and a place rather than declining. Published
+      // only when it is configured, and it is one string rather than invented
+      // street/locality/postcode fields — splitting an address we were handed
+      // as a single line would mean guessing which part is which.
+      ...(legalEntityConfigured && LEGAL_ENTITY.address
+        ? { address: { "@type": "PostalAddress", streetAddress: LEGAL_ENTITY.address, addressCountry: "GB" } }
+        : {}),
+      // The company number as an identifier, which is what a register-aware
+      // consumer of this graph looks for after the sameAs.
+      ...(LEGAL_ENTITY.number ? { identifier: LEGAL_ENTITY.number } : {}),
       contactPoint: {
         "@type": "ContactPoint",
         contactType: "customer support",
