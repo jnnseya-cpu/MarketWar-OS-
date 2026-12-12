@@ -15076,3 +15076,121 @@ weakened.
   send test event) answers the second.
 - **`CRON_SECRET`** still gates 16 scheduled routes, and `EMAIL_TRACKING_SECRET` /
   `CONNECTIONS_SECRET` now refuse rather than improvise (§194).
+
+---
+
+## 67. Paste a website, find what an attacker would (§§197–198, 2026-12-12)
+
+**Owner: *"We need a functionality when you paste your website, the AI does a very deep scan,
+very deep search, very deep dive into website hacking and cyber security vulnerability and how
+to fix it — and if using an AI agent to build the website, what prompt is needed; and if it is
+a PHP or WordPress, Flutter or any other kind of website, what can be done."***
+
+Three asks in one sentence, and the second and third are what make it a product rather than
+another header checker: **the fix has to be the one that applies to the stack they are actually
+on**, and **if an AI built the site, the owner should be able to hand the fix straight to it.**
+
+### Two tiers, and the line between them is what makes it defensible
+
+| | Passive | Deep |
+|---|---|---|
+| Who | Anybody, no account, no card | Signed-in account that has declared ownership |
+| What it reads | What the site serves every visitor — one page, its headers, its cookies, its own asset URLs — plus public DNS | Ten paths the owner never published |
+| Gate | The audit's own destination guard | `siteraid.authoriseIngestion`, reused not reinvented |
+
+The passive tier is the same footing as the free website audit: a browser already receives all
+of it. The deep tier asks for `/.git/HEAD`, `/.env`, `/backup.sql`, `/wp-config.php.bak`,
+`/phpinfo.php`, directory listing, `/server-status`, `/xmlrpc.php` and the admin login — **by a
+wide margin the most useful checks in the feature**, because an attacker tries exactly these
+first and when one hits nothing else on the report matters. They are also requests nobody
+should fire at a site they do not own, so: **a competitor address is refused outright, not
+downgraded.** `authoriseIngestion` has distinguished `own`/`manage`/`have_permission` from
+`competitor_public` since SiteRaid was written; one definition of authorisation, not two that
+drift.
+
+**Four things bound the probe**, because a tool that hammers a customer's own server is still a
+tool that hammers a server: a FIXED list in the module (never generated, never taken from a
+request, no "scan depth" to turn up); one at a time with a pause; **it stops itself after three
+consecutive server errors and says it stopped**; and it reads four kilobytes — downloading a
+customer's database backup to prove it is downloadable would create the breach we are warning
+about. Every probe is a GET, and a hit is confirmed by the SHAPE of the response (`ref:` in a
+git HEAD, `Index of /` in a listing), never by using what was found.
+
+### Why the copy is a registry and not a model
+
+`shared/security-copy.ts` holds 25 checks, each with four things written down: **what an
+attacker DOES with it** (the move, in a sentence an owner can picture — not "this is a risk"),
+**what it costs the business**, the generic fix, and **the fix for this platform**. Nothing is
+generated at runtime. The scanner decides which findings apply; it never writes the words — so a
+report cannot hallucinate a vulnerability, a consequence or a remedy, which is the failure mode
+that makes AI security tooling worse than nothing.
+
+**The owner's third ask is answered by `shared/site-platform.ts`**, which identifies WordPress,
+Shopify, Wix, Squarespace, Webflow, Next.js, Flutter web, PHP, a React SPA or plain static, with
+the CDN and server named separately — and **records the evidence it decided by**, because a
+confident guess followed by the wrong instruction is worse than no guess. It also carries
+`CAN_SET_HEADERS`, so a Wix customer is told *"not settable on Wix, here is what you can do
+instead"* rather than an instruction that ends in a support chat saying no.
+
+**And the second ask is the `prompt` field**: a paste-ready instruction for Claude Code, Cursor,
+Lovable, v0 or Replit, assembled into one numbered list that names the stack and ends *"do not
+change anything that is not on this list; if a fix cannot be made in this codebase because the
+hosting platform controls it, say so instead of writing code that will not take effect."*
+
+### The email half nobody checks
+
+A website scanner looks at the website. **The attack that actually takes money off a small
+business is in DNS**: with no DMARC policy anybody can send mail that says it is from their
+domain, and the standard version is an invoice to one of their customers with the bank details
+changed, days after a real one. The customer pays the wrong account and the business finds out
+when they ask why the work has not started.
+
+So SPF and DMARC are checked, and **`p=none` is reported as published-and-not-protecting** —
+"you have DMARC" is exactly what a business is told right before the forged invoice lands anyway.
+
+### One normaliser, two readers
+
+Both the crawler and the scan had the same four lines for turning a typed address into a URL,
+including the same hole: the scheme test only recognised http(s), so anything else was PREFIXED
+rather than refused and `file:///etc/passwd` became a request to a host called "file" — answered
+with "could not be read" instead of "only http and https addresses can be audited". Moved to
+`net-guard.ts`, which owns the URL rules. `fetchPage` is also exported now rather than copied:
+three readers, one guarded fetcher, which is §194's lesson applied before the hole could reopen.
+
+### Verified
+
+**14 tests against a PAIR of real servers** — one deliberately insecure, one hardened — because
+a scanner that reports every site as broken passes any one-sided test, and alarming output is
+indistinguishable from accurate output with nothing to compare it against. The open site scores
+0 and the hardened one 86. **7 of 7 mutants killed**, including treating any 200 as a hit
+(a site answering 200 with a styled "not found" page would otherwise be reported as having every
+single path exposed), removing the authorisation gate, and calling a failed request clean.
+
+**`npm run drive:security`: 17 proven, 0 broken** through the real route handler.
+
+**The page (§198) was driven in Chromium at 1280 and 390** — no horizontal overflow, no console
+errors — and **the result view was exercised with a real captured API response**, the component
+reading genuine output field for field with only the network stubbed.
+
+**Three defects were found by looking at it rather than by testing it:**
+
+1. **The summary line read "13 of 16 checks measured · 16 to fix."** The route merges both tiers
+   into one findings list and was carrying the passive half's counts above it. Arithmetically
+   impossible, invisible to every test, obvious the first time it rendered. The driver now
+   asserts `failed + warned + passed === measured` and `checked === findings.length`.
+2. **The component used a bare `fetch`**, so no bearer was sent — the ownership checkbox could
+   never have worked for a signed-in user. The lane-audit gate caught it as a convention
+   breach; it was a functional bug.
+3. **`track("security_scan_run")` was not in `MW_EVENTS`**, so it would have been dropped
+   silently — which is precisely what happened to two audit events for months.
+
+### Still open
+
+- **The deep tier's probe list is ten paths.** It is deliberately fixed and deliberately short;
+  a larger list is a product decision, not an oversight.
+- **TLS certificate detail** (expiry, chain, protocol versions) is not read — it needs a socket
+  inspection rather than an HTTP response, and claiming it without doing it would be the exact
+  thing this file refuses.
+- **Nothing is scheduled yet.** A scan is a thing you run; re-running it on a schedule and
+  telling the owner the day something changed is what a subscription should be, and it is not
+  built.
