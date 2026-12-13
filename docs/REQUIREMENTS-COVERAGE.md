@@ -15480,3 +15480,100 @@ rows of Next's route tree. Re-measured with one instrument across three build lo
 work, after it, and after the tests — the answer is 96 every time. It changes no decision, which is
 exactly why it is recorded: **the instrument was wrong by a small amount in the direction of a
 rounder-sounding number**, and that is the same class as every other entry in §6 of STATE.md.
+
+## 71. A competitor's advert, answered — and the false number it made us find (§202, 2026-12-13)
+
+The owner sent a screenshot of a HeyCatch advert and asked one question: *"Can we beat this."*
+
+The advert opens with a customer sentence — *weeks of posting on Reddit, X and Canva got me 0 paying
+users, heycatch got 42 in two weeks* — and then offers **eight** places to **first-time founders** to
+**test** an AI co-founder that turns your app into a funnel, finds people who want it, creates viral
+content and brings paying customers.
+
+**The four bullets are the weakest part of it** and are worth naming as such, because the instinct is
+to answer them. They are unverifiable and interchangeable; every tool in the category says them.
+**Two other things are doing all the work:** the customer sentence, which is specific, names a failure
+the reader has personally had and carries a number; and the frame, which is not a sale but a small
+number of places on a test — no price to object to, the reader selected rather than sold to, and the
+urgency carried by the number rather than a countdown.
+
+**THE ELEMENT DOING THE WORK IS THE ONE ELEMENT WE ARE NOT ALLOWED TO USE.** There are no customers,
+so a customer sentence would be invented — a rejected advert, an ASA problem, and the end of the only
+thing this product can presently claim. `verify-ads-doc.mjs` has forbidden exactly that since the
+bundle was written, and it refused the new copy too until the copy stopped needing it.
+
+So the answer is not a weaker version of their advert. **It is a different kind of proof.** They ask
+the reader to believe a number about somebody else. `/security` shows the reader something true about
+their own business, free, before they have given anything, and verifiable the moment they read it —
+which no testimonial ever is. Proof of competence in place of proof of popularity. **The frame,
+though, is free, and it is honest for us**: offering the first places to people who will say what is
+wrong is not a growth trick when you genuinely have no customers and genuinely want the first ones.
+
+### And then the advert could not be written, because the number was false
+
+`/security` advertised **"25 checks, no account"** in its own `og:title` — the one line that is quoted
+when somebody shares the link. **Sixteen of the checks run for an anonymous visitor. The other nine
+request paths a site never published and need a signed-in account plus a declaration of ownership.**
+
+**The number was DERIVED, NOT TYPED, AND THAT IS WHAT MADE IT CONVINCING.** It was counted from
+`SECURITY_COPY`, under a comment reading *"COUNTED, NEVER TYPED… the page cannot advertise a check
+that does not exist"* — which is true, and beside the point. **Deriving a number correctly from the
+wrong set is still a false claim.** The registry holds both tiers; the claim was about one. This is
+the fifth count to go wrong in this repository's own selling copy and the first that was wrong while
+looking rigorous.
+
+The page now counts the tiers apart (`FREE_CHECKS = CHECKS - DEEP_CHECKS`), and every headline claim —
+metadata title, description, `og:title`, the page subtitle — carries the free number. The body prose
+already described the second tier correctly; it was only the quotable lines that overstated it.
+
+### The guard is behavioural, because the first version of it was not
+
+`tests/security-scan.test.mjs` gained a test that read the page source for the right constant. **A
+mutant walked straight past it:** the free answer stopped being returned before the auth check while
+the source text stayed exactly as written, and the test passed. A textual guard over a behavioural
+claim is this repository's second defect class, caught here inside the fix for its own instance.
+
+Rewritten, it **drives the real route with no credential at all** and asserts the number the adverts
+promise is the number that comes back: `counts.checked === 16`, `deep.ran === false` with an **offer
+rather than a refusal** (a free scan that answers "sign in" has not been refused politely, it has been
+withheld), no deep label present in a result nobody authorised, every probe label still matched to its
+registry entry so the subtraction cannot silently become a no-op, and the page's own "no account"
+lines never quoting the whole catalogue. **4 mutants, 4 killed**, including the one that survived the
+textual version.
+
+`verify-ads-doc.mjs` re-counts the split by different expressions than `ads-facts.mjs` uses — the
+point of that file — and fails if an advert promises all 25 with no account, or if the route stops
+answering the free scan before it asks who the caller is.
+
+### The founder set — section 14 of the bundle
+
+A second ad set, a different audience and a different front door, in `scripts/ads-content.mjs`:
+**MW-Founders-Security-Cold**, pointed at `/security` rather than `/audit`, with four adverts — the
+admission, the demonstration (lead), the AI-builder angle, and a sub-sixty-word one for the cost
+baseline — plus targeting, a creative brief that deliberately rejects the category's gradient-and-
+block-capitals house style, and the four numbers to watch, keyed on `security_scan_run` because the
+click is not the result. Every number in it is read out of `src/` at build time, as the bundle's first
+rule requires.
+
+**The section ends with the half of the answer that is not about copy at all:** their advert is
+running and ours is not. One outbound message has been sent from this platform in eight months. A
+worse advert that runs beats a better advert that does not.
+
+### A pinned path, found on the way
+
+`npm run ads:doc` had been **failing at the PDF step for weeks** and nobody noticed, because it failed
+*after* writing a correct `.docx` and `.html`: the exit code said the bundle failed while two thirds
+of it sat on disk, new and correct. `scripts/doc-render.mjs` held `CHROME = "/opt/pw-browsers/
+chromium-1194/chrome-linux/chrome"` — one pinned build, gone the day the container's browser was
+upgraded. **A constant where a lookup belongs, in its most boring form.** Now resolved in order
+(`CHROME_PATH`, the sandbox's stable symlink, any `chromium-*` present newest first, then the system
+browsers) with the version number never written down. `CHROME_PATH` is catalogued in `ENV_PLATFORM`,
+which is how the env-catalogue gate caught it being read at all.
+
+### Verified
+
+Full suite **2,584 tests** at the 12-failure DNS baseline, diffed by name; 12 gates pass;
+`verify:drivers` 423 behaviours across 17 drivers, 0 broken; `npm run build` exit 0, 96 static pages
+unchanged; `npm run ads:doc` **exit 0 for the first time in weeks** — 17 sections, 470 content items,
+43 copy blocks, and the independent re-count printing `free security scan: 16 checks promised, 9 of 25
+correctly held back`.

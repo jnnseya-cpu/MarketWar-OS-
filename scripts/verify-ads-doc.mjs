@@ -131,6 +131,59 @@ if (!anonymousAllowed) {
   fail("\nThe audit route no longer has an explicit anonymous path — every advert in this bundle promises no account is needed. Check src/app/api/audit/route.ts and tests/audit-open.test.mjs.");
 } else console.log("free audit: still public — a caller with no bearer is allowed through");
 
+// ---------------------------------- 2a. the free SECURITY scan, re-counted here
+//
+// The founder set (section 14) promises a number of checks "no account, no
+// card". The page it points at got this wrong once in the one line designed to
+// be quoted — its own og:title said the whole catalogue — so the count is
+// redone here, from the two modules, by different expressions than ads-facts
+// uses, and compared with what the document printed.
+const securityCopy = readFileSync(root("src", "shared", "security-copy.ts"), "utf8");
+const probeSrc = readFileSync(root("src", "backend", "security-probe.ts"), "utf8");
+
+// Registry entries are quoted keys at two spaces of indent inside SECURITY_COPY.
+const copyKeys = (securityCopy.slice(securityCopy.indexOf("export const SECURITY_COPY"))
+  .match(/^\s{2}"[^"]+":\s*\{/gm) || []).map((k) => k.trim().slice(1).split('"')[0]);
+// Probe labels are `label: "..."` inside PROBES.
+const probeLabels = [...new Set((probeSrc.slice(probeSrc.indexOf("const PROBES"))
+  .match(/label:\s*"([^"]+)"/g) || []).map((m) => m.split('"')[1]))];
+
+if (copyKeys.length < 10) {
+  fail(`\nParsed only ${copyKeys.length} entries from security-copy.ts — the shape changed, so the founder adverts' check count cannot be verified`);
+} else if (!probeLabels.length) {
+  fail("\nParsed no probe labels from security-probe.ts — the free/deep split cannot be verified, and the founder adverts promise the free number");
+} else {
+  const stray = probeLabels.filter((l) => !copyKeys.includes(l));
+  if (stray.length) {
+    fail(`\n${stray.length} deep probe(s) have no SECURITY_COPY entry (${stray.join(", ")}), so they would be counted as free checks in the adverts`);
+  }
+  const freeChecks = copyKeys.length - probeLabels.length;
+  if (!docx.includes(`${freeChecks} checks`)) {
+    fail(`\nThe founder adverts should promise "${freeChecks} checks" — ${copyKeys.length} checks exist and ${probeLabels.length} of them need an account`);
+  } else if (docx.includes(`${copyKeys.length} checks, no account`)) {
+    fail(`\nAn advert promises all ${copyKeys.length} checks with no account; ${probeLabels.length} of them need a signed-in account and a declaration of ownership`);
+  } else {
+    console.log(`free security scan: ${freeChecks} checks promised, ${probeLabels.length} of ${copyKeys.length} correctly held back`);
+  }
+}
+
+// AND IT MUST STILL ANSWER AN ANONYMOUS CALLER. Structural, like the audit one:
+// the scan has to be computed and returned above the first auth check, or four
+// adverts promising "no account" are false.
+const secRoute = readFileSync(root("src", "app", "api", "security-scan", "route.ts"), "utf8");
+const scanAt = secRoute.indexOf("await securityScan(");
+const authAt = secRoute.indexOf("await requireAuth(");
+if (scanAt < 0) {
+  fail("\n/api/security-scan no longer calls securityScan — the founder adverts promise a real scan");
+} else if (authAt >= 0 && (authAt < scanAt || !secRoute.slice(scanAt, authAt).includes("return NextResponse.json("))) {
+  fail("\n/api/security-scan no longer answers the free scan before its auth check — four adverts promise no account is needed");
+} else {
+  console.log("free security scan: still public — the scan is answered before anything asks who the caller is");
+}
+
+try { readFileSync(root("src", "app", "security", "page.tsx")); }
+catch { fail("\nThe founder adverts link to /security but src/app/security/page.tsx does not exist"); }
+
 // ------------------------------------------- 2b. the picture prompts' facts
 //
 // `docs/FACEBOOK-AD-PROMPTS.md` carries the same claims into the five image

@@ -298,6 +298,13 @@ export const ENV_PLATFORM: string[] = [
   // runs. Catalogued rather than hidden behind a computed key: a security
   // assertion that dodges the registry is invisible to the next audit.
   "NODE_OPTIONS",
+  // Set by the build machine, never by an operator, and read in ONE place:
+  // `scripts/doc-render.mjs`, which turns the generated .html bundles into
+  // PDFs with a headless browser. It is the first candidate in a resolution
+  // order that exists because the previous single pinned path stopped existing
+  // the day the container's browser was upgraded. It unlocks nothing in the
+  // product and belongs in no setup guide, which is why it sits here.
+  "CHROME_PATH",
   "VERCEL",
   "VERCEL_ENV",
   "VERCEL_URL",

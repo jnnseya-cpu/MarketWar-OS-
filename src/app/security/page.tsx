@@ -10,17 +10,30 @@ import { openGraphFor } from "@/shared/site";
 // COUNTED, NEVER TYPED. Every number on this page is read from the registry
 // that implements the checks, so the page cannot advertise a check that does
 // not exist — the defect this repository has caught in its own copy four times.
+//
+// AND COUNTED OVER THE RIGHT SET, WHICH IS THE FIFTH TIME. This page first
+// advertised "25 checks, no account" in its own og:title — derived honestly
+// from `SECURITY_COPY`, and false, because that registry holds BOTH tiers and
+// the claim is about one of them. Nine of those checks request paths the site
+// never published, so they need a signed-in account and a declaration of
+// ownership; an anonymous visitor gets sixteen. Deriving a number correctly
+// from the wrong source is still a false claim, and the place it landed is the
+// one line designed to be quoted when somebody shares the link.
+//
+// So the tiers are counted apart, and the "no account" number is the free one.
 const CHECKS = Object.keys(SECURITY_COPY).length;
+const DEEP_CHECKS = new Set(PROBES.map((p) => p.label)).size;
+const FREE_CHECKS = CHECKS - DEEP_CHECKS;
 const DEEP_PATHS = PROBES.reduce((n, p) => n + p.paths.length, 0);
 const WITH_PROMPTS = Object.values(SECURITY_COPY).filter((c) => c.prompt).length;
 const STACKS = Object.keys(PLATFORM_LABEL).length - 1; // "unknown" is not a stack
 
 export const metadata: Metadata = {
-  title: `Free website security scan — ${CHECKS} checks and the fix for your stack · MarketWar OS`,
-  description: `Put your website in and see what an attacker would find: ${CHECKS} checks, what each one lets somebody do, and the fix written for WordPress, Next.js, Shopify or whatever you are on.`,
+  title: `Free website security scan — ${FREE_CHECKS} checks, no account · MarketWar OS`,
+  description: `Put your website in and see what an attacker would find: ${FREE_CHECKS} checks with no account and no card, what each one lets somebody do, and the fix written for WordPress, Next.js, Shopify or whatever you are on. ${DEEP_CHECKS} deeper checks run once you confirm the site is yours.`,
   alternates: { canonical: "/security" },
   openGraph: openGraphFor({
-    title: `Free website security scan — ${CHECKS} checks, no account`,
+    title: `Free website security scan — ${FREE_CHECKS} checks, no account`,
     description: "What an attacker would find on your site, what it would cost you, and the exact fix for the platform you are actually using.",
     path: "/security",
   }),
@@ -63,7 +76,7 @@ export default function SecurityPage() {
     <MarketingShell
       title="What an attacker would find on your website"
       kicker="Free security scan"
-      subtitle={`${CHECKS} checks on the site you actually have, in about twenty seconds. What each one lets somebody do, what it would cost you, and the fix written for the platform you are on — not generic advice you cannot act on.`}
+      subtitle={`${FREE_CHECKS} checks on the site you actually have, with no account and no card, in about twenty seconds — and ${DEEP_CHECKS} more once you confirm it is yours. What each one lets somebody do, what it would cost you, and the fix written for the platform you are on — not generic advice you cannot act on.`}
     >
       <Prose>
         <SecurityScan />
@@ -71,13 +84,14 @@ export default function SecurityPage() {
         <H2>What this reads, and what it refuses to do</H2>
         <p>{SCAN_DOCTRINE}</p>
         <p>
-          The free scan reads what your site already serves every visitor — one page, its response headers, its
-          cookies, the addresses of its own scripts — plus public DNS, which is where the email-spoofing answer lives.
+          The free scan runs {FREE_CHECKS} of the {CHECKS} checks, and it reads only what your site already serves
+          every visitor — one page, its response headers, its cookies, the addresses of its own scripts — plus public
+          DNS, which is where the email-spoofing answer lives.
           That is the same information your customers&rsquo; browsers receive, read carefully.
         </p>
         <p>
-          <strong>There is a second tier, and it is off until you say the site is yours.</strong> It asks for{" "}
-          {DEEP_PATHS} specific paths that an attacker tries first and that nobody should ever have published — an
+          <strong>The other {DEEP_CHECKS} are a second tier, and it is off until you say the site is yours.</strong>{" "}
+          They ask for {DEEP_PATHS} specific paths that an attacker tries first and that nobody should ever have published — an
           exposed <code>.git</code> directory, a readable <code>.env</code>, a database backup sitting in the web
           root, a configuration file served as plain text, directory listing, <code>phpinfo</code>. When one of those
           is open, nothing else on the list matters. They are also requests that have no business being fired at a
