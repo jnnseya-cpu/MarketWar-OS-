@@ -17,11 +17,16 @@
 
 import {
   FREE, STARTER, GROWTH, TOOL_TOTAL, TOOL_KEYLESS, FREE_FINDINGS_WORD, ROUTES,
+  SECURITY_CHECKS_FREE, SECURITY_STACKS, SECURITY_BUILDERS,
 } from "./ads-facts.mjs";
 
 const SITE = "www.marketwaros.com";
 const AUDIT_URL = `${SITE}${ROUTES.audit}`;
 const PLANS_URL = `${SITE}${ROUTES.plans}`;
+const SECURITY_URL = `${SITE}${ROUTES.security}`;
+// Named once, from the registry, so the advert cannot promise a conversion the
+// analytics cannot count.
+const SCAN_EVENT = "security_scan_run";
 
 const copy = (label, text, mono = false) => ({ copy: text, label, mono });
 
@@ -511,6 +516,122 @@ utm_source=facebook&utm_medium=paid_social&utm_campaign=mw-trf-2026q3-man&utm_co
     },
 
     // ---------------------------------------------------------------- 14
+    {
+      h: "14. The founder set — answering a competitor who has testimonials and we do not",
+
+      blocks: [
+        { p: "Everything above sells the audit to a small business with a trade. This section is a SECOND ad set, a different audience and a different front door, and it was written against a real competitor advert rather than in the abstract." },
+
+        { h2: "What their advert is actually doing" },
+        { p: "The one we were shown opens with a customer sentence - weeks of posting got me no paying users, this got me forty-two in two weeks - and then offers a small number of places on a test of an AI co-founder that turns your app into a funnel, finds people who want it and brings paying customers." },
+        { p: "The four bullets are the weakest part of it. They are unverifiable and interchangeable; every tool in this category says them. Two other things are doing all the work." },
+        {
+          numbered: [
+            "The customer sentence. It is specific, it names a failure the reader has personally had, and it carries a number. That is the proof, and the bullets are only decoration around it.",
+            "The frame. It is not asking you to buy, it is offering a small number of places on a test - so there is no price to object to, the reader is being selected rather than sold to, and the small number does the urgency without a countdown.",
+          ],
+        },
+
+        { h2: "The one thing in it we cannot copy, and what goes in its place" },
+        { p: "We have no customers. Writing a customer sentence would be inventing one, which is a rejected advert, an ASA problem, and the end of the only thing this product can currently claim - that it does not publish numbers it has not earned. Every other document in this bundle is bound by that rule and so is this one." },
+        { callout: "So the element doing all the work in their advert is precisely the element we are not allowed to use. The answer is not a weaker version of their advert. It is a different kind of proof." },
+        { p: "They ask the reader to believe a number about somebody else. We can show the reader something true about their own business, for free, before they have given us anything - and it is verifiable the moment they read it, which no testimonial ever is." },
+        { p: `That is ${SECURITY_URL}. ${SECURITY_CHECKS_FREE} checks on the site they actually have, no account, no card, about twenty seconds, and the fix written for whatever the site is built with. Proof of competence instead of proof of popularity. It is the strongest substitute available to a product with no reputation, and on cold traffic it is often the better of the two, because a stranger's testimonial gets discounted and a reader's own broken DMARC record does not.` },
+
+        { h2: "The frame, though, is free - and it is true for us" },
+        { p: "Offering a small number of places to people who will use it properly and say what is wrong is not a growth-hacking trick when you genuinely have no customers and genuinely want the first ones. Said plainly it is disarming, it is the one claim nobody else in the category can make without lying, and it cannot be challenged because it is an admission rather than a boast." },
+
+        { h2: "The audience" },
+        { p: "Founders and small software businesses - a different audience from the trades campaign above, and the reason this is a separate ad set rather than more adverts in the existing ones. Do not merge them; the trades copy and this copy would compete in the same auction and teach you nothing." },
+        {
+          numbered: [
+            "Ad set name: MW-Founders-Security-Cold.",
+            "Location: United Kingdom and Ireland to begin with. The scan works on any website anywhere, but billing is in pounds and support is one person - widen only once the first cohort is handled.",
+            "Age 22-45, all genders, English.",
+            "Detailed targeting: Software as a service, Startup company, Entrepreneurship, Web development, WordPress, Shopify, Webflow. Narrow with behaviour Small business owners where it is available.",
+            "Placements: Advantage+ placements, with Audience Network switched OFF. Audience Network traffic to a tool that asks for a URL is almost entirely accidental taps.",
+            "Objective Traffic, optimised for landing page views, same as section 3. The conversion to watch is the scan being run, not the click.",
+          ],
+        },
+
+        { h2: "The four adverts" },
+        { p: `All four point at ${SECURITY_URL} with the button set to Learn more. Advert B is the lead - give it the best picture and the largest share of the budget.` },
+
+        { h2: "Advert A — the admission" },
+        { p: "This is the direct answer to their advert: their frame, our proof, and the thing they cannot say." },
+        copy("Primary text", `We have no paying customers yet. That is not a typo and it is not modesty.
+
+MarketWar OS has been built over eight months on a real working business, it is live, and nobody has paid for it because I have spent the time building instead of selling. That is my mistake, not a product problem, and I would rather say so than fake a wall of five-star reviews.
+
+So: I am looking for the first businesses to use it properly and tell me where it is wrong.
+
+Before you decide anything, use the free part. Put your website into the security scan - ${SECURITY_CHECKS_FREE} checks, no account, no card, about twenty seconds. It tells you what an attacker would find on your site, what each thing lets somebody do, and the exact fix for whatever you built it with.
+
+If that twenty seconds is useful, the rest probably is. If it is not, you have lost twenty seconds and I have lost an argument.`),
+        copy("Headline", `No customers yet. Here is the free half anyway.`),
+        copy("Description", `${SECURITY_CHECKS_FREE} checks, no account, no card`),
+
+        { h2: "Advert B — the demonstration (lead advert)" },
+        { p: "The strongest of the four, because it is the only one that stops being an advert and starts being useful inside the first line. It also leads with the finding most sites fail and almost nobody has heard of." },
+        copy("Primary text", `Your website is telling strangers things you did not mean to publish.
+
+Not a guess - put the address in and it reads what your site already serves every visitor, plus your public DNS, and answers in about twenty seconds.
+
+The one most people fail is the one nobody checks: your domain's email protection. If your DMARC record is missing or still set to p=none, anybody can send an invoice that looks exactly like it came from your address, to your own customers. It costs nothing to fix and almost nobody has done it.
+
+${SECURITY_CHECKS_FREE} checks, no account, no card. Each one tells you what somebody does with it, what it would cost you, and the fix written for your actual stack - ${SECURITY_STACKS} platforms recognised, from WordPress to Next.js to Shopify.`),
+        copy("Headline", `What an attacker finds on your website`),
+        copy("Description", `Free scan - ${SECURITY_CHECKS_FREE} checks, twenty seconds`),
+
+        { h2: "Advert C — the AI builder" },
+        { p: "Aimed squarely at the audience the competitor advert is buying: somebody whose product was built with an AI tool. It is also the only advert in this bundle that hands over a working artefact rather than a report." },
+        copy("Primary text", `If ${SECURITY_BUILDERS.slice(0, -1).join(", ")} or ${SECURITY_BUILDERS[SECURITY_BUILDERS.length - 1]} built your site, here is the thing none of them do for you.
+
+They write the feature. They do not go back and check that the deploy is not serving your environment file, that your admin login is not sitting on a URL anybody guesses first, or that your domain lets strangers send email as you.
+
+Put your address in. ${SECURITY_CHECKS_FREE} checks, no account, about twenty seconds - and for every problem it finds you get a prompt written for the stack it detected, listing only what is actually wrong and telling the model not to touch anything else.
+
+Paste it back into whatever built the site. That is the whole fix.`),
+        copy("Headline", `The prompt your AI builder needs`),
+        copy("Description", `Free scan, no account, any website`),
+
+        { h2: "Advert D — the short one" },
+        { p: "Under sixty words, never hits See more on mobile, usually the cheapest click in the set. Run it for the cost baseline even if it never wins on volume." },
+        copy("Primary text", `Twenty seconds, and you learn something true about your own business.
+
+Put your website in. ${SECURITY_CHECKS_FREE} checks on the site you actually have - what an attacker would find, what it would cost you, and the exact fix for your stack.
+
+No account. No card. Nothing to cancel.`),
+        copy("Headline", `Twenty seconds, no account`),
+        copy("Description", `Free website security scan`),
+
+        { h2: "Creative brief — the pictures" },
+        { p: "The competitor advert uses a gradient with white block capitals, which is the house style of this entire category and the reason none of them are distinguishable. Do the opposite: these should look like output, not like an advert." },
+        {
+          numbered: [
+            "Advert B: a plain dark panel that looks like a real scan result - a short list of check names down the left, a severity word beside each, one line in red reading DMARC missing. No stock photography, no gradient, no faces. It should be mistaken for a screenshot at a glance, which is the point, so every word in it must be a real check name from the list on the page.",
+            "Advert C: a code editor panel with a prompt in it, three or four lines, monospace, one cursor. Nothing else.",
+            "Advert A: text only on a flat background, set in the same typeface as the site. An advert that admits something should not look produced.",
+            "Advert D: the scan box itself with a URL typed into it and the button visible. The whole creative is the thing you are asking them to do.",
+          ],
+        },
+        { callout: "No gradients and no block-capital overlays anywhere in this set. In a feed where every competitor looks identical, looking like software instead of like marketing is free differentiation." },
+
+        { h2: "What to watch" },
+        { p: `The click is not the result. The scan being run is - it fires the ${SCAN_EVENT} event, so it is countable in the platform's own analytics as well as in Meta.` },
+        {
+          numbered: [
+            "Scans run per pound spent. This is the number that decides whether the set continues.",
+            "The share of scans that come back with at least one critical or high finding. If it is low, the audience is too technical and the lower-intent interests should go.",
+            "Scan to signup. Expect this to be slow and do not panic early: the scan is deliberately useful on its own, and somebody who fixes their DMARC because of it and returns a month later still came from this advert.",
+            "Advert A against Advert B. If the admission beats the demonstration, that is worth knowing - it means the market is responding to the honesty rather than the tool, and the whole site's copy should move in that direction.",
+          ],
+        },
+        { callout: "The uncomfortable half of the answer. Their advert is running and ours is not. Eight months in, one outbound message has been sent from this platform in total. A worse advert that runs beats a better advert that does not, every time, and nothing in this section changes that until a budget is set and these go live." },
+      ],
+    },
+
+    // ---------------------------------------------------------------- 15
     {
       h: "Appendix A — Facebook Page copy",
       blocks: [

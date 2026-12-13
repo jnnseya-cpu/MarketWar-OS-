@@ -42,6 +42,9 @@ const SECURE_HTML = `<!doctype html><html lang="en"><head>
   <form action="https://forms.example.com/enquiry" method="post"><input name="email"><button>Send</button></form>
   </body></html>`;
 
+/** A plain, well-formed page: the scan has something real to read, and nothing to shout about. */
+const HARDENED_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>A site</title></head><body><p>Hello.</p></body></html>`;
+
 const HARDENED_HEADERS = {
   "content-type": "text/html; charset=utf-8",
   "strict-transport-security": "max-age=31536000; includeSubDomains",
@@ -399,5 +402,72 @@ test("only the probes that make sense for the stack are asked", async () => {
     assert.ok(!shop.requested.includes("/xmlrpc.php"), "a Shopify store was asked for xmlrpc.php");
     // The fixed list is fixed: it comes from the module, never from a request.
     assert.ok(PROBES.every((p) => p.paths.every((path) => path.startsWith("/"))), "a probe path is not a fixed absolute path");
+  } finally { site.server.close(); }
+});
+
+test("THE 'NO ACCOUNT' NUMBER IS THE NUMBER AN ANONYMOUS CALLER ACTUALLY GETS", async () => {
+  // This page advertised "25 checks, no account" in its own og:title — the one
+  // line that gets quoted when somebody shares the link — and it was false.
+  // The number was DERIVED, not typed, which is exactly what made it
+  // convincing: it came straight from SECURITY_COPY. But that registry holds
+  // BOTH tiers, and nine of the checks in it request paths the site never
+  // published, so they need a signed-in account and a declaration of ownership.
+  //
+  // Deriving a number correctly from the wrong set is still a false claim, and
+  // it is the fifth time a count has gone wrong in this repository's own
+  // selling copy.
+  //
+  // THE FIRST VERSION OF THIS TEST READ THE PAGE SOURCE, and a mutant walked
+  // straight past it: the guard was textual, so breaking the behaviour while
+  // leaving the text intact went unnoticed. So the claim is now checked against
+  // what the ROUTE HANDS BACK to a caller with no credential at all.
+  const { NextRequest } = await import("next/server");
+  const route = await import("../src/app/api/security-scan/route.ts");
+  const site = await serve((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(HARDENED_HTML);
+  });
+
+  try {
+    const res = await route.POST(new NextRequest("https://mw.test/api/security-scan", {
+      method: "POST",
+      // DELIBERATELY NO authorization header, no cookie, nothing.
+      headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.41" },
+      body: JSON.stringify({ url: site.origin }),
+    }));
+    assert.equal(res.status, 200, "an anonymous caller was refused the free scan");
+    const body = await res.json();
+
+    const deepLabels = new Set(PROBES.map((p) => p.label));
+    const free = Object.keys(SECURITY_COPY).length - deepLabels.size;
+
+    assert.equal(body.scan.counts.checked, free,
+      `the free scan ran ${body.scan.counts.checked} checks but the free tier is ${free} — one of the two is wrong, and the adverts quote the second`);
+    assert.equal(body.deep.ran, false, "the deep tier ran for a caller who confirmed nothing");
+    // AND THE REASON MUST BE THE OFFER, NOT A CREDENTIAL. A free scan that
+    // answers "sign in" has not been refused politely, it has been withheld.
+    assert.ok(body.deep.offer && !body.deep.refusal,
+      `an anonymous caller was told to authenticate rather than offered the deep tier: ${JSON.stringify(body.deep)}`);
+    // No deep check may appear in a result nobody authorised.
+    for (const f of body.scan.findings) {
+      assert.ok(!deepLabels.has(f.label), `the free scan returned the deep check "${f.label}"`);
+    }
+
+    // THE SUBTRACTION MUST STAY MEANINGFUL. Rename a probe so it no longer
+    // matches its registry entry and the free count silently becomes the whole
+    // catalogue again — the false claim returns with nothing in the diff to see.
+    for (const label of deepLabels) {
+      assert.ok(Object.keys(SECURITY_COPY).includes(label),
+        `the probe label "${label}" is not in SECURITY_COPY, so the free/deep split counts it as free`);
+    }
+
+    // And the page must advertise that same number wherever it says "no account".
+    const { readFileSync } = await import("node:fs");
+    const page = readFileSync(new URL("../src/app/security/page.tsx", import.meta.url), "utf8");
+    assert.match(page, /const FREE_CHECKS = CHECKS - DEEP_CHECKS;/, "the free-tier count is no longer derived by subtraction");
+    for (const line of page.split("\n")) {
+      if (!/no account/i.test(line) || /^\s*\/\//.test(line)) continue;
+      assert.doesNotMatch(line, /\$\{CHECKS\}/, `a "no account" claim quotes the whole catalogue: ${line.trim()}`);
+    }
   } finally { site.server.close(); }
 });

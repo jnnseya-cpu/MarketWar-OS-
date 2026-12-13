@@ -25,6 +25,7 @@ import {
   convertInchesToTwip,
 } from "docx";
 import { execFileSync } from "node:child_process";
+import { readdirSync, statSync } from "node:fs";
 
 // A4 (these are UK documents in pounds), 1in margins. Content width in DXA:
 export const PAGE = { width: 11906, height: 16838 };
@@ -368,7 +369,39 @@ ${DOC.sections.map((s) => `<section><h2>${esc(s.h)}</h2>${s.blocks.map(htmlBlock
 
 // ---------------------------------------------------------------- pdf
 
-export const CHROME = "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
+// A CONSTANT WHERE A LOOKUP BELONGS — this repository's oldest shape, here in
+// its most boring form. This was one pinned path to one Chromium build, and
+// the day the container was rebuilt with a newer browser every document in the
+// repo stopped rendering to PDF: `npm run ads:doc` threw ENOENT AFTER writing
+// a correct .docx and .html, so the exit code said "the bundle failed" while
+// two thirds of the bundle was sitting on disk, correct and new.
+//
+// Resolved now, in order, and the version number is never written down:
+//   1. CHROME_PATH, for a host that knows better than we do.
+//   2. The stable symlink the sandbox maintains across browser upgrades, which
+//      points at the binary itself rather than at a directory above it.
+//   3. Whatever Playwright itself is installed against.
+//   4. Any chromium-* build actually present, newest first.
+const chromeCandidates = () => {
+  const found = [];
+  if (process.env.CHROME_PATH) found.push(process.env.CHROME_PATH);
+  // The sandbox symlink IS the binary, not a directory above it.
+  found.push("/opt/pw-browsers/chromium");
+  let dirs = [];
+  try {
+    dirs = readdirSync("/opt/pw-browsers")
+      .filter((d) => /^chromium-\d+$/.test(d))
+      .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
+  } catch { /* not this kind of machine */ }
+  for (const d of dirs) {
+    found.push(`/opt/pw-browsers/${d}/chrome-linux64/chrome`, `/opt/pw-browsers/${d}/chrome-linux/chrome`);
+  }
+  found.push("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome");
+  return found;
+};
+
+export const CHROME = chromeCandidates().find((p) => { try { return statSync(p).isFile(); } catch { return false; } })
+  ?? chromeCandidates()[1];
 
 export const renderPdf = (htmlPath, pdfPath) => execFileSync(CHROME, [
   "--headless", "--disable-gpu", "--no-sandbox",

@@ -130,3 +130,68 @@ export const MIN_WITHDRAWAL_GBP = Number(minWd[1]);
 if (!/return "main";/.test(creatorSrc.slice(creatorSrc.indexOf("export function programmeFor")))) {
   throw new Error('ads-facts: programmeFor no longer returns "main" unconditionally — a creative promises cash with no follower gate');
 }
+
+// ---------------------------------------------------------------- security scan
+//
+// The second front door (/security), and the one the founder ad set is built
+// on. The numbers here are counted over the tier they describe, which is the
+// whole point: the page itself first advertised "25 checks, no account" in its
+// own og:title, derived honestly from the registry and false anyway, because
+// that registry holds BOTH tiers. Nine of the checks request paths a site never
+// published and need a signed-in account plus a declaration of ownership. An
+// anonymous visitor — the only kind an advert can promise anything to — gets
+// the other sixteen.
+
+const { SECURITY_COPY } = await import("../src/shared/security-copy.ts");
+const { PROBES } = await import("../src/backend/security-probe.ts");
+const { PLATFORM_LABEL } = await import("../src/shared/site-platform.ts");
+
+const securityLabels = Object.keys(SECURITY_COPY);
+const deepLabels = [...new Set(PROBES.map((p) => p.label))];
+
+// THE SUBTRACTION HAS TO STAY MEANINGFUL. Rename a probe so it no longer
+// matches its registry entry and the free count silently becomes the whole
+// catalogue again — the false claim returns with nothing in the diff to see.
+for (const label of deepLabels) {
+  if (!securityLabels.includes(label)) {
+    throw new Error(`ads-facts: the deep probe "${label}" has no entry in SECURITY_COPY, so the free/deep split would count it as free and the adverts would overstate the free scan`);
+  }
+}
+if (securityLabels.length < 10 || deepLabels.length < 1) {
+  throw new Error(`ads-facts: parsed ${securityLabels.length} security checks and ${deepLabels.length} deep probes — the shape changed, fix the parser rather than the advert`);
+}
+
+export const SECURITY_CHECKS_TOTAL = securityLabels.length;
+export const SECURITY_CHECKS_DEEP = deepLabels.length;
+/** What somebody with no account actually gets. This is the only one an advert may promise. */
+export const SECURITY_CHECKS_FREE = SECURITY_CHECKS_TOTAL - SECURITY_CHECKS_DEEP;
+export const SECURITY_CHECKS_FREE_WORD = words[SECURITY_CHECKS_FREE] ?? String(SECURITY_CHECKS_FREE);
+export const SECURITY_PROMPTED = Object.values(SECURITY_COPY).filter((c) => c.prompt).length;
+export const SECURITY_STACKS = Object.keys(PLATFORM_LABEL).length - 1; // "unknown" is not a stack
+export const SECURITY_BUILDERS = ["Claude Code", "Cursor", "Lovable", "v0", "Replit"];
+
+// EVERY ADVERT IN THE FOUNDER SET PROMISES "NO ACCOUNT", SO THE FREE TIER MUST
+// RUN BEFORE ANYTHING ASKS WHO THE CALLER IS. Structural, not textual: the scan
+// has to be computed and answered above the first auth check in the file.
+const secRoute = read("src", "app", "api", "security-scan", "route.ts");
+const iScan = secRoute.indexOf("await securityScan(");
+const iAuth = secRoute.indexOf("await requireAuth(");
+if (iScan < 0) {
+  throw new Error("ads-facts: /api/security-scan no longer calls securityScan — the founder adverts promise a real scan of a real site");
+}
+if (iAuth >= 0) {
+  if (iAuth < iScan) {
+    throw new Error("ads-facts: /api/security-scan checks authentication before it scans — every advert in the founder set promises no account is needed");
+  }
+  const answeredFree = secRoute.slice(iScan, iAuth).includes("return NextResponse.json(");
+  if (!answeredFree) {
+    throw new Error("ads-facts: /api/security-scan no longer answers the free scan before its auth check — an anonymous visitor would get nothing, and four adverts say otherwise");
+  }
+}
+
+ROUTES.security = "/security";
+try {
+  read("src", "app", "security", "page.tsx");
+} catch {
+  throw new Error("ads-facts: the founder adverts link to /security but src/app/security/page.tsx does not exist");
+}
