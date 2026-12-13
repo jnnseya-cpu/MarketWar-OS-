@@ -15577,3 +15577,77 @@ Full suite **2,584 tests** at the 12-failure DNS baseline, diffed by name; 12 ga
 unchanged; `npm run ads:doc` **exit 0 for the first time in weeks** — 17 sections, 470 content items,
 43 copy blocks, and the independent re-count printing `free security scan: 16 checks promised, 9 of 25
 correctly held back`.
+
+## 72. Everything up to the click — the founder creatives and the launch sequence (§203, 2026-12-13)
+
+Owner: *"Set up the Facebook campaign and launch the founder ads."*
+
+**WHAT COULD NOT BE DONE, SAID FIRST BECAUSE IT IS THE ANSWER TO THE SECOND HALF.** This platform
+has no Meta Marketing API client — `meta-capi.ts` sends conversion events, `meta-publish.ts` posts
+organically, `meta-webhook.ts` receives; none of them manages adverts. There is no `ads_management`
+credential in the build or in this container, Meta's hosts are refused by the sandbox proxy, and
+publishing a campaign spends real money against a real account. **A launch is a decision with a budget
+attached, not a step in a script.** So the campaign was not created, and the launch pack says so in
+its own last section, where somebody skim-reading will still see it.
+
+Everything else was done.
+
+### The pictures, because a brief is not a file you can upload
+
+`scripts/build-founder-creatives.mjs` renders the four adverts at 1080×1080 and 1080×1350 — eight
+PNGs in `docs/creatives/founder/`, verified byte-by-byte to be the size Meta accepts rather than
+trusted to be.
+
+**They are generated rather than drawn for the reason section 14's brief gives:** every word in the
+scan-result creative must be a real check name, so that a picture *meant* to be mistaken for a
+screenshot is not quietly inventing a product. `check()` throws on a label that is not in
+`SECURITY_COPY`, and throws again on one that belongs to the **deep** tier — naming a signed-in check
+in an advert that promises the free one is the §202 defect in a form that cannot be edited after
+publication. **A wrong word in a sentence can be corrected; a wrong word in a JPEG in an ad account
+cannot.**
+
+**The typefaces are the site's own** — Archivo, Instrument Sans and JetBrains Mono — lifted out of the
+compiled stylesheet and rewritten to `file://` URLs, with a hard stop if the build has not been run.
+A creative that silently falls back to whatever Chromium has lying around is off-brand in a way nobody
+notices until it is live.
+
+**And they look like software, which is the whole argument.** The competitor advert is a magenta
+gradient under white block capitals; so is every other advert in that category, which is why none of
+them are distinguishable. These are the site's near-black and gold, in the shapes of the product's own
+interface: a scan result with a red DMARC row, an editor holding the prompt, flat text for the
+admission, and the scan box itself with a cursor in it. **Rendered, then looked at** — the first pass
+pinned the footers to the bottom of B and C and left a dead band through the middle of both, which no
+test would ever have reported.
+
+### The sequence, generated so it cannot drift
+
+`docs/FOUNDER-ADS-LAUNCH.md` (`npm run ads:launch`) is the thing somebody follows with Ads Manager
+open: campaign fields, ad set fields, and for each advert the copy, the two picture paths and the
+UTM-tagged destination, in the order the interface asks for them.
+
+**The copy is lifted verbatim out of `ads-content.mjs` rather than restated.** A checklist that
+restates advert copy is a second place for it to live, and the day one is edited the other becomes a
+lie somebody pastes into an ad account — this repository's oldest defect, arriving with money
+attached. Generation makes that impossible by construction; `tests/founder-launch.test.mjs` holds the
+case generation cannot cover, which is **somebody hand-editing the output**, and the file's own "do
+not edit" header is worth nothing without it.
+
+**§0 of the pack is a spend gate, not an introduction.** The adverts point at `/security`, which
+carried a false check count until the previous commit. If the deployed build predates it, every click
+lands on a page that contradicts the advert that paid for it. The gate names `/api/health/live`, the
+exact commit to compare against — **found with `git log -S` over the line that fixed it, because "the
+commit that fixed the count" is not something anybody can check** — and the page claim to confirm by
+eye. The second gate is about measurement rather than truth: `META_CAPI_ACCESS_TOKEN` is unset and the
+browser pixel waits for cookie consent, so Meta will under-report; setting that token before launch is
+worth more than any copy change in the document.
+
+### Verified
+
+`tests/founder-launch.test.mjs` — 4 tests: every copy block present verbatim, every named creative
+existing at the exact pixel size Meta accepts, every destination on `/security` with a **unique**
+`utm_content` (two adverts sharing one makes their results indistinguishable), the promised free count
+matching the registry, and the pack still stating plainly that it did not create the campaign.
+**5 mutants, 5 killed** — hand-edited copy, a missing creative, a shared tag, a destination moved to
+`/choose-plan`, and a gate that stops naming a commit.
+
+Full suite **2,588 tests** at the 12-failure DNS baseline; 11 gates pass; `npm run ads:doc` exit 0.
