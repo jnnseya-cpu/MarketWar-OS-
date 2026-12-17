@@ -47,7 +47,7 @@ Setting that token before launch is worth more than any copy change in this docu
 |---|---|
 | Conversion location | Website |
 | Performance goal | **Maximise number of landing page views** (not link clicks) |
-| Daily budget | Your call — see the note below |
+| Daily budget | **£25** (the owner's decision, 17-12: £20–30 with all four adverts running) |
 | Schedule | Start tomorrow 00:00, no end date |
 | Locations | United Kingdom, Ireland |
 | Age | 22 – 45 |
@@ -59,10 +59,19 @@ Setting that token before launch is worth more than any copy change in this docu
 | Placements | Manual. Facebook Feed, Instagram Feed, Instagram Explore, Facebook Marketplace. **Audience Network OFF** |
 | Attribution | 7-day click, 1-day view |
 
-**On the budget.** Four adverts need enough daily spend that each gets a real sample;
-below roughly £20/day Meta will starve three of them and you will learn nothing about
-which message works. If the budget has to be smaller than that, run **B and A only** and
-add C and D in week two.
+**On the budget — decided, and here is what it buys.** £25/day across four adverts is
+roughly £6 a day each, which is enough for Meta to give every one of them a real sample
+instead of starving three to feed the one that got lucky on day one. **Below about £20 it
+stops being a test** and becomes an expensive way to find out which advert Meta liked
+first; if it ever has to drop under that, run **B and A only** rather than four on short
+rations, and add C and D when the budget comes back.
+
+**Do not cut it in week one, even if the first two days look bad.** A budget change
+restarts Meta's learning phase and buys another week of expensive uncertainty. The
+decision point is day 7, and it is which adverts to switch off — not how much to spend.
+
+First week at £25/day is **£175**. Treat that as the price of finding out which of the
+four messages this market responds to, because that is the only thing it reliably buys.
 
 ## 3. The four adverts
 
@@ -230,9 +239,9 @@ statement of fact about the advertiser, not about the reader.
 **Day 3.** First real read. Look at **cost per landing page view** per advert, and at
 **scans run** in the platform against spend. Kill nothing yet — three days is noise.
 
-**Day 7.** Turn off the worst two adverts. Keep the budget where it is rather than
-cutting it; a halved budget restarts the learning phase and buys you another week of
-expensive uncertainty.
+**Day 7.** Turn off the worst two adverts and leave the £25 where it is — the two
+survivors then get roughly £12 a day each instead of £6, which is the first point in the
+whole exercise where a message gets enough spend to show what it can really do.
 
 **What the numbers mean, in order of importance:**
 
