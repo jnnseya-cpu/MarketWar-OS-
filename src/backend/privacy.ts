@@ -147,6 +147,11 @@ export const DATA_STORES: readonly DataStore[] = [
   { collection: "contact_source_policy", holds: "Which discovery sources a brand permits", personal: false, scope: { by: "docId" }, retention: ERASE },
   { collection: "contact_source_stats", holds: "Hit rates per discovery source", personal: false, scope: { by: "unreachable", why: "Platform-wide source quality statistics, keyed by source — no tenant dimension." }, retention: { mode: "retain", basis: PLATFORM_OWN } },
   { collection: "contact_suppressions", holds: "Addresses and numbers that must never be contacted again", personal: true, scope: { by: "unreachable", why: "Keyed by a hash of the address with its channel and scope, deliberately so the list can be checked without storing the address in the clear." }, retention: { mode: "retain", basis: OBJECTION } },
+  // PERSONAL, because a Reddit or Hacker News post id identifies the public
+  // post of an identifiable person. It holds no post text, no author name and
+  // no contact detail — only the ids this brand has already been shown, so the
+  // next sweep can tell them what is new. Erasable in full.
+  { collection: "conversation_sweeps", holds: "Which public conversations this brand has already been shown, so a repeat sweep returns only new ones", personal: true, scope: { by: "docId" }, retention: ERASE },
   { collection: "contacts", holds: "The brand's contact list — names, emails, phones, companies", personal: true, scope: { by: "field", field: "brandId" }, retention: ERASE },
   { collection: "conversion_orders", holds: "Order ids already counted, so a conversion is never double-counted", personal: false, scope: { by: "unreachable", why: "An idempotency key set, keyed by the order reference, so a conversion that arrives twice is counted once. No customer data on the row." }, retention: { mode: "retain", basis: "Idempotency record — losing it would let a conversion be counted twice, which is a financial error." } },
   { collection: "creator_accounts", holds: "Creator accounts — name, payout details, access token", personal: true, scope: { by: "unreachable", why: "A CREATOR is a different data subject from a brand; their data is erased on their own request, not on a brand's." }, retention: ERASE },

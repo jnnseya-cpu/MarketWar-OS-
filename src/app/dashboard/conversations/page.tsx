@@ -35,10 +35,11 @@ type Target = {
   draft?: string | null; draftMode?: "live" | "demo" | null; draftNote?: string;
 };
 type Result = {
-  counts: { conversationsFound: number; withBuyingIntent: number; drafted: number; providerCalls: number; ceiling: number };
+  counts: { conversationsFound: number; alreadySeen: number; withBuyingIntent: number; drafted: number; awaitingDraft: number; providerCalls: number; ceiling: number };
   sources: SourceOutcome[];
   targets: Target[];
   notes: { finding: string; ranking: string };
+  sweep: { lastSweepAt: string | null; remembered: number };
   sent: boolean;
   sendNote: string;
 };
@@ -65,6 +66,7 @@ export default function ConversationsPage() {
   const [terms, setTerms] = useState("");
   const [competitors, setCompetitors] = useState("");
   const [draft, setDraft] = useState(true);
+  const [repeat, setRepeat] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<Result | null>(null);
@@ -85,6 +87,7 @@ export default function ConversationsPage() {
           queries,
           competitors: competitors.split(",").map((c) => c.trim()).filter(Boolean),
           draft,
+          repeat,
         }),
       });
       const d = await res.json().catch(() => ({}));
@@ -93,7 +96,7 @@ export default function ConversationsPage() {
     } catch {
       setError("Network error — nothing was searched and nothing was charged.");
     } finally { setBusy(false); }
-  }, [brandId, activeBrand, terms, competitors, draft]);
+  }, [brandId, activeBrand, terms, competitors, draft, repeat]);
 
   const header = (
     <PageHeader
@@ -153,6 +156,10 @@ export default function ConversationsPage() {
             <input type="checkbox" checked={draft} onChange={(e) => setDraft(e.target.checked)} className="h-4 w-4 rounded border-white/20 bg-ink-900" />
             Draft a reply for each (costs one AI action per draft)
           </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300">
+            <input type="checkbox" checked={repeat} onChange={(e) => setRepeat(e.target.checked)} className="h-4 w-4 rounded border-white/20 bg-ink-900" />
+            Include ones I have already seen
+          </label>
           <button
             onClick={() => void run()}
             disabled={busy || terms.trim() === ""}
@@ -165,7 +172,12 @@ export default function ConversationsPage() {
         {error && <p className="mt-3 text-sm text-rose-300">{error}</p>}
       </div>
 
-      {result && (
+      {result && (() => {
+        // Computed from the per-source outcomes rather than from the empty
+        // count, because "found nothing" and "could not look" produce the same
+        // zero and mean opposite things.
+        const noSourceRead = result.sources.length > 0 && result.sources.every((s) => !s.ok);
+        return (
         <>
           {/* EVERY SOURCE ACCOUNTS FOR ITSELF. "Found nothing" and "could not
               look" are different answers and the customer is owed the difference. */}
@@ -181,8 +193,23 @@ export default function ConversationsPage() {
             ))}
           </div>
 
-          <p className="mb-6 text-xs leading-relaxed text-slate-400">
+          <p className="mb-2 text-xs leading-relaxed text-slate-400">
             {result.notes.finding} {result.sendNote}
+          </p>
+
+          {/* THE MEMORY, SAID OUT LOUD. Without this line a short list looks
+              like a weak product rather than a worked one, and the customer has
+              no way to tell the difference. */}
+          <p className="mb-6 text-[11px] leading-relaxed text-slate-500">
+            {result.counts.alreadySeen > 0
+              ? `${result.counts.alreadySeen} more thread(s) matched and were held back because you have already been shown them. `
+              : ""}
+            {result.counts.awaitingDraft > 0
+              ? `${result.counts.awaitingDraft} of these have no draft yet and are deliberately NOT remembered, so searching again returns them and drafts them. `
+              : ""}
+            Remembering {result.sweep.remembered} thread(s) for this brand
+            {result.sweep.lastSweepAt ? `, last swept ${new Date(result.sweep.lastSweepAt).toLocaleString()}` : ""}.
+            {result.counts.alreadySeen > 0 ? " Tick \u201cinclude ones I have already seen\u201d above to search without the memory." : ""}
           </p>
 
           {result.targets.length === 0 ? (
@@ -190,15 +217,35 @@ export default function ConversationsPage() {
               <div className="flex items-start gap-3">
                 <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
                 <div>
+                  {/* FOUR DIFFERENT EMPTY ANSWERS, AND CONFLATING THEM IS THE
+                      DEFECT. "No source could be read" is a fault on our side;
+                      "you are up to date" is good news; "nobody is shopping" is
+                      a signal about the market; "nothing came back" is a signal
+                      about the search terms. One sentence for all four would
+                      make a worked list — or an outage — look like a product
+                      that simply found nothing, which is the version of this
+                      screen a person would act on wrongly.
+
+                      THE FOURTH WAS ADDED LAST AND IS THE WORST OF THEM: with
+                      both sources refusing, the card blamed the customer's
+                      search terms for a failure that was entirely ours. */}
                   <p className="font-display text-sm font-bold text-white">
-                    {result.counts.conversationsFound === 0
-                      ? "No conversations came back for those terms."
-                      : `${result.counts.conversationsFound} conversation(s) came back, none of them asking to buy.`}
+                    {noSourceRead
+                      ? "We could not read either source just now."
+                      : result.counts.alreadySeen > 0 && result.counts.conversationsFound === 0
+                        ? "Nothing new — you are up to date on these terms."
+                        : result.counts.conversationsFound === 0
+                          ? "No conversations came back for those terms."
+                          : `${result.counts.conversationsFound} new conversation(s) came back, none of them asking to buy.`}
                   </p>
                   <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                    {result.counts.conversationsFound === 0
-                      ? "That is a real answer, not an error. Try the words a person in trouble would actually type rather than the category name — \"spent £400 on ads and got nothing\" finds more than \"marketing platform\"."
-                      : "People are talking; none of them are shopping. The reply drafter is deliberately not run on a thread with no intent, because a helpful comment nobody asked for is still an advert."}
+                    {noSourceRead
+                      ? "That is our problem, not your search. Nothing was charged for this sweep and it was not recorded, so nothing has been used up and no thread has been marked as seen — the per-source line above says what each one answered. Reddit rate-limits, and it usually clears within a few minutes."
+                      : result.counts.alreadySeen > 0 && result.counts.conversationsFound === 0
+                        ? "Every thread that matched is one you have already been shown. That is the list being worked through rather than the market being quiet — come back tomorrow, widen the terms, or tick the box above to see them again."
+                        : result.counts.conversationsFound === 0
+                          ? "That is a real answer, not an error. Try the words a person in trouble would actually type rather than the category name — \"spent £400 on ads and got nothing\" finds more than \"marketing platform\"."
+                          : "People are talking; none of them are shopping. The reply drafter is deliberately not run on a thread with no intent, because a helpful comment nobody asked for is still an advert."}
                   </p>
                 </div>
               </div>
@@ -258,7 +305,8 @@ export default function ConversationsPage() {
             </div>
           )}
         </>
-      )}
+        );
+      })()}
     </div>
   );
 }

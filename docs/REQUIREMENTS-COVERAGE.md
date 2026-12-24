@@ -15651,3 +15651,113 @@ matching the registry, and the pack still stating plainly that it did not create
 `/choose-plan`, and a gate that stops naming a commit.
 
 Full suite **2,588 tests** at the 12-failure DNS baseline; 11 gates pass; `npm run ads:doc` exit 0.
+
+## 73. The one claim we could not answer — finding the conversations, and drafting the reply (§204, 2026-12-24)
+
+Owner: a second competitor advert, five claims, *"Can we do this?"* — then **"Build it"**, then
+**"Carry on building"**.
+
+Four of the five were already here and were answered from the register: researching audience and
+competitors (§12 Market Intel, `opportunity-radar`, `competitor-warroom`), 20 videos and slideshows a
+day (VisualStrike, `ad-canvas`), articles for Google and AI search (the GEO/AEO engines, §54), and
+~15 minutes of a person's day (every module's point).
+
+**The third was not.** *"Finds 15 relevant conversations daily, replies ready."* `market-listening.ts`
+could SCORE a conversation — sentiment, share of voice, topic velocity, lead cards — and had been able
+to since §12. **It had no way to find one.** Every caller handed it mentions it had already obtained,
+and nothing in the platform obtained any. The scorer was a cylinder head with no engine under it.
+
+### The ingestion half, which is the half that did not exist
+
+`src/backend/conversation-finder.ts` reads **Reddit** (`/search.json`) and **Hacker News**
+(Algolia's `search_by_date`). Both are keyless by deliberate choice: a capability that needs a
+credential the owner has not bought is a capability that is dark, and this one had to work on the day
+it shipped. Every request goes through `blockedUrlReason` from `net-guard` — the SSRF hole closed twice
+already in §201 is not being reopened for a third crawler — carries a named user agent, and dies on an
+`AbortController` at 12 s.
+
+The parsers are deliberately narrow. Reddit's drops `over_18`, requires a `permalink`, and computes
+engagement as `score + num_comments` **but never fills `authorReach`**, because Reddit does not publish
+a follower count and a fabricated one would propagate silently into every lead score downstream.
+
+Ranking reuses `detectLeads` unchanged. **One scorer, not a second one** — the §12 rules about intent,
+need and confidence are the rules, and a thread that does not carry buying intent is never drafted on,
+because a helpful comment nobody asked for is an advert.
+
+### Agent #40, not a fortieth AI path
+
+`conversation-responder` was added to `AGENT_LIST`, which took the platform from 39 agents to 40, and
+**no public copy needed editing** — the landing page, `plan-claims.ts` and `ads-facts.mjs` all derive
+the count from the list, which is §166's whole point proving itself a second time. Its six rules:
+answer the question for free first, disclose who you are, never knock a competitor, make no claim the
+platform cannot evidence, sound like a person, one link at most. Output carries
+`## Needs a human to check`, because **nothing is ever posted** — the route returns `sent: false` and
+there is no "post it" button anywhere on the page, by design.
+
+### The daily half, and the cron that was NOT added
+
+The claim is "finds 15 relevant conversations **daily**". The first version found them on click and
+would have handed back the same fifteen threads the next morning — against the claim it was built to
+beat, that is not a feature, it is the absence of one.
+
+**Twelve crons are already dark for want of `CRON_SECRET`; a thirteenth was not added.** A nightly
+sweep would also spend a customer's ACUs on a day they may never log in. The valuable half needs no
+scheduler at all: `conversation_sweeps` remembers, per brand, which mention ids have been shown, and
+the exclusion is applied **before** the daily ceiling — so fifteen means fifteen NEW threads, not
+fifteen rows of which fourteen are yesterday's. A thread ages out after 30 days and may resurface;
+re-seeing one never extends that window; the store is capped at 600 and written with `{ merge: false }`
+so pruning actually shrinks the document rather than leaving tombstones behind.
+
+**Two defects in that memory were found by reading it back, not by any test failing.**
+
+1. **The memory swallowed unfinished work.** Recording every conversation the sweep returned meant a
+   thread past the per-request draft cap — or one skipped because the ACUs ran out — was marked
+   "already shown" and excluded from every future sweep: **found once, never drafted, gone.** It also
+   turned two of the route's own messages into lies, since "call again for the rest" depends on the
+   thread coming back. A target whose draft did not happen is now deliberately NOT remembered. **The
+   unit of done is "there is a reply you could post", not "a row was printed".**
+2. **A sweep that read nothing still stamped `lastSweepAt`.** Both sources refusing — which is exactly
+   what this container does, and what a rate-limited Reddit does in production — left the screen
+   reading "last swept just now" while nothing had been looked at. That is the recurring defect class
+   this register has tracked for months: a signal that reports success for a reason unrelated to what
+   it measures. It now records nothing and claims no time.
+
+### Two more defects that only a rendered card could show
+
+`plainText` handled `</p>` but not an **unclosed** `<p>`, which is how Hacker News separates
+paragraphs — so `"…what kills it<p>anything under $100…"` reached the page as `"kills itanything"`.
+And the card printed the thread title twice, once as the link and once as the first line of the quote,
+because the finder joins title and body on purpose for intent matching. **Neither was visible to any
+assertion that existed**; both were found by driving Chromium over CDP against a production build and
+looking at the card. The first was fixed in the parser and the second on the page, each where the
+cause actually was.
+
+### What the mutation run cost, and what it was worth
+
+16 of the 16 original mutants were killed, but **two had to be argued with rather than accepted**. One
+*"the query is not encoded"* mutant survived because the test's own search term held only a space,
+which `URL` normalises identically either way — the test was replaced with a hostile term that proves
+`sort=new` does not vanish into a fragment. The other named a branch that is **unreachable**, and the
+assertion claiming to cover it had passed a conversation whose id matched itself. **The fake assertion
+was deleted and the mutant removed with a written note**, since an equivalent mutant listed as a
+permanent survivor teaches the next reader to ignore survivors.
+
+### Numbers that had been wrong for four months
+
+`COMPETITIVE-POSITION.md` claimed 39 agents, 59 dashboard surfaces and 147 API routes. The true figures
+were 40, 69 and 199. **Nothing tested them**, so they had drifted since August. The counting is now in
+`tests/features.test.mjs`, walking the `src/app/api` tree and the dashboard directory — and it caught
+the very next commit, where adding `/dashboard/conversations` made 68 into 69 and failed the build
+until the document was corrected. An instrument that catches its own author one commit later is the
+only kind worth adding.
+
+### Status
+
+✅ `src/backend/conversation-finder.ts`, `src/backend/conversation-sweeps.ts`,
+`src/app/api/conversations/route.ts`, `src/app/dashboard/conversations/page.tsx`, agent #40,
+`conversation_sweeps` in `privacy.ts` `DATA_STORES`, the sidebar entry and its French string, and
+`market-listening` in the engine registry upgraded to name its new ingestion half and its surface —
+**not registered as a 59th engine**, since the finder has no zero-config demo and must never have one.
+📦 Backlog: more sources than two (Stack Exchange, Lemmy and GitHub Discussions are all keyless);
+a "mark as replied" control, which needs a decision about whether this platform ever touches somebody
+else's account.
