@@ -3269,6 +3269,82 @@ If not, you are producing a document that cannot convey information, and your cl
   },
   // ───────────────────────── LISTENING WITHOUT A FEED, AND FINDING THE FEATURE ──
   {
+    slug: "find-people-asking-for-what-you-sell",
+    engineId: "market-listening",
+    title: "Who is asking for what you sell, right now?",
+    description:
+      "How to find the people already asking in public, what a buying-intent score is actually worth, and why a drafted reply here is never posted for you.",
+    category: "Prospecting",
+    keywords: [
+      "find customers on reddit",
+      "find people asking for recommendations",
+      "social selling without spamming",
+      "buying intent signals",
+      "reply to reddit threads as a business",
+    ],
+    proof:
+      "It searches 2 sources directly — Reddit and Hacker News — with no API key and no connected account, and scores every thread it finds on buying intent, need and confidence before a word is drafted. A thread carrying no intent is never drafted on at all. Reddit publishes no follower count, so the reach field on a Reddit mention is left empty rather than estimated; each thread you have been shown is held back for 30 days so a later search returns only what is new; and a sweep that reached no source is not charged and claims no sweep time.",
+    limit:
+      "Two sources, not the internet. Reddit and Hacker News are the two worth reading without an API key, and most buying conversation happens in private groups and direct messages that no product can see. The reply is drafted and never sent: there is no send button, and nothing here touches your account on either site.",
+    related: ["is-anyone-talking-about-you", "should-ai-send-your-customer-replies", "find-business-emails-without-buying-data"],
+    faq: [
+      { q: "Does it post the reply for me?", a: "No, and there is no setting that makes it. It drafts; a person pastes. The platform never holds your Reddit or Hacker News credentials, there is no send button on the screen, and every draft arrives with a section listing what needs checking before it goes anywhere." },
+      { q: "Will I get banned for this?", a: "You can be, and that is a real risk worth naming. Communities ban accounts that arrive only to promote. The drafter is instructed to answer the question for free first, disclose who it is from, and use at most one link — but the account posting is yours, the rules are the community's, and the judgement is a person's." },
+      { q: "Why only two sources?", a: "Because those two can be read without an API key or a connected account. A third source behind a paid key is a feature that does not work on the day you need it, and a list padded with sources that quietly fail is worse than a short list that works." },
+      { q: "What happens on a quiet week?", a: "The screen says the week was quiet. It does not pad the list, lower the intent bar, or re-serve threads you have already seen to fill the space. An empty result with a reason is information; an invented one is not." },
+      { q: "Does it show me the same threads every day?", a: "No. Each thread you have been shown is remembered for 30 days, so a later search returns only what is new and tells you how many it held back. That is what separates you are up to date from the market went quiet, which are the same empty list and opposite news." },
+    ],
+    body: `Somebody posted a question this week that your product is the answer to. They did not search for you, they asked other people, and the thread is still open.
+
+That is a different job from measuring whether anybody mentions your brand — see [is anybody talking about your business](/features/is-anyone-talking-about-you) for that one. This is about the threads where somebody is asking, and what can honestly be done with them.
+
+## Where it looks
+
+Reddit and Hacker News. Searched directly, for the words a person in trouble actually types, with no API key and no account connected to this platform.
+
+Two sources is the honest number rather than a modest one. Those are the two large public forums readable without a credential, and a source list padded out with platforms that quietly return nothing is worse than a short list that works — because you cannot tell the difference from the outside, and neither can the person reading the screen.
+
+What that leaves out is most of the conversation. Private groups, direct messages, the WhatsApp thread between neighbours, the industry Slack. No product sees those, including the ones that say they monitor everything.
+
+## How a thread is chosen
+
+Every thread found is scored before anything is written: buying intent, the need it describes, and a confidence value on both. The same scorer that runs on mentions you supply yourself, not a second one with looser rules.
+
+A thread with no buying intent is not drafted on. Somebody discussing a logo is not asking to buy anything, and a helpful comment nobody asked for is an advert wearing a cardigan.
+
+The daily figure is a **ceiling on work, never a promise of volume**. Fifteen means it will stop at fifteen, not that fifteen exist. Some weeks the honest answer is four.
+
+## The reply, and the line it does not cross
+
+Any thread that clears the intent bar gets a drafted reply, written to five rules:
+
+- Answer the question for free, first, as though there were nothing to sell.
+- Say who it is from. No account pretending to be a passer-by.
+- Never a word against a competitor, named or implied.
+- No claim the platform cannot evidence.
+- One link at most, and only where it genuinely helps.
+
+**It is never posted.** There is no send button. This platform does not hold your credentials for either site and does not act on your behalf there. The draft arrives next to the thread it belongs to, with a section naming what a person needs to verify before pasting it.
+
+That is a deliberate limit rather than a missing feature. An automated reply in a community that bans promotion costs you the account, and the account is yours.
+
+## Seeing only what is new
+
+A second search does not hand back the same list. Each thread shown is remembered for thirty days, and the screen reports how many matched but were held back.
+
+This matters more than it sounds. Without it, an empty list means either you are up to date or the market has gone silent, and those two look identical while meaning opposite things.
+
+A thread that was found but never drafted — because the ACUs ran out, or because it was past the per-request limit — is deliberately **not** remembered, so the next search returns it and drafts it. The unit of finished work is a reply you could paste, not a row that was printed.
+
+## What it costs when nothing is found
+
+Nothing. A sweep that reached no source is not charged, does not count as an attempt, and does not record a sweep time — so the screen never tells you it looked when it did not.
+
+## Honest expectations
+
+This will not fill a pipeline on its own. On a good week it finds a handful of people genuinely asking, in public, in English, on two forums. Answering those well is worth more than a hundred cold emails, and it is also a slower, smaller number than any advert for this category will tell you.`,
+  },
+  {
     slug: "is-anyone-talking-about-you",
     engineId: "market-listening",
     title: "Is anybody talking about your business online?",
@@ -3277,15 +3353,17 @@ If not, you are producing a document that cannot convey information, and your cl
     category: "Market intelligence",
     keywords: ["social listening small business", "brand mention monitoring", "share of voice", "sentiment analysis accuracy", "online reputation monitoring"],
     proof:
-      "It analyses only the mentions you SUPPLY and never fabricates a mention, a reach figure or a sentiment — so a share-of-voice number here describes the mentions in front of it rather than the internet. 5 outputs come off that: share of voice against named competitors, a sentiment split, topic velocity with emerging-topic alerts, influencer identification by reach times engagement, and a competitor momentum benchmark.",
+      "It FINDS the conversations itself — Reddit and Hacker News, no API key, no connected account — and then scores what it found, never fabricating a mention, a reach figure or a sentiment. Reddit publishes no follower count, so the reach field on a Reddit mention is left EMPTY rather than estimated. 5 outputs come off the scoring: share of voice against named competitors, a sentiment split, topic velocity with emerging-topic alerts, influencer identification by reach times engagement, and a competitor momentum benchmark — plus, for any thread that carries buying intent, a drafted reply that is never posted.",
     limit:
-      "Nobody monitors the whole internet, including the vendors who say so. Most conversation happens in private groups, direct messages and WhatsApp, where no tool has access — so treat every share-of-voice figure as a measure of the public, indexed, English-language fraction.",
+      "Nobody monitors the whole internet, including the vendors who say so. Most conversation happens in private groups, direct messages and WhatsApp, where no tool has access — so treat every share-of-voice figure as a measure of the public, indexed, English-language fraction. The finding half reads TWO sources, Reddit and Hacker News, which is the honest number: they are the two worth reading without an API key, and a quiet week on both is reported as a quiet week rather than padded out.",
     related: ["handle-a-wave-of-bad-reviews", "research-a-competitor-without-knocking-copy", "what-your-customers-are-telling-you"],
     faq: [
       { q: "Can a tool really monitor everything?", a: "No. Private groups, direct messages and most messaging apps are invisible to every listening product. What is visible is the public, indexed fraction, and for a small business that is a small fraction." },
       { q: "So what is share of voice worth?", a: "It is a ratio within the mentions supplied. Useful for tracking a trend over time with a consistent source, and misleading if read as your share of the actual conversation." },
       { q: "How accurate is sentiment?", a: "Good enough for direction, poor on sarcasm, jokes and trade slang. The engine labels it an estimate, and anything you would act on is worth reading yourself." },
-      { q: "Does it invent mentions to fill a chart?", a: "No. It scores supplied mentions and never fabricates a mention, a reach figure or a sentiment value. A quiet week looks quiet." },
+      { q: "Does it invent mentions to fill a chart?", a: "No. It scores the mentions it actually found, or the ones you supplied, and never fabricates a mention, a reach figure or a sentiment value. A quiet week looks quiet, and the screen says so in those words rather than showing an empty chart." },
+      { q: "Does it find the conversations, or do I have to?", a: "It finds them. Reddit and Hacker News, searched directly, with no API key and no account connected — those two are keyless, which is why they are the two. You can still supply your own mentions and it will score those as well." },
+      { q: "Will it reply for me?", a: "It drafts; it never posts. Nothing in this platform touches your Reddit or Hacker News account, there is no button that sends, and every draft arrives with the thread it belongs to and a section listing what a person needs to check before pasting it." },
     ],
     body: `Social listening is sold as monitoring the internet. Nobody does that, and the gap between the pitch and what is possible is worth knowing before you read a single chart.
 
@@ -3301,11 +3379,19 @@ For a small local business that is the majority of what is said about them. The 
 
 ## So what is a share-of-voice figure?
 
-A ratio **within the mentions supplied**. The engine analyses only what you give it and never fabricates a mention, a reach figure or a sentiment value.
+A ratio **within the mentions in front of it** — the ones it found on Reddit and Hacker News, plus any you supplied. It never fabricates a mention, a reach figure or a sentiment value, and where a platform publishes no follower count it leaves reach empty instead of guessing.
+
+## Finding them, not just scoring them
+
+The platform searches Reddit and Hacker News directly for the words a person in trouble actually types, and returns the threads rather than a chart about them. Two sources, because those two are readable without an API key or a connected account — a capability that needs a credential you have not bought is a capability that does not work on the day you need it.
+
+A second search returns only what is **new**: each thread you have been shown is remembered for 30 days, and the screen tells you how many were held back. That is the difference between "you are up to date" and "the market went quiet", which are the same empty list and completely different news.
+
+Any thread that carries buying intent also gets a drafted reply — answer the question for free first, say who you are, one link at most, never a word against a competitor. **It is never posted.** There is no send button, and nothing here touches your account on either site.
 
 Read correctly, that is still useful: with a consistent source, the trend over time means something — you were 12% of this sample in March and 19% in June. Read as "we have 19% of the conversation about plumbers in Leeds", it is wrong by an unknowable margin, and acting on it means budgeting against a number nobody has.
 
-Five outputs come off the supplied set: share of voice against named competitors, a sentiment split, topic velocity with emerging-topic alerts, influencer identification by reach times engagement, and a competitor momentum benchmark.
+Five outputs come off whichever set is in front of it: share of voice against named competitors, a sentiment split, topic velocity with emerging-topic alerts, influencer identification by reach times engagement, and a competitor momentum benchmark.
 
 ## Sentiment, and where it falls over
 

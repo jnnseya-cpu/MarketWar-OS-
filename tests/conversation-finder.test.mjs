@@ -298,7 +298,7 @@ test("the count is what was actually found — the daily target is a ceiling, ne
 
   // Two found against a ceiling of fifteen. The note must report two.
   assert.equal(out.conversations.length, 2);
-  assert.match(out.note, /Found 2 public conversation\(s\)/);
+  assert.match(out.note, /Found 2 NEW public conversation\(s\)/);
   assert.match(out.note, /ceiling of 15/);
   assert.ok(
     !/Found 15|15 conversation\(s\) found/.test(out.note),
@@ -447,4 +447,303 @@ test("the GET contract states the cost and the ceiling instead of promising volu
     !/guarantee|guaranteed|every day you will|15 a day/i.test(JSON.stringify(body)),
     "the contract must not promise a daily volume it cannot control",
   );
+});
+
+// ---------------------------------------------------------------------------
+// THE DAILY HALF: what makes a second sweep different from the first.
+// ---------------------------------------------------------------------------
+
+test("a second sweep returns only what is NEW, and says how many it held back", async () => {
+  const { rememberedIds, recordSweep, sweepState, __resetSweeps, REMEMBER_DAYS, MAX_REMEMBERED } =
+    await import("../src/backend/conversation-sweeps.ts");
+  __resetSweeps();
+
+  const reddit = await serve((_req, res) => json(res, REDDIT_BODY));
+  const hn = await serve((_req, res) => json(res, HN_BODY));
+  const bases = bothStubs(reddit.origin, hn.origin);
+
+  // Day one: nothing is remembered, so everything is new.
+  assert.equal((await rememberedIds("brand-a")).size, 0);
+  const first = await findConversations({ queries: ["lead generation"], bases, exclude: await rememberedIds("brand-a") });
+  assert.equal(first.conversations.length, 3);
+  assert.equal(first.alreadySeen, 0);
+  assert.match(first.note, /Found 3 NEW public conversation\(s\)/);
+
+  await recordSweep("brand-a", first.conversations.map((c) => c.mention.id));
+
+  // Day two: the sources return exactly the same threads. NONE of them are new.
+  const second = await findConversations({ queries: ["lead generation"], bases, exclude: await rememberedIds("brand-a") });
+  reddit.server.close();
+  hn.server.close();
+
+  assert.equal(second.conversations.length, 0, "a repeat sweep must not re-serve yesterday's threads");
+  assert.equal(second.alreadySeen, 3, "and it must say how many it held back");
+  assert.match(second.note, /3 more matched but you have already been shown them/);
+
+  // ANOTHER BRAND SEES ITS OWN MEMORY, NOT THIS ONE'S. Tenant isolation on the
+  // thing that decides what a customer is shown is not a detail.
+  assert.equal((await rememberedIds("brand-b")).size, 0, "one brand's memory must never suppress another's results");
+
+  const state = await sweepState("brand-a");
+  assert.equal(state.remembered, 3);
+  assert.ok(state.lastSweepAt && !Number.isNaN(Date.parse(state.lastSweepAt)), "the last sweep time must be a real timestamp");
+  assert.equal((await sweepState("brand-b")).lastSweepAt, null, "a brand that never swept has never swept");
+
+  assert.equal(REMEMBER_DAYS, 30);
+  assert.equal(MAX_REMEMBERED, 600);
+});
+
+test("the ceiling counts NEW conversations, not rows — otherwise a worked list reads as empty", async () => {
+  const { recordSweep, rememberedIds, __resetSweeps } = await import("../src/backend/conversation-sweeps.ts");
+  __resetSweeps();
+
+  // Pretend the two Reddit threads were shown yesterday. Only the HN one is new.
+  await recordSweep("brand-c", ["reddit:abc123", "reddit:noint1"]);
+
+  const reddit = await serve((_req, res) => json(res, REDDIT_BODY));
+  const hn = await serve((_req, res) => json(res, HN_BODY));
+
+  // A ceiling of ONE. If the exclusion ran after the ceiling, the one row taken
+  // would be a thread they have already seen and the answer would be empty.
+  const out = await findConversations({
+    queries: ["lead generation"], target: 1,
+    bases: bothStubs(reddit.origin, hn.origin),
+    exclude: await rememberedIds("brand-c"),
+  });
+  reddit.server.close();
+  hn.server.close();
+
+  assert.equal(out.conversations.length, 1, "the ceiling must be filled with a NEW thread");
+  assert.equal(out.conversations[0].mention.id, "hackernews:99887766", "and it must be the one they have not seen");
+  assert.equal(out.alreadySeen, 2);
+});
+
+test("the memory forgets on purpose, is bounded, and never extends a thread's life by re-seeing it", async () => {
+  const { recordSweep, rememberedIds, sweepState, __resetSweeps, REMEMBER_DAYS, MAX_REMEMBERED } =
+    await import("../src/backend/conversation-sweeps.ts");
+  __resetSweeps();
+
+  const DAY = 24 * 60 * 60 * 1000;
+  const t0 = Date.UTC(2026, 0, 1);
+
+  await recordSweep("brand-d", ["reddit:old"], t0);
+  // Still remembered one day short of the window.
+  assert.equal((await rememberedIds("brand-d", t0 + (REMEMBER_DAYS - 1) * DAY)).size, 1);
+  // Gone one day past it — deliberately, because a month-old thread that
+  // surfaces again is a live opportunity rather than a repeat.
+  assert.equal((await rememberedIds("brand-d", t0 + (REMEMBER_DAYS + 1) * DAY)).size, 0);
+
+  // RE-SEEING A THREAD MUST NOT RESET ITS CLOCK. If it did, a thread that keeps
+  // matching the same search would never age out and could never resurface.
+  __resetSweeps();
+  await recordSweep("brand-e", ["reddit:sticky"], t0);
+  await recordSweep("brand-e", ["reddit:sticky"], t0 + 20 * DAY);
+  assert.equal(
+    (await rememberedIds("brand-e", t0 + (REMEMBER_DAYS + 1) * DAY)).size, 0,
+    "the second sighting must keep the ORIGINAL timestamp, not extend the window",
+  );
+
+  // Bounded: past the ceiling the OLDEST go first.
+  __resetSweeps();
+  const many = Array.from({ length: MAX_REMEMBERED + 50 }, (_, i) => `reddit:m${i}`);
+  for (const [i, id] of many.entries()) await recordSweep("brand-f", [id], t0 + i * 1000);
+  const kept = await rememberedIds("brand-f", t0 + many.length * 1000);
+  assert.equal(kept.size, MAX_REMEMBERED, "the memory must not grow without limit");
+  assert.ok(!kept.has("reddit:m0"), "the oldest id must be the one dropped");
+  assert.ok(kept.has(`reddit:m${many.length - 1}`), "the newest must survive");
+  assert.equal((await sweepState("brand-f", t0 + many.length * 1000)).remembered, MAX_REMEMBERED);
+
+  // An empty brand id is not a tenant and must never share a bucket.
+  assert.equal((await rememberedIds("")).size, 0);
+  assert.equal((await recordSweep("", ["reddit:x"])).remembered, 0);
+});
+
+test("driven twice through the ROUTE, the second sweep is empty and says why", async () => {
+  const { __resetSweeps } = await import("../src/backend/conversation-sweeps.ts");
+  const { NextRequest } = await import("next/server");
+  const route = await import("../src/app/api/conversations/route.ts");
+  __resetSweeps();
+
+  // The route deliberately takes no base override — that would be the SSRF hole
+  // this platform has fixed twice — so the only honest way to give it reachable
+  // sources here is to stand in for fetch itself, and put it back afterwards.
+  const realFetch = globalThis.fetch;
+  const call = (body) => route.POST(new NextRequest("https://mw.test/api/conversations", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+
+  try {
+    globalThis.fetch = async (u) => new Response(
+      JSON.stringify(String(u).includes("algolia") ? HN_BODY : REDDIT_BODY),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+    const one = await (await call({ brandId: "route-brand", queries: ["lead generation"], draft: false })).json();
+    assert.equal(one.counts.conversationsFound, 3, "the first sweep sees everything");
+    assert.equal(one.counts.alreadySeen, 0);
+    assert.equal(one.sweep.remembered, 3, "and the route must RECORD what it showed");
+    assert.ok(one.sweep.lastSweepAt);
+
+    const two = await (await call({ brandId: "route-brand", queries: ["lead generation"], draft: false })).json();
+    assert.equal(two.counts.conversationsFound, 0, "the same threads must not be served twice");
+    assert.equal(two.counts.alreadySeen, 3, "and the customer is told how many were held back");
+    assert.deepEqual(two.targets, []);
+    assert.match(two.notes.finding, /already been shown them/);
+
+    // repeat:true is the deliberate escape hatch, and it must actually work.
+    const three = await (await call({ brandId: "route-brand", queries: ["lead generation"], draft: false, repeat: true })).json();
+    assert.equal(three.counts.conversationsFound, 3, "repeat:true searches without the memory");
+
+    // A DIFFERENT BRAND IS NOT AFFECTED BY THIS ONE'S MEMORY. Tenant isolation
+    // on the thing that decides what a customer is shown.
+    const other = await (await call({ brandId: "other-brand", queries: ["lead generation"], draft: false })).json();
+    assert.equal(other.counts.conversationsFound, 3, "another brand starts with a clean memory");
+    assert.equal(other.counts.alreadySeen, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("a thread found but NOT drafted is not remembered, so it comes back and gets drafted", async () => {
+  const { __resetSweeps } = await import("../src/backend/conversation-sweeps.ts");
+  const { NextRequest } = await import("next/server");
+  const route = await import("../src/app/api/conversations/route.ts");
+  __resetSweeps();
+
+  // Eight threads that all carry buying intent — more than one request drafts.
+  const many = {
+    data: {
+      children: Array.from({ length: 8 }, (_, i) => ({
+        data: {
+          id: `m${i}`,
+          title: `Looking for a tool to fix problem ${i}`,
+          selftext: "pricing?",
+          author: `user${i}`,
+          permalink: `/r/SaaS/comments/m${i}/x/`,
+          created_utc: 1766400000 + i,
+          score: 10 - i, num_comments: 1, subreddit: "SaaS", over_18: false,
+        },
+      })),
+    },
+  };
+
+  const realFetch = globalThis.fetch;
+  const call = (body) => route.POST(new NextRequest("https://mw.test/api/conversations", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+
+  try {
+    globalThis.fetch = async (u) => new Response(
+      JSON.stringify(String(u).includes("algolia") ? { hits: [] } : many),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+    const one = await (await call({ brandId: "cap-brand", queries: ["tool"], draft: true })).json();
+    assert.equal(one.counts.conversationsFound, 8);
+    assert.equal(one.counts.withBuyingIntent, 8, "all eight carry intent");
+    assert.ok(one.counts.drafted > 0 && one.counts.drafted < 8, "one request must draft some but not all");
+    assert.equal(one.counts.awaitingDraft, 8 - one.counts.drafted);
+    assert.equal(one.sweep.remembered, one.counts.drafted, "ONLY the drafted ones may be remembered");
+
+    // THE WHOLE POINT: the undrafted ones come back rather than vanishing.
+    const two = await (await call({ brandId: "cap-brand", queries: ["tool"], draft: true })).json();
+    assert.equal(
+      two.counts.conversationsFound, one.counts.awaitingDraft,
+      "the second sweep must return exactly the threads that were never drafted",
+    );
+    assert.equal(two.counts.alreadySeen, one.counts.drafted, "and hold back exactly the ones that were");
+    assert.ok(two.counts.drafted > 0, "and it must actually draft them this time");
+
+    // A third sweep now has nothing left to do.
+    const three = await (await call({ brandId: "cap-brand", queries: ["tool"], draft: true })).json();
+    assert.equal(three.counts.conversationsFound, 0, "once every thread is drafted, nothing is new");
+    assert.equal(three.counts.alreadySeen, 8);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("a sweep that reached NO source records nothing and claims no sweep time", async () => {
+  const { __resetSweeps } = await import("../src/backend/conversation-sweeps.ts");
+  const { NextRequest } = await import("next/server");
+  const route = await import("../src/app/api/conversations/route.ts");
+  __resetSweeps();
+
+  const realFetch = globalThis.fetch;
+  const call = (body) => route.POST(new NextRequest("https://mw.test/api/conversations", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }));
+
+  try {
+    // Both sources refuse — exactly what this container does, and what a
+    // rate-limited Reddit does in production.
+    globalThis.fetch = async () => { throw new Error("getaddrinfo ENOTFOUND"); };
+
+    const dead = await (await call({ brandId: "dead-brand", queries: ["anything"], draft: false })).json();
+    assert.ok(dead.sources.every((s) => !s.ok), "no source was read");
+    assert.equal(dead.counts.conversationsFound, 0);
+    assert.equal(
+      dead.sweep.lastSweepAt, null,
+      "A DEAD SWEEP MUST NOT CLAIM A SWEEP TIME — otherwise the screen reads 'last swept just now' when nothing was ever looked at",
+    );
+    assert.equal(dead.sweep.remembered, 0);
+
+    // And it must not have poisoned the memory: a later working sweep still
+    // returns everything, rather than finding it all "already seen".
+    globalThis.fetch = async (u) => new Response(
+      JSON.stringify(String(u).includes("algolia") ? HN_BODY : REDDIT_BODY),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const alive = await (await call({ brandId: "dead-brand", queries: ["anything"], draft: false })).json();
+    assert.equal(alive.counts.conversationsFound, 3, "the failed sweep must not have consumed anything");
+    assert.ok(alive.sweep.lastSweepAt, "and a real sweep DOES stamp the time");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("the same thread matching two of your own search terms is NOT reported as one you have seen", async () => {
+  // THE DISTINCTION THIS HOLDS. One `seen` set does two jobs: it carries the
+  // ids from previous sweeps (so they are excluded), and it collects ids found
+  // during THIS sweep (so one thread matching three of your search terms is
+  // listed once). Only the first kind has ever been in front of the customer.
+  //
+  // Counting the second kind as "you have already been shown this" is a lie
+  // about a thread nobody has seen, and it reads on screen as a worked-through
+  // list when the truth is that one post answers two of your queries.
+  const { findConversations } = await import("../src/backend/conversation-finder.ts");
+  const { createServer } = await import("node:http");
+
+  // The SAME post comes back for every query, which is what a real forum does
+  // when two of your terms describe one problem.
+  let requests = 0;
+  const srv = createServer((req, res) => {
+    requests += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(req.url.includes("algolia") || req.url.includes("search_by_date")
+      ? { hits: [] }
+      : { data: { children: [{ data: {
+          id: "dupe", title: "Looking for a tool to stop wasting ad spend", selftext: "what do you use?",
+          author: "someone", permalink: "/r/SaaS/comments/dupe/x/", created_utc: 1766400000,
+          score: 9, num_comments: 2, subreddit: "SaaS", over_18: false,
+        } }] } }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+
+  try {
+    const r = await findConversations({
+      queries: ["wasting ad spend", "stop wasting money on ads"],
+      bases: { reddit: base, hackernews: base },
+    });
+    assert.ok(requests >= 2, `both queries must actually be searched (saw ${requests})`);
+    assert.equal(r.conversations.length, 1, "the thread is listed once, not once per query");
+    assert.equal(
+      r.alreadySeen, 0,
+      "A DUPLICATE WITHIN ONE SWEEP IS NOT A THREAD THEY HAVE SEEN — this must stay 0 when no memory was passed",
+    );
+    assert.doesNotMatch(r.note, /already been shown/, "and the note must not claim they were shown anything");
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
 });

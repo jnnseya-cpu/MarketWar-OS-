@@ -88,6 +88,13 @@ export type SourceOutcome = {
 export type FindResult = {
   conversations: FoundConversation[];
   sources: SourceOutcome[];
+  /**
+   * Threads that matched but were held back because this brand has already been
+   * shown them. Reported rather than swallowed: a sweep returning nothing
+   * because the list is well worked and one returning nothing because the
+   * market went quiet look identical, and only one of them is a problem.
+   */
+  alreadySeen: number;
   /** The honest headline: what was found, out of what was attempted. */
   note: string;
 };
@@ -102,6 +109,15 @@ export type FindOptions = {
   /** Test-only base overrides. Production always uses `BASES`. */
   bases?: Partial<Record<ConversationSource, string>>;
   timeoutMs?: number;
+  /**
+   * Mention ids this brand has ALREADY been shown (`conversation-sweeps.ts`).
+   *
+   * Excluded here rather than filtered by the caller, and that placement is the
+   * point: the `target` ceiling must count NEW conversations. Filter afterwards
+   * and a brand whose first fifteen hits are all repeats gets an empty list and
+   * is told the ceiling was reached.
+   */
+  exclude?: ReadonlySet<string>;
 };
 
 // ---------------------------------------------------------------------------
@@ -304,11 +320,17 @@ export async function findConversations(opts: FindOptions): Promise<FindResult> 
     return {
       conversations: [],
       sources: [],
+      alreadySeen: 0,
       note: "No search terms were given, so no source was called and nothing was found.",
     };
   }
 
-  const seen = new Set<string>();
+  // Seeded with what this brand has already been shown, so one set answers both
+  // "did I just add this?" and "have they seen it before?". Two sets here would
+  // be two chances to check only one of them.
+  const seen = new Set<string>(opts.exclude ?? []);
+  const alreadySeen = seen.size;
+  let skippedAsSeen = 0;
   const conversations: FoundConversation[] = [];
   const sources: SourceOutcome[] = [];
 
@@ -326,7 +348,14 @@ export async function findConversations(opts: FindOptions): Promise<FindResult> 
       const parsed = source === "reddit" ? parseReddit(res.body, bases[source]) : parseHackerNews(res.body);
       for (const c of parsed) {
         if (conversations.length >= target) break;
-        if (seen.has(c.mention.id)) continue;
+        if (seen.has(c.mention.id)) {
+          // ONLY a thread shown on a PREVIOUS sweep counts here. The same set
+          // also holds ids added seconds ago by an earlier query in this very
+          // sweep, and counting those would inflate "you have seen these
+          // before" with threads nobody has seen at all.
+          if (opts.exclude?.has(c.mention.id)) skippedAsSeen += 1;
+          continue;
+        }
         seen.add(c.mention.id);
         conversations.push(c);
         found += 1;
@@ -349,8 +378,15 @@ export async function findConversations(opts: FindOptions): Promise<FindResult> 
   return {
     conversations,
     sources,
+    alreadySeen: skippedAsSeen,
     note:
-      `Found ${conversations.length} public conversation(s) against a ceiling of ${target}, from ${reachable} of ${CONVERSATION_SOURCES.length} source(s).` +
+      `Found ${conversations.length} NEW public conversation(s) against a ceiling of ${target}, from ${reachable} of ${CONVERSATION_SOURCES.length} source(s).` +
+      (skippedAsSeen > 0
+        ? ` ${skippedAsSeen} more matched but you have already been shown them.`
+        : "") +
+      (alreadySeen > 0 && conversations.length === 0 && skippedAsSeen === 0
+        ? " Nothing new and nothing repeated — this is the market being quiet, not the list being worked through."
+        : "") +
       (reachable < CONVERSATION_SOURCES.length
         ? " A source that could not be read contributes nothing — it is never filled in with examples."
         : ""),

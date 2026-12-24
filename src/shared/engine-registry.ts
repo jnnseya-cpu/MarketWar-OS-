@@ -49,7 +49,13 @@ export const ENGINE_REGISTRY: EngineEntry[] = [
   { id: "visualstrike", name: "VisualStrike AI", category: "Acquisition & Campaigns", blurb: "Product image → viral campaign: identity lock, 15-dim score, 27 angles.", actions: ["lock", "angles", "score", "pack", "hooks", "guard"], dashboard: "/dashboard/product-engine" },
 
   // ── Market Intelligence ───────────────────────────────────────────────────
-  { id: "market-listening", name: "Market Listening", category: "Market Intelligence", blurb: "Sentiment, share-of-voice, topic velocity, influencers + lead cards.", actions: ["analyse", "leads"] },
+  // NOT A 59th ENGINE, DELIBERATELY. The conversation finder is the INGESTION
+  // half of this one — same scorer, same lead cards — so it upgrades this entry
+  // rather than adding a second engine for the other end of one pipeline. A new
+  // entry would also have made the registry's own "each with a zero-config
+  // demo" claim false: the finder has no demo and must never have one, because
+  // fabricating a conversation is the single thing it refuses to do.
+  { id: "market-listening", name: "Market Listening", category: "Market Intelligence", blurb: "Finds real public conversations (Reddit, Hacker News — keyless), then scores them: sentiment, share-of-voice, topic velocity, influencers + lead cards with a drafted reply. Nothing is posted.", actions: ["analyse", "leads"], dashboard: "/dashboard/conversations" },
   { id: "opportunity-radar", name: "Opportunity Radar", category: "Market Intelligence", blurb: "Transparent Demand×Intent×Relevance×Timing×Authority×Conversion ÷ Competition.", actions: ["score", "rank"] },
   { id: "intent-radar", name: "Buying Intent Radar", category: "Market Intelligence", blurb: "Score target-company buying intent across 10 signal types + why-now.", actions: ["score", "radar"] },
   { id: "competitor-warroom", name: "Competitor War Room", category: "Market Intelligence", blurb: "Signal board, weakness scanner, exploitation playbook, sales battlecard.", actions: ["monitor", "scan", "exploit", "battlecard"] },

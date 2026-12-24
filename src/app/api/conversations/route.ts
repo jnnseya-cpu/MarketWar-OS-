@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { resolveBrandAccess, walletIdForBrand } from "@/backend/brand-access";
 import { jsonRoute } from "@/backend/route-guard";
 import { canAffordAction, debitAcus, ACTION_COST_ACU } from "@/backend/wallet";
+import { rememberedIds, recordSweep, sweepState, REMEMBER_DAYS, MAX_REMEMBERED } from "@/backend/conversation-sweeps";
 import { runAgent } from "@/backend/provider";
 import { gatewayLangFrom } from "@/backend/gateway";
 import {
@@ -76,7 +77,13 @@ async function POSTImpl(req: NextRequest) {
   const walletId = await walletIdForBrand(brandId);
 
   // --- 1. Find. Real sources, real posts, or nothing. ----------------------
-  const found = await findConversations({ queries, target });
+  // WHAT THIS BRAND HAS ALREADY BEEN SHOWN IS EXCLUDED BEFORE THE CEILING IS
+  // APPLIED, so "15 a day" means fifteen NEW threads rather than fifteen rows
+  // of which fourteen were yesterday's. `repeat: true` turns that off for
+  // somebody deliberately re-running the same search.
+  const repeat = body.repeat === true;
+  const exclude = repeat ? new Set<string>() : await rememberedIds(brandId);
+  const found = await findConversations({ queries, target, exclude });
   const anySourceRead = found.sources.some((s) => s.ok);
   if (anySourceRead) {
     // A sweep that reached a source is charged whether or not it found
@@ -95,11 +102,11 @@ async function POSTImpl(req: NextRequest) {
     const affordDraft = await canAffordAction(access, "llm", 1);
     for (const [i, t] of targets.entries()) {
       if (!affordDraft.ok) {
-        drafted.push({ ...t, draft: null, draftMode: null, draftNote: `Not drafted: ${affordDraft.error} The conversation is saved — top up and it drafts without being found again.` });
+        drafted.push({ ...t, draft: null, draftMode: null, draftNote: `Not drafted: ${affordDraft.error} This thread is NOT marked as seen, so the next sweep returns it and drafts it once there are ACUs. Nothing was charged for it.` });
         continue;
       }
       if (i >= MAX_DRAFTS_PER_REQUEST) {
-        drafted.push({ ...t, draft: null, draftMode: null, draftNote: `Not drafted yet — this request drafts the top ${MAX_DRAFTS_PER_REQUEST}. Call again for the rest; the conversation does not need finding twice.` });
+        drafted.push({ ...t, draft: null, draftMode: null, draftNote: `Not drafted yet — one request drafts the top ${MAX_DRAFTS_PER_REQUEST}, because each draft is a provider call and no single request should hold five more open. This thread is NOT marked as seen, so searching again returns it and drafts it.` });
         continue;
       }
       const result = await runAgent(
@@ -140,16 +147,45 @@ async function POSTImpl(req: NextRequest) {
     }
   }
 
+  // --- 4. Remember — but ONLY what was actually finished. ------------------
+  //
+  // THE MEMORY MUST NOT SWALLOW UNFINISHED WORK, and the first version of this
+  // did. Recording every conversation the sweep returned meant a thread past
+  // the per-request draft cap, or one skipped because the ACUs ran out, was
+  // marked "already shown" and excluded from every future sweep — found once,
+  // never drafted, gone. It also made two messages above into lies: "call again
+  // for the rest" and "top up and it drafts without being found again" both
+  // depend on the thread coming BACK.
+  //
+  // So a target whose draft did not happen is deliberately NOT remembered. The
+  // unit of done is "there is a reply you could post", not "a row was printed".
+  // A SWEEP THAT READ NOTHING IS NOT A SWEEP. Stamping `lastSweepAt` when both
+  // sources refused would tell the customer "last swept just now" — so the
+  // screen reads as up to date while nothing was ever looked at. That is the
+  // same class of defect as a check that passes for a reason unrelated to what
+  // it tests, and it is the one a person would act on.
+  const undrafted = new Set(drafted.filter((d) => d.draft === null).map((d) => d.mentionId));
+  const sweep = anySourceRead
+    ? await recordSweep(
+        brandId,
+        found.conversations.map((c) => c.mention.id).filter((id) => !undrafted.has(id)),
+      )
+    : await sweepState(brandId);
+
   return NextResponse.json({
     brandId,
     queries,
     counts: {
       conversationsFound: found.conversations.length,
+      alreadySeen: found.alreadySeen,
       withBuyingIntent: targets.length,
       drafted: drafted.filter((d) => d.draft !== null).length,
+      /** Found, shown, but with no reply drafted — these come back next time. */
+      awaitingDraft: drafted.filter((d) => d.draft === null).length,
       providerCalls,
       ceiling: target,
     },
+    sweep,
     sources: found.sources,
     targets: wantDrafts ? drafted : targets,
     notes: { finding: found.note, ranking: rankNote },
@@ -167,6 +203,14 @@ async function GETImpl() {
     sources: CONVERSATION_SOURCES,
     targetPerDay: TARGET_PER_DAY,
     draftsPerRequest: MAX_DRAFTS_PER_REQUEST,
+    // The memory that makes a repeat sweep return only what is new, and both
+    // of its honest bounds — a memory that silently forgets is worse than one
+    // that never remembered.
+    memory: {
+      rememberDays: REMEMBER_DAYS,
+      maxRemembered: MAX_REMEMBERED,
+      note: `A thread already shown is held back for ${REMEMBER_DAYS} days, after which it can surface again — by then it is a fresh opportunity rather than a repeat. At most ${MAX_REMEMBERED} are remembered per brand; past that the oldest go first. Send repeat:true to search without the memory.`,
+    },
     cost: { finding: ACTION_COST_ACU.crawl, perDraft: ACTION_COST_ACU.llm },
     law: CONVERSATION_LAW,
   });
