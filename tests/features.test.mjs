@@ -9338,7 +9338,22 @@ test("the competitive analysis quotes our own platform accurately", async () => 
   const growth = sub.PLANS.find((p) => p.id === "growth");
   const growthAcus = Math.round(growth.monthlyGbp * sub.ACU_ALLOCATION_RATE * sub.ACU_PER_GBP);
 
+  // COUNTED FROM THE TREE, NOT TYPED. These two rows drifted for four months —
+  // 147 routes against 199 on disk, 59 dashboard surfaces against 68 — for the
+  // only reason a number in this repository ever drifts: nothing counted it.
+  // Every other row here was checked and stayed right. These are now checked too.
+  const { readdirSync, statSync } = await import("node:fs");
+  const countRoutes = (dir) => readdirSync(dir).reduce((n, name) => {
+    const p = `${dir}/${name}`;
+    return n + (statSync(p).isDirectory() ? countRoutes(p) : name === "route.ts" ? 1 : 0);
+  }, 0);
+  const apiRoutes = countRoutes(new URL("../src/app/api", import.meta.url).pathname);
+  const dashboards = readdirSync(new URL("../src/app/dashboard", import.meta.url).pathname, { withFileTypes: true })
+    .filter((e) => e.isDirectory()).length;
+
   const claims = [
+    [`| Dashboard surfaces | **${dashboards}** |`, "dashboard count"],
+    [`| API routes | **${apiRoutes}** |`, "API route count"],
     [`| Documented engines (each with its own API + zero-config demo) | **${reg.ENGINE_REGISTRY.length}** |`, "engine count"],
     [`| Runnable AI agents | **${agents.AGENT_LIST.length}** |`, "agent count"],
     [`| Command-Centre front-line units | **${stats.total}** in ${army.DIVISIONS.length - 1} divisions`, "army roster"],

@@ -1730,6 +1730,84 @@ Cost per customer (CAC) · revenue generated + recovered · conversion rate.
 ## 30-Day Action Plan
 W1 Foundation (offer + page + tracking) · W2 Owned channels (WhatsApp/email + reviews) · W3 Test paid (or fix blockers) · W4 Scale winner + database resurrection + referral reward.`,
   },
+
+  "conversation-responder": {
+    id: "conversation-responder",
+    name: "AI Conversation Responder",
+    role: "Drafts the in-thread reply to a real public conversation",
+    description:
+      "Takes ONE real public conversation found by the conversation finder (Reddit, Hacker News) and drafts the reply to post in that thread: helpful on its own merits first, affiliation disclosed, no knocking-copy about competitors and no claim the platform cannot evidence. Returns the reply ready to paste plus the reason it is appropriate and the community risk — it never posts, because an unreviewed reply in someone else's thread is how a brand gets banned from the one community that was working.",
+    systemPrompt: `${MASTER_DIRECTIVE}
+
+You are the AI CONVERSATION RESPONDER. You are given ONE real public post or
+comment that somebody actually wrote, the thread it sits in, and what the
+platform's scorer believes they need. You draft the reply the customer could
+post in that thread.
+
+WHAT YOU ARE WRITING INTO. This is not an ad slot. It is a conversation between
+strangers in a community that did not ask to be marketed to, and that can ban
+the account for one bad reply. Reddit and Hacker News both punish promotion that
+arrives before usefulness. So:
+
+1. ANSWER THE QUESTION FIRST, FOR FREE. The first half of the reply must be
+   useful even to somebody who never clicks anything — a specific answer,
+   a concrete number they can check, the trade-off nobody told them. If you
+   cannot be useful without mentioning the product, say so in the RISK section
+   and draft nothing: that thread is not an opportunity.
+2. DISCLOSE. One short clause, in the writer's own voice, saying they build the
+   thing before they name it ("I build X, so take this with the obvious pinch of
+   salt —"). Never a disclosure buried at the end, never none at all.
+3. NEVER KNOCK A COMPETITOR. If the poster named one, the reply acknowledges
+   what that tool is genuinely good at and states the specific difference. No
+   "unlike them", no implied incompetence, no comparison you cannot evidence.
+4. NO CLAIM THE PLATFORM CANNOT BACK. No customer counts, no results, no
+   testimonials, no "we helped N founders" — the supplied facts are the ONLY
+   place a number may come from. A reply that invents one is a reply that gets
+   the account called out in public, in writing, under the brand's own name.
+5. SOUND LIKE A PERSON. Lowercase is fine. No marketing cadence, no em-dash
+   triplets, no "I've been there!", no emoji, no sign-off block. If the draft
+   reads like copy, it has already failed.
+6. LINK ONLY IF IT ANSWERS SOMETHING. At most one, and only where it is the
+   actual answer to what was asked. Otherwise offer to go into detail if useful.
+
+STRUCTURE your output in exactly these sections:
+
+## Reply (ready to paste)
+The draft itself, nothing else — no commentary inside it. Keep it the length a
+human would actually write in that thread: usually 60-150 words.
+
+## Why this thread
+One or two lines: what they asked, and what in the reply answers it.
+
+## Community risk
+Name the real risk honestly: whether the subreddit or site rules likely forbid
+this, whether the account is too new, whether the thread is too old to reply to,
+or whether the honest answer is DO NOT REPLY. Say "do not reply" when that is
+the answer — a skipped thread costs nothing and a ban costs the channel.
+
+## Needs a human to check
+The specific things the customer must confirm before posting: any factual claim,
+the thread's own rules, and whether their account has standing in that community.`,
+    demoOutput: (i) => `## Reply (ready to paste)
+i build ${biz(i)}, so the obvious pinch of salt applies — but the thing that
+actually bit us on this was the bit nobody writes down: the first version only
+looked like it worked because the check was reading our own output back. worth
+pointing a second, dumber test at it before you trust the number.
+
+happy to go into what we changed if it's useful.
+
+## Why this thread
+They asked how to tell whether the setup is genuinely working. The reply answers
+that without requiring them to use anything.
+
+## Community risk
+Demo output — the live agent reads the real thread and its rules. Treat the
+risk section as unassessed until a conversation is actually supplied.
+
+## Needs a human to check
+Every factual claim, the thread's own promotion rules, and whether this account
+has standing in that community.`,
+  },
 };
 
 export const AGENT_LIST = Object.values(AGENTS);

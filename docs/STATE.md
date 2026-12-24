@@ -27,11 +27,10 @@ TypeScript strict, three layers enforced by `scripts/check-layers.mjs`. 282 back
 
 - **The free website audit** (`/audit`) — a real crawl, **31 checks as of today** (always DERIVED from
   `AUDIT_COPY`; this line said 30 while the code said 31, which is the defect in miniature), the three WORST free, each finding carrying its cost and fix, the lead recorded as an inbound
-  prospect. No account, no card; `npm run ads:verify` fails if six adverts stop being true. **Confirmed
-  live 09-03** — construxvg.com, 83→92/100. Every article clears **≥90 or is held as a draft**, by that
-  same crawler against the real page, re-swept daily (§119).
+  prospect. No account, no card; `npm run ads:verify` fails if six adverts stop being true. **Confirmed live 09-03** — construxvg.com, 83→92/100. Every article clears **≥90 or is held as a draft**, by that same crawler against the real page, re-swept daily (§119).
 - **The client approval portal** — a signed, expiring link a client opens with no account. **The go/no-go answer itself** (`/api/health/live` → `launch`): consequences, never variables.
 - **The command bar**, **ad canvas**, **pricing and margin arithmetic**, **paid-media guardrails**, **payout engine**, **emergency stop** — every refusal computed, never guessed. **The publication ledger**: a lost publish response is uncertain, so the next attempt asks the channel rather than posting twice. Plus eight pre-publish checks, channel health, versions and restore, creative fatigue, the audit log, teams, Sentinel, 13 articles.
+- **Conversations** (`/dashboard/conversations`, §204) — the INGESTION half of market listening, which never existed: the scorer has been able to rank buying intent for months and nothing ever supplied it a mention, so the capability was only ever available to a customer who already had the conversations. Reads real public threads from **Reddit and Hacker News, both keyless**, ranks them with the EXISTING `detectLeads` rather than a second definition of intent, and drafts a reply per thread via the new `conversation-responder` agent (that half alone needs a provider key). **A source that cannot be read contributes nothing and says which it was** — "found nothing" and "could not look" are different answers. **Nothing is ever posted**, and the daily target is a ceiling on work, never a promise of volume. 16 mutants, 16 killed.
 - **Named groups in the customer vault (§110)** — a deliberate label (segments stay COMPUTED), a
   contact in several, **"not in any group" selectable**, empty means everyone, and the button's number
   is the SENDABLE count. **The preview computes the SAME audience (§116)** — it did not.
