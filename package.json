@@ -86,7 +86,8 @@
     "drive:outreach": "NODE_ENV=test node --import tsx scripts/drive-outreach.mjs",
     "mutate:security": "node scripts/mutate-security.mjs",
     "mutate:csp": "node scripts/mutate-csp.mjs",
-    "mutate:money": "node scripts/mutate-money.mjs"
+    "mutate:money": "node scripts/mutate-money.mjs",
+    "mutate:conversations": "node scripts/mutate-conversations.mjs"
   },
   "dependencies": {
     "firebase": "^12.16.0",

@@ -4205,9 +4205,11 @@ test("the front page's counts are counted, never typed", async () => {
   const tools = await import("../src/shared/included-tools.ts");
   const cp = await import("../src/shared/creator-program.ts");
 
-  // 39 agents, 26 front-line units, 6 divisions under one commander — all
+  // 40 agents, 26 front-line units, 6 divisions under one commander — all
   // derived, which is why they survived a change that broke the stats above.
-  assert.equal(ag.AGENT_LIST.length, 39);
+  // The literal moved 39 → 40 when the conversation-responder agent was added;
+  // the page needed no edit, which is the whole point of deriving it.
+  assert.equal(ag.AGENT_LIST.length, 40);
   assert.equal(wl.ARMY.length, 26);
   assert.equal(wl.DIVISIONS.length - 1, 6, "the page says DIVISIONS.length - 1 divisions under WARLORD");
   assert.match(page, /\{DIVISIONS\.length - 1\} divisions/);
