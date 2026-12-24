@@ -29,7 +29,7 @@ against a two-figure pound subscription does not turn on the spot rate.
 
 | Thing | Count | Source |
 |---|---|---|
-| Dashboard surfaces | **68** | directories under `src/app/dashboard` |
+| Dashboard surfaces | **69** | directories under `src/app/dashboard` |
 | API routes | **199** | `route.ts` files under `src/app/api` |
 | Documented engines (each with its own API + zero-config demo) | **58** | `ENGINE_REGISTRY` |
 | Runnable AI agents | **40** | `AGENT_LIST` |

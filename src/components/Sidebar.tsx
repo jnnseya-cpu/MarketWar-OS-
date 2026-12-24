@@ -63,6 +63,7 @@ import {
   Wallet,
   Workflow, Palette, Trophy,
   History,
+  MessagesSquare,
 } from "lucide-react";
 
 export const NAV = [
@@ -105,6 +106,10 @@ export const NAV = [
       { href: "/dashboard/website-intel", label: "SiteRaid AI", icon: Globe },
       { href: "/dashboard/seo-autopilot", label: "SEO Autopilot", icon: Globe },
       // Market intelligence.
+      // Conversations is the ingestion half of market listening: the scoring
+      // brain had no surface at all until this, so the engine that finds
+      // buying-intent threads was reachable only by calling its API directly.
+      { href: "/dashboard/conversations", label: "Conversations (reply-ready)", icon: MessagesSquare },
       { href: "/dashboard/discover", label: "Market Intel", icon: Search },
       { href: "/dashboard/prospecting", label: "LeadWar Room", icon: Crosshair },
       { href: "/dashboard/contact-hunter", label: "Contact Hunter", icon: Search },

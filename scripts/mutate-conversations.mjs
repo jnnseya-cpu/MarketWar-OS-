@@ -40,6 +40,9 @@ const MUTANTS = [
     '    .replace(/&#x([0-9a-f]+);/gi, (_, h: string) => String.fromCodePoint(parseInt(h, 16)))',
     "    .replace(/&#x([0-9a-f]+);/gi, (m: string) => m)"],
 
+  [FINDER, "an unclosed <p> is dropped silently, welding two sentences together",
+    '    .replace(/<\\s*\\/?\\s*p[^>]*>/gi, "\\n")', '    .replace(/<\\s*\\/\\s*p\\s*>/gi, "\\n")'],
+
   [FINDER, "markup is left in the text",
     "    .replace(/<[^>]*>/g, \"\")", "    .replace(/<[^>]*>/g, (m: string) => m)"],
 

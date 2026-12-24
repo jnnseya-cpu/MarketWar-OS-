@@ -339,6 +339,16 @@ test("the parsers refuse malformed and hostile bodies instead of inventing rows"
   assert.equal(plainText("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
   assert.equal(plainText("<p>one</p><p>two</p>").replace(/\n+/g, "|"), "one|two");
 
+  // AN UNCLOSED <p> IS A SEPARATOR, NOT NOTHING. Hacker News serves comment
+  // bodies exactly this way, with an opening tag and no closing one. Handling
+  // only `</p>` left the generic tag-strip to delete it with no space, so
+  // "…what kills it<p>anything under $100…" rendered as "kills itanything".
+  // Nothing failed: the text was present and the lead was still detected. It
+  // was found by reading a rendered card, which is why it is pinned here.
+  assert.equal(plainText("what kills it<p>anything under $100").replace(/\n+/g, "|"), "what kills it|anything under $100");
+  assert.equal(plainText("a<p >b").replace(/\n+/g, "|"), "a|b", "a tag with whitespace is still a tag");
+  assert.ok(!/itanything/.test(plainText("it<p>anything")), "two sentences must never be welded together");
+
   assert.deepEqual([...CONVERSATION_SOURCES], ["reddit", "hackernews"]);
   assert.match(CONVERSATION_LAW, /reported, never invented/);
   assert.match(CONVERSATION_LAW, /Nothing is posted/);

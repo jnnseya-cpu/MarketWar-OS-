@@ -69,6 +69,7 @@ export const FR: Readonly<Record<string, string>> = {
   "OMNIRANK Dominion": "Dominion OMNIRANK",
   "SiteRaid AI": "SiteRaid AI",
   "SEO Autopilot": "Pilote automatique SEO",
+  "Conversations (reply-ready)": "Conversations (réponses prêtes)",
   "Market Intel": "Renseignement marché",
   "LeadWar Room": "LeadWar Room",
   "Contact Hunter": "Chasseur de contacts",

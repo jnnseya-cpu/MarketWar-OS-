@@ -167,7 +167,13 @@ async function readJson(
 export function plainText(html: string): string {
   return html
     .replace(/<\s*br\s*\/?\s*>/gi, "\n")
-    .replace(/<\s*\/\s*p\s*>/gi, "\n")
+    // BOTH ENDS OF THE PARAGRAPH TAG, and the opening one is the one that
+    // matters. Hacker News serves comment bodies with UNCLOSED `<p>` as the
+    // separator — "…what kills it<p>anything under $100…" — so handling only
+    // `</p>` let the generic tag-strip below delete it with no space, and two
+    // sentences became "kills itanything". Found by reading a rendered card,
+    // not by any assertion: the text was still present and still parsed.
+    .replace(/<\s*\/?\s*p[^>]*>/gi, "\n")
     .replace(/<[^>]*>/g, "")
     .replace(/&#x([0-9a-f]+);/gi, (_, h: string) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
