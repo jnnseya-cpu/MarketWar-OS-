@@ -1,0 +1,192 @@
+// Layer guard: backend modules must never reach the client bundle.
+if (typeof window !== "undefined") {
+  throw new Error("MarketWar OS layer violation: a backend module was imported in the browser");
+}
+
+// RUNNING FFMPEG, SAFELY — the execution side of the Video Studio.
+//
+// `video-compose.ts` BUILDS argument arrays and runs nothing. This module runs
+// them and builds nothing. The split is deliberate: the half that composes a
+// filtergraph is pure and therefore testable without a binary, and the half that
+// spawns a process is small enough to audit in one sitting.
+//
+// WHY THIS EXISTS WHEN `ffmpeg-cloud.ts` AND `worker/` ALREADY DO RENDERING.
+// Not a second render path — a different SHAPE of job. The existing queue carries
+// a `RenderPass`: one source video, one optional asset, `$IN` → `$OUT`. A studio
+// scene has no source video at all; it is composed from an image AND an audio
+// file AND a duration, and an assembly takes N segments at once. The pass model
+// cannot express two inputs, so rather than quietly bend it — and change the
+// deployed worker's contract — the studio runs its own argv through the binary
+// directly. Extending `RenderPass` to multiple inputs so studio work can ride
+// the existing queue is Phase 3, and is recorded as such in the plan.
+//
+// WHERE IT ACTUALLY RUNS. Wherever an ffmpeg binary exists: this container, the
+// `worker/` container (which already has one), and any self-hosted node. It does
+// NOT run on Vercel, which has no ffmpeg and a 60-second ceiling — and
+// `renderCapability()` says so honestly rather than failing at the first spawn.
+// A production on a deployment with no renderer stops with a message naming what
+// is missing. It does not pretend.
+//
+// THE SECURITY RULES, which are the whole reason this file is as boring as it is:
+//   • `execFile`, never `exec`, and never a shell. Every value is an element of
+//     an argument array, so a filename containing `; rm -rf /` is a filename.
+//   • No value is interpolated into a filter string by this module — the
+//     composer does that, and escapes what it must (`escapeFilterPath`).
+//   • Every spawn carries a timeout. The effort law is explicit that a provider
+//     timeout is what MAKES effort possible: a render that hangs forever eats the
+//     whole invocation and the customer gets nothing.
+//   • stderr is captured and returned, never logged wholesale — a path can carry
+//     a customer's own words.
+
+import { execFile } from "node:child_process";
+import { access, constants } from "node:fs/promises";
+import { parseProbe, probeArgs, loudnessArgs, parseLoudness, type ProbeResult } from "@/backend/video-compose";
+import { blackDetectArgs, parseBlackSeconds } from "@/backend/video-qc";
+
+/** How long one ffmpeg invocation may run. Generous, but not unbounded. */
+export const RENDER_TIMEOUT_MS = Number(process.env.VIDEO_RENDER_TIMEOUT_MS || 600_000);
+/** ffmpeg writes a lot on error; this is enough to diagnose and not enough to flood. */
+const MAX_STDERR_BYTES = 256 * 1024;
+
+const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
+const FFPROBE = process.env.FFPROBE_PATH || "ffprobe";
+
+export type RunResult = {
+  ok: boolean;
+  code: number | null;
+  stdout: string;
+  /** Captured, not logged. The caller decides what is safe to surface. */
+  stderr: string;
+  ms: number;
+  timedOut: boolean;
+};
+
+function run(bin: string, args: string[], timeoutMs = RENDER_TIMEOUT_MS): Promise<RunResult> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    execFile(
+      bin, args,
+      { timeout: timeoutMs, maxBuffer: MAX_STDERR_BYTES, windowsHide: true, encoding: "utf8" },
+      (err, stdout, stderr) => {
+        const e = err as (NodeJS.ErrnoException & { code?: number | string; killed?: boolean; signal?: string }) | null;
+        // `code` is the exit status for a process that ran, and a string like
+        // "ENOENT" when the binary is missing — two very different failures that
+        // must not be reported the same way.
+        const numericCode = typeof e?.code === "number" ? e.code : err ? null : 0;
+        resolve({
+          ok: !err,
+          code: numericCode,
+          stdout: String(stdout || ""),
+          stderr: String(stderr || ""),
+          ms: Date.now() - started,
+          timedOut: Boolean(e?.killed) && e?.signal === "SIGTERM",
+        });
+      },
+    );
+  });
+}
+
+// --------------------------------------------------------------- capability
+let cached: { ffmpeg: boolean; ffprobe: boolean; version: string } | null = null;
+
+/**
+ * Can this deployment render at all, and what with?
+ *
+ * Asked ONCE and cached, because the answer cannot change inside a process, and
+ * because a capability probe that runs per scene is 40 extra spawns on a
+ * 40-scene production.
+ */
+export async function renderCapability(): Promise<{ canRender: boolean; ffmpeg: boolean; ffprobe: boolean; version: string; why: string }> {
+  if (!cached) {
+    const v = await run(FFMPEG, ["-version"], 10_000);
+    const p = await run(FFPROBE, ["-version"], 10_000);
+    cached = {
+      ffmpeg: v.ok,
+      ffprobe: p.ok,
+      version: (v.stdout.split("\n")[0] || "").trim(),
+    };
+  }
+  const canRender = cached.ffmpeg && cached.ffprobe;
+  return {
+    canRender,
+    ...cached,
+    why: canRender
+      ? `${cached.version} is available on this node.`
+      : !cached.ffmpeg && !cached.ffprobe
+        ? "Neither ffmpeg nor ffprobe is on this node, so video cannot be rendered here. Rendering runs on the worker container (infra: worker/), not on the web deployment."
+        : cached.ffmpeg
+          ? "ffmpeg is present but ffprobe is not, so a render could not be verified — and an unverified render is not a finished video."
+          : "ffprobe is present but ffmpeg is not, so nothing can be rendered.",
+  };
+}
+
+/** Reset the capability cache. Tests only — a process cannot gain a binary. */
+export function __resetRenderCapability(): void { cached = null; }
+
+// ------------------------------------------------------------------ renders
+export type RenderOutcome =
+  | { ok: true; path: string; probe: ProbeResult; ms: number }
+  | { ok: false; error: string; stderr?: string; ms: number };
+
+async function exists(path: string): Promise<boolean> {
+  try { await access(path, constants.R_OK); return true; } catch { return false; }
+}
+
+/**
+ * Run one ffmpeg command and PROVE the file it claims to have written.
+ *
+ * Exit code 0 is not evidence. ffmpeg exits 0 having written a zero-byte file,
+ * a file with no audio stream, and a file whose duration is nothing like what was
+ * asked for. So every render here is probed, and a render whose output cannot be
+ * probed is a failed render however the process exited.
+ */
+export async function renderTo(args: string[], outputPath: string, timeoutMs = RENDER_TIMEOUT_MS): Promise<RenderOutcome> {
+  const cap = await renderCapability();
+  if (!cap.canRender) return { ok: false, error: cap.why, ms: 0 };
+
+  const r = await run(FFMPEG, args, timeoutMs);
+  if (!r.ok) {
+    return {
+      ok: false,
+      error: r.timedOut
+        ? `The render did not finish within ${Math.round(timeoutMs / 1000)}s. The work has not been lost — it continues on the next pass.`
+        : `ffmpeg exited ${r.code === null ? "abnormally" : r.code}.`,
+      // The last lines are where ffmpeg puts the actual reason.
+      stderr: r.stderr.split("\n").filter(Boolean).slice(-12).join("\n"),
+      ms: r.ms,
+    };
+  }
+  if (!(await exists(outputPath))) {
+    return { ok: false, error: "ffmpeg reported success but wrote no file.", ms: r.ms };
+  }
+  const probed = await probeFile(outputPath);
+  if (!probed) {
+    return { ok: false, error: "ffmpeg wrote a file that could not be read back. It is not a usable video.", ms: r.ms };
+  }
+  return { ok: true, path: outputPath, probe: probed, ms: r.ms };
+}
+
+export async function probeFile(path: string): Promise<ProbeResult | null> {
+  const r = await run(FFPROBE, probeArgs(path), 60_000);
+  if (!r.ok) return null;
+  return parseProbe(r.stdout);
+}
+
+/**
+ * Measure loudness.
+ *
+ * ebur128 writes its summary to STDERR and exits 0 — the one fact that made an
+ * earlier version of this measurement return nothing at all, because the test
+ * read stderr only from the failure branch. Both streams are joined here so that
+ * cannot happen again.
+ */
+export async function measureLoudness(path: string): Promise<{ lufs: number | null; truePeakDb: number | null }> {
+  const r = await run(FFMPEG, loudnessArgs(path), 300_000);
+  return parseLoudness(`${r.stderr}\n${r.stdout}`);
+}
+
+/** Measure black frames. Null means "could not tell", never "none". */
+export async function measureBlack(path: string): Promise<number | null> {
+  const r = await run(FFMPEG, blackDetectArgs(path), 300_000);
+  return parseBlackSeconds(`${r.stderr}\n${r.stdout}`);
+}

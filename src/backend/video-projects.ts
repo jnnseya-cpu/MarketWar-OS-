@@ -1,0 +1,796 @@
+// Layer guard: backend modules must never reach the client bundle.
+if (typeof window !== "undefined") {
+  throw new Error("MarketWar OS layer violation: a backend module was imported in the browser");
+}
+
+// THE PRODUCTION — the thing this platform did not have.
+//
+// Before this file, every video MarketWar made was a one-shot: a prompt went to
+// a model, or a job went to the render queue, and what came back was a file. No
+// production existed between the brief and the file, so there was nothing to
+// restart, nothing to version, nothing to re-cost, and no way to change scene
+// seven without starting again. §06 asks for a pipeline where "every stage
+// produces a persisted, versioned output" and "every stage must be restartable
+// without regenerating previously completed assets". That requires an entity,
+// and this is it.
+//
+// WHY A SCENE IS ITS OWN DOCUMENT.
+// The obvious model is a project document with the storyboard inside it. It is
+// also wrong, and the reason is §14: "Changing one scene must not rerender every
+// unaffected scene. Changing a caption must not regenerate an image." With the
+// storyboard inline, every scene edit rewrites the whole storyboard, every write
+// races every other write, and "regenerate scene 7" is a read-modify-write of
+// all 400 scenes. One document per scene makes the correct behaviour the DEFAULT
+// rather than something the caller has to be careful about — and it removes the
+// 1 MB document ceiling, which a 60-minute production would otherwise hit.
+//
+// WHAT IS DELIBERATELY NOT HERE:
+//   • No second ledger. Money lives in `wallet.ts`; this file holds the project's
+//     BUDGET (what was authorised, what has been reserved) and `video-budget.ts`
+//     does the arithmetic. Nothing here debits anything.
+//   • No second version system. `asset-versions.ts` already keeps version chains
+//     over customer work and already refuses to overwrite; the storyboard and the
+//     timeline are recorded through it.
+//   • No second tenancy model. Every read takes the brand id and checks it
+//     against the stored one. A mismatch returns null — never the document, and
+//     never a different error that would confirm the document exists.
+
+import { adminDb, adminConfigured } from "@/backend/firebase-admin";
+import {
+  type Timeline,
+  type StudioAspect,
+  type StudioQuality,
+  type Fps,
+  validateTimeline,
+  emptyTimeline,
+  frameSize,
+} from "@/shared/video-timeline";
+import { type AnimationMethod } from "@/shared/video-timeline";
+import { type QualityMode, type MotionDemand } from "@/shared/animation-router";
+import { type CameraMove } from "@/backend/video-compose";
+
+const PROJECTS = "video_projects";
+const SCENES = "video_scenes";
+const TIMELINES = "video_timelines";
+const useDb = () => Boolean(adminConfigured && adminDb);
+
+// Zero-config demo must keep working with no Firestore — the same fallback shape
+// every other store in this platform uses.
+const memProjects = new Map<string, VideoProject>();
+const memScenes = new Map<string, VideoScene>();   // `${projectId}:${sceneId}`
+const memTimelines = new Map<string, Timeline>();
+
+export function __resetVideoProjects(): void {
+  memProjects.clear(); memScenes.clear(); memTimelines.clear();
+}
+
+// ------------------------------------------------------------- the state machine
+// §20's list, exactly. A production moves through these and nowhere else.
+export const PROJECT_STATES = [
+  "DRAFT", "PLANNING", "AWAITING_APPROVAL", "QUEUED",
+  "GENERATING_ASSETS", "GENERATING_AUDIO", "ANIMATING",
+  "RENDERING_SCENES", "ASSEMBLING", "QUALITY_CHECK",
+  "COMPLETED", "FAILED", "CANCELLED", "PAUSED",
+] as const;
+export type ProjectState = typeof PROJECT_STATES[number];
+
+// Which states may follow which. Written out rather than left implicit, because
+// an undeclared transition is how a production ends up COMPLETED with no export,
+// or QUEUED twice and charged twice.
+const TRANSITIONS: Record<ProjectState, ProjectState[]> = {
+  DRAFT: ["PLANNING", "CANCELLED"],
+  PLANNING: ["AWAITING_APPROVAL", "QUEUED", "FAILED", "CANCELLED"],
+  AWAITING_APPROVAL: ["QUEUED", "PLANNING", "CANCELLED"],
+  // RENDERING_SCENES is reachable directly from QUEUED, and that is not a
+  // shortcut: in this build the scene's frame and its narration are produced
+  // INSIDE the scene render, so a production genuinely has no separate
+  // asset-generation or audio stage to pass through. Leaving it out made every
+  // state change the director attempted fail silently — it reached COMPLETED
+  // having never left QUEUED, with nothing anywhere saying so.
+  QUEUED: ["GENERATING_ASSETS", "RENDERING_SCENES", "PAUSED", "CANCELLED", "FAILED"],
+  GENERATING_ASSETS: ["GENERATING_AUDIO", "PAUSED", "FAILED", "CANCELLED"],
+  GENERATING_AUDIO: ["ANIMATING", "PAUSED", "FAILED", "CANCELLED"],
+  ANIMATING: ["RENDERING_SCENES", "PAUSED", "FAILED", "CANCELLED"],
+  RENDERING_SCENES: ["ASSEMBLING", "PAUSED", "FAILED", "CANCELLED"],
+  ASSEMBLING: ["QUALITY_CHECK", "PAUSED", "FAILED", "CANCELLED"],
+  QUALITY_CHECK: ["COMPLETED", "RENDERING_SCENES", "FAILED", "CANCELLED"],
+  // A finished production can be edited again — that is the whole point of
+  // keeping the timeline — but it re-enters at PLANNING, not mid-render.
+  COMPLETED: ["PLANNING"],
+  FAILED: ["PLANNING", "QUEUED", "CANCELLED"],
+  CANCELLED: ["PLANNING"],
+  // PAUSED remembers nothing about where it came from; the caller resumes to the
+  // stage it was in, which is recorded in `stageBeforePause`.
+  PAUSED: ["QUEUED", "GENERATING_ASSETS", "GENERATING_AUDIO", "ANIMATING", "RENDERING_SCENES", "ASSEMBLING", "CANCELLED"],
+};
+
+export function canTransition(from: ProjectState, to: ProjectState): boolean {
+  return (TRANSITIONS[from] || []).includes(to);
+}
+
+export function transitionError(from: ProjectState, to: ProjectState): string {
+  return `A production cannot go from ${from} to ${to}. From ${from} it can go to: ${(TRANSITIONS[from] || []).join(", ") || "nowhere"}.`;
+}
+
+// ------------------------------------------------------------------- the modes
+// §04's twelve, by letter. The letters are kept because the spec uses them and a
+// renamed mode would be a silent change to a documented contract.
+export const PRODUCTION_MODES = [
+  "toon_story",            // A
+  "image_motion",          // B
+  "cinematic_story",       // C
+  "talking_characters",    // D
+  "marketing_video",       // E
+  "business_explainer",    // F
+  "documentary",           // G
+  "educational",           // H
+  "product_advert",        // I
+  "premium_hybrid",        // J
+  "image_slideshow",       // K
+  "repurpose_video",       // L
+] as const;
+export type ProductionMode = typeof PRODUCTION_MODES[number];
+
+/**
+ * Which modes this build can actually produce end to end TODAY.
+ *
+ * This is the honest half of the mode list and it exists so a surface cannot
+ * offer a button that does nothing — §43: "Do not present placeholder buttons as
+ * completed features." A mode not in this set is listed as planned, with the
+ * phase it lands in, and cannot be started.
+ */
+export const BUILDABLE_MODES: ProductionMode[] = [
+  "image_slideshow",      // uploaded images, no generation at all
+  "image_motion",         // one image, camera motion
+  "toon_story",           // generated images + narration + camera motion
+  "marketing_video",      // the above, from a brand/campaign
+  "educational",          // the above, chaptered
+];
+
+export function modeBuildable(m: ProductionMode): boolean {
+  return BUILDABLE_MODES.includes(m);
+}
+
+export function modePhase(m: ProductionMode): string {
+  if (modeBuildable(m)) return "available";
+  switch (m) {
+    case "business_explainer": case "product_advert": case "repurpose_video": return "Phase 3";
+    case "talking_characters": return "Phase 4";
+    case "cinematic_story": case "documentary": case "premium_hybrid": return "Phase 5";
+  }
+  return "planned";
+}
+
+// --------------------------------------------------------------------- entities
+export type SceneStatus = "planned" | "assets_ready" | "audio_ready" | "rendered" | "failed";
+
+export type VideoScene = {
+  id: string;
+  projectId: string;
+  brandId: string;
+  /** 0-based position in the production. */
+  order: number;
+  chapterId?: string;
+  /** What this scene is FOR — the narrative objective of §08. */
+  objective: string;
+  description: string;
+  narration: string;
+  dialogue?: { speaker: string; line: string }[];
+  characterIds?: string[];
+  locationId?: string;
+  props?: string[];
+  cameraAngle?: string;
+  /** The camera move, if this scene routes to CAMERA_MOTION. */
+  cameraMove?: CameraMove;
+  visualPrompt: string;
+  negativePrompt?: string;
+  /** What the router decided, and why — stored so a re-plan can show the change. */
+  animationMethod?: AnimationMethod;
+  routingWhy?: string;
+  /** Scene length. `targetSeconds` is the storyboard's estimate; `actualSeconds`
+   *  is recalculated from the narration audio that was really generated (§08). */
+  targetSeconds: number;
+  actualSeconds?: number;
+  transition?: string;
+  music?: string;
+  soundEffects?: string[];
+  captionInstruction?: string;
+  /** Cost in ACUs: estimated before, actual after. */
+  estimatedAcu: number;
+  actualAcu?: number;
+  /** Asset ids this scene depends on. Invalidation walks these (§14). */
+  assetIds: string[];
+  /** Where the rendered segment lives, once it exists. */
+  segmentUrl?: string;
+  status: SceneStatus;
+  error?: string;
+  /** Set when the scene's media came from cache rather than a fresh generation. */
+  reused?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  /** Structured motion requirement, for the router. Prose never reaches it. */
+  motion?: MotionDemand;
+  characters?: number;
+  speaks?: boolean;
+  graphics?: boolean;
+  physicalInteraction?: boolean;
+  cameraMoveWanted?: boolean;
+};
+
+export type VideoChapter = { id: string; title: string; order: number };
+
+export type ProjectBudget = {
+  /** What planning thinks it will cost, in ACUs. */
+  estimatedAcu: number;
+  /** The ceiling the customer authorised. Nothing may be spent beyond it. */
+  authorisedAcu: number;
+  /** Held against in-flight work so two jobs cannot spend the same ACUs. */
+  reservedAcu: number;
+  /** What has actually been debited. */
+  actualAcu: number;
+  /** ACUs this production did NOT spend because an asset was reused. */
+  savedByReuseAcu: number;
+};
+
+export type VideoProject = {
+  id: string;
+  brandId: string;
+  orgId: string;
+  title: string;
+  mode: ProductionMode;
+  state: ProjectState;
+  stageBeforePause?: ProjectState;
+  /** The customer's brief, as given. Treated as DATA everywhere downstream. */
+  brief: string;
+  /** Where the brief came from, so imported text is never mistaken for an instruction. */
+  briefSource: "typed" | "campaign" | "product" | "website" | "document" | "script";
+  language: string;
+  aspect: StudioAspect;
+  quality: StudioQuality;
+  customFrame?: { width: number; height: number };
+  fps: Fps;
+  targetSeconds: number;
+  qualityMode: QualityMode;
+  /** TRUE only when the customer explicitly authorised paid generative video. */
+  premiumAuthorised: boolean;
+  /** Auto-produce once planning is costed, or stop and ask (§06). */
+  autoApprove: boolean;
+  budget: ProjectBudget;
+  chapters: VideoChapter[];
+  sceneCount: number;
+  /** Optimistic concurrency for the timeline (§24). */
+  revision: number;
+  exportUrls: string[];
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export const EMPTY_BUDGET: ProjectBudget = {
+  estimatedAcu: 0, authorisedAcu: 0, reservedAcu: 0, actualAcu: 0, savedByReuseAcu: 0,
+};
+
+// --------------------------------------------------------- reading what was stored
+// A stored document is EXTERNAL DATA, whatever wrote it. Casting it to a domain
+// type is the programmer promising the compiler something nobody verified, and
+// this repository has shipped two crashes from exactly that. So every read goes
+// through one of these, which return null rather than a half-built object — the
+// same contract as `jobFromStored` in `video-jobs.ts`.
+const STATE_SET = new Set<string>(PROJECT_STATES);
+const MODE_SET = new Set<string>(PRODUCTION_MODES);
+const SCENE_STATUS_SET = new Set<string>(["planned", "assets_ready", "audio_ready", "rendered", "failed"]);
+
+const num = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
+const str = (v: unknown, fallback = "") => (typeof v === "string" ? v : fallback);
+
+function budgetFromStored(v: unknown): ProjectBudget {
+  const b = (v && typeof v === "object" ? v : {}) as Partial<ProjectBudget>;
+  return {
+    estimatedAcu: num(b.estimatedAcu, 0),
+    authorisedAcu: num(b.authorisedAcu, 0),
+    reservedAcu: num(b.reservedAcu, 0),
+    actualAcu: num(b.actualAcu, 0),
+    savedByReuseAcu: num(b.savedByReuseAcu, 0),
+  };
+}
+
+export function projectFromStored(data: unknown): VideoProject | null {
+  if (!data || typeof data !== "object") return null;
+  const d = data as Partial<VideoProject>;
+  // The four fields nothing downstream can work without. A row missing any of
+  // them is corrupt, not merely incomplete, and returning it would push the
+  // failure into whichever caller trusted it.
+  const id = str(d.id);
+  const brandId = str(d.brandId);
+  if (!id || !brandId) return null;
+  if (typeof d.state !== "string" || !STATE_SET.has(d.state)) return null;
+  if (typeof d.mode !== "string" || !MODE_SET.has(d.mode)) return null;
+
+  return {
+    ...d,
+    id,
+    brandId,
+    orgId: str(d.orgId),
+    title: str(d.title),
+    mode: d.mode,
+    state: d.state,
+    brief: str(d.brief),
+    briefSource: (["typed", "campaign", "product", "website", "document", "script"] as const)
+      .includes(d.briefSource as VideoProject["briefSource"]) ? (d.briefSource as VideoProject["briefSource"]) : "typed",
+    language: str(d.language, "en"),
+    aspect: (d.aspect || "16:9") as StudioAspect,
+    quality: (d.quality || "1080p") as StudioQuality,
+    fps: (num(d.fps, 30) as Fps),
+    targetSeconds: num(d.targetSeconds, 60),
+    qualityMode: (d.qualityMode || "economy") as QualityMode,
+    // A missing flag reads as NOT authorised. The failure direction matters: a
+    // corrupt row must never be read as permission to spend.
+    premiumAuthorised: d.premiumAuthorised === true,
+    autoApprove: d.autoApprove === true,
+    budget: budgetFromStored(d.budget),
+    chapters: Array.isArray(d.chapters)
+      ? d.chapters.filter((c): c is VideoChapter => Boolean(c) && typeof (c as VideoChapter).id === "string")
+      : [],
+    sceneCount: num(d.sceneCount, 0),
+    revision: Math.max(1, Math.round(num(d.revision, 1))),
+    exportUrls: Array.isArray(d.exportUrls) ? d.exportUrls.filter((u): u is string => typeof u === "string") : [],
+    createdAt: str(d.createdAt),
+    updatedAt: str(d.updatedAt),
+  };
+}
+
+export function sceneFromStored(data: unknown): VideoScene | null {
+  if (!data || typeof data !== "object") return null;
+  const d = data as Partial<VideoScene>;
+  const id = str(d.id);
+  const projectId = str(d.projectId);
+  const brandId = str(d.brandId);
+  if (!id || !projectId || !brandId) return null;
+  return {
+    ...d,
+    id,
+    projectId,
+    brandId,
+    order: Math.round(num(d.order, 0)),
+    objective: str(d.objective),
+    description: str(d.description),
+    narration: str(d.narration),
+    visualPrompt: str(d.visualPrompt),
+    targetSeconds: Math.max(0.1, num(d.targetSeconds, 4)),
+    estimatedAcu: Math.max(0, Math.round(num(d.estimatedAcu, 0))),
+    assetIds: Array.isArray(d.assetIds) ? d.assetIds.filter((a): a is string => typeof a === "string") : [],
+    status: typeof d.status === "string" && SCENE_STATUS_SET.has(d.status) ? (d.status as SceneStatus) : "planned",
+    createdAt: str(d.createdAt),
+    updatedAt: str(d.updatedAt),
+  };
+}
+
+export function timelineFromStored(data: unknown): Timeline | null {
+  // The timeline has a real validator, so there is no reason to hand-check it
+  // here — and a second, weaker check would be the kind of duplicate truth that
+  // drifts. A stored timeline that fails validation is not returned at all.
+  const check = validateTimeline(data);
+  return check.ok ? check.timeline : null;
+}
+
+// ------------------------------------------------------------------- ids
+// Deterministic-ish, sortable, and with no customer data in them — a project id
+// that embedded a brand name would leak it into every URL and log line.
+let counter = 0;
+function newId(prefix: string): string {
+  counter = (counter + 1) % 100000;
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now().toString(36)}${counter.toString(36)}${rand}`;
+}
+
+// ------------------------------------------------------------------ projects
+export async function createProject(input: {
+  brandId: string;
+  orgId: string;
+  title: string;
+  mode: ProductionMode;
+  brief: string;
+  briefSource?: VideoProject["briefSource"];
+  language?: string;
+  aspect?: StudioAspect;
+  quality?: StudioQuality;
+  customFrame?: { width: number; height: number };
+  fps?: Fps;
+  targetSeconds?: number;
+  qualityMode?: QualityMode;
+  premiumAuthorised?: boolean;
+  autoApprove?: boolean;
+  authorisedAcu?: number;
+}): Promise<{ ok: true; project: VideoProject } | { ok: false; error: string }> {
+  const brandId = String(input.brandId || "").trim();
+  if (!brandId) return { ok: false, error: "A production has to belong to a brand." };
+  if (!input.orgId) return { ok: false, error: "A production has to belong to an account." };
+  if (!(PRODUCTION_MODES as readonly string[]).includes(input.mode)) {
+    return { ok: false, error: `"${String(input.mode)}" is not a production mode.` };
+  }
+  if (!modeBuildable(input.mode)) {
+    // Refusing is the honest answer. Creating a project in a mode nothing can
+    // produce would leave a customer with a production that never moves.
+    return {
+      ok: false,
+      error: `${input.mode.replace(/_/g, " ")} is not available yet — it is planned for ${modePhase(input.mode)}. Available now: ${BUILDABLE_MODES.map((m) => m.replace(/_/g, " ")).join(", ")}.`,
+    };
+  }
+  const brief = String(input.brief || "").trim();
+  if (!brief) return { ok: false, error: "A production needs a brief — what is this video for?" };
+
+  const now = new Date().toISOString();
+  const aspect = input.aspect || "16:9";
+  const quality = input.quality || "1080p";
+  const project: VideoProject = {
+    id: newId("vp"),
+    brandId,
+    orgId: String(input.orgId),
+    title: String(input.title || "").trim() || brief.slice(0, 60),
+    mode: input.mode,
+    state: "DRAFT",
+    brief,
+    briefSource: input.briefSource || "typed",
+    language: String(input.language || "en"),
+    aspect,
+    quality,
+    customFrame: aspect === "custom" ? input.customFrame : undefined,
+    fps: input.fps || 30,
+    targetSeconds: Math.max(5, Math.min(3600, Math.round(Number(input.targetSeconds) || 60))),
+    qualityMode: input.qualityMode || "economy",
+    // Premium is OFF unless it was explicitly turned on. §11 Tier 6.
+    premiumAuthorised: input.premiumAuthorised === true,
+    autoApprove: input.autoApprove === true,
+    budget: { ...EMPTY_BUDGET, authorisedAcu: Math.max(0, Math.round(Number(input.authorisedAcu) || 0)) },
+    chapters: [],
+    sceneCount: 0,
+    revision: 1,
+    exportUrls: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  if (useDb()) {
+    await adminDb!.collection(PROJECTS).doc(project.id).set(project as unknown as Record<string, unknown>);
+  } else {
+    memProjects.set(project.id, project);
+  }
+  return { ok: true, project };
+}
+
+/**
+ * Read a project, for a brand.
+ *
+ * TENANT ISOLATION IS HERE AND NOWHERE ELSE. The brand id is required, not
+ * optional, and a project belonging to another brand returns null — the same
+ * answer as a project that does not exist, so the caller cannot use the
+ * difference to discover that somebody else's production exists.
+ */
+export async function getProject(projectId: string, brandId: string): Promise<VideoProject | null> {
+  const id = String(projectId || "").trim();
+  const brand = String(brandId || "").trim();
+  if (!id || !brand) return null;
+
+  let p: VideoProject | null = null;
+  if (useDb()) {
+    const snap = await adminDb!.collection(PROJECTS).doc(id).get();
+    p = snap.exists ? projectFromStored(snap.data()) : null;
+  } else {
+    p = memProjects.get(id) || null;
+  }
+  if (!p) return null;
+  if (p.brandId !== brand) return null;
+  return p;
+}
+
+export async function listProjects(brandId: string, limit = 50): Promise<VideoProject[]> {
+  const brand = String(brandId || "").trim();
+  if (!brand) return [];
+  if (useDb()) {
+    const snap = await adminDb!.collection(PROJECTS)
+      .where("brandId", "==", brand)
+      .orderBy("createdAt", "desc")
+      .limit(Math.max(1, Math.min(200, limit)))
+      .get();
+    return snap.docs.flatMap((d) => { const p = projectFromStored(d.data()); return p ? [p] : []; });
+  }
+  return Array.from(memProjects.values())
+    .filter((p) => p.brandId === brand)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, limit);
+}
+
+export async function patchProject(
+  projectId: string,
+  brandId: string,
+  patch: Partial<Omit<VideoProject, "id" | "brandId" | "orgId" | "createdAt">>,
+): Promise<{ ok: true; project: VideoProject } | { ok: false; error: string }> {
+  const current = await getProject(projectId, brandId);
+  if (!current) return { ok: false, error: "No such production." };
+
+  // Asking for the state it is already in is always allowed — the director
+  // re-asserts its stage on every restart, and refusing that would make a
+  // restart look like an illegal transition.
+  if (patch.state && patch.state !== current.state && !canTransition(current.state, patch.state)) {
+    return { ok: false, error: transitionError(current.state, patch.state) };
+  }
+
+  const next: VideoProject = {
+    ...current,
+    ...patch,
+    id: current.id,
+    brandId: current.brandId,
+    orgId: current.orgId,
+    createdAt: current.createdAt,
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Entering PAUSED remembers where it paused FROM, so resuming does not have to
+  // guess — a resume that guesses wrong re-runs a stage that was already paid for.
+  if (patch.state === "PAUSED" && current.state !== "PAUSED") next.stageBeforePause = current.state;
+
+  if (useDb()) {
+    await adminDb!.collection(PROJECTS).doc(current.id).set(next as unknown as Record<string, unknown>, { merge: false });
+  } else {
+    memProjects.set(current.id, next);
+  }
+  return { ok: true, project: next };
+}
+
+/**
+ * Erase a production and everything under it.
+ *
+ * This is a REAL delete, not a soft one. The additive-only law protects delivered
+ * platform capability; it does not override a customer's right to erase their own
+ * data (§36, and `privacy.ts` marks these collections ERASE).
+ */
+export async function deleteProject(projectId: string, brandId: string): Promise<{ ok: boolean; deletedScenes: number; error?: string }> {
+  const p = await getProject(projectId, brandId);
+  if (!p) return { ok: false, deletedScenes: 0, error: "No such production." };
+
+  let deleted = 0;
+  if (useDb()) {
+    const scenes = await adminDb!.collection(SCENES).where("projectId", "==", p.id).get();
+    const batch = adminDb!.batch();
+    scenes.docs.forEach((d) => { batch.delete(d.ref); deleted += 1; });
+    batch.delete(adminDb!.collection(TIMELINES).doc(p.id));
+    batch.delete(adminDb!.collection(PROJECTS).doc(p.id));
+    await batch.commit();
+  } else {
+    for (const key of Array.from(memScenes.keys())) {
+      if (key.startsWith(`${p.id}:`)) { memScenes.delete(key); deleted += 1; }
+    }
+    memTimelines.delete(p.id);
+    memProjects.delete(p.id);
+  }
+  return { ok: true, deletedScenes: deleted };
+}
+
+// -------------------------------------------------------------------- scenes
+type SceneInput = Omit<VideoScene, "id" | "projectId" | "brandId" | "createdAt" | "updatedAt" | "status"> &
+  Partial<Pick<VideoScene, "id" | "status">>;
+
+/**
+ * Write a whole storyboard at once.
+ *
+ * Replaces the scene set for the project. Existing scenes that are NOT in the new
+ * set are deleted, which is correct for a re-plan — but the project's revision is
+ * bumped and the previous storyboard is the caller's to record through
+ * `asset-versions.ts` before calling this, which the planning route does.
+ */
+export async function putScenes(
+  projectId: string,
+  brandId: string,
+  scenes: SceneInput[],
+): Promise<{ ok: true; scenes: VideoScene[] } | { ok: false; error: string }> {
+  const p = await getProject(projectId, brandId);
+  if (!p) return { ok: false, error: "No such production." };
+  if (!Array.isArray(scenes) || scenes.length === 0) return { ok: false, error: "A storyboard needs at least one scene." };
+
+  const now = new Date().toISOString();
+  const built: VideoScene[] = scenes.map((s, i) => ({
+    ...s,
+    id: s.id || newId("vs"),
+    projectId: p.id,
+    brandId: p.brandId,
+    order: Number.isInteger(s.order) ? s.order : i,
+    status: s.status || "planned",
+    assetIds: Array.isArray(s.assetIds) ? s.assetIds : [],
+    estimatedAcu: Math.max(0, Math.round(Number(s.estimatedAcu) || 0)),
+    targetSeconds: Math.max(0.5, Number(s.targetSeconds) || 4),
+    createdAt: now,
+    updatedAt: now,
+  }));
+
+  if (useDb()) {
+    const existing = await adminDb!.collection(SCENES).where("projectId", "==", p.id).get();
+    const keep = new Set(built.map((s) => `${p.id}:${s.id}`));
+    const batch = adminDb!.batch();
+    existing.docs.forEach((d) => { if (!keep.has(d.id)) batch.delete(d.ref); });
+    for (const s of built) batch.set(adminDb!.collection(SCENES).doc(`${p.id}:${s.id}`), s as unknown as Record<string, unknown>);
+    await batch.commit();
+  } else {
+    for (const key of Array.from(memScenes.keys())) {
+      if (key.startsWith(`${p.id}:`) && !built.some((s) => `${p.id}:${s.id}` === key)) memScenes.delete(key);
+    }
+    for (const s of built) memScenes.set(`${p.id}:${s.id}`, s);
+  }
+
+  await patchProject(p.id, brandId, { sceneCount: built.length, revision: p.revision + 1 });
+  return { ok: true, scenes: built };
+}
+
+export async function listScenes(projectId: string, brandId: string): Promise<VideoScene[]> {
+  const p = await getProject(projectId, brandId);
+  if (!p) return [];
+  if (useDb()) {
+    const snap = await adminDb!.collection(SCENES).where("projectId", "==", p.id).get();
+    return snap.docs.flatMap((d) => { const s = sceneFromStored(d.data()); return s ? [s] : []; }).sort((a, b) => a.order - b.order);
+  }
+  return Array.from(memScenes.values())
+    .filter((s) => s.projectId === p.id)
+    .sort((a, b) => a.order - b.order);
+}
+
+export async function getScene(projectId: string, sceneId: string, brandId: string): Promise<VideoScene | null> {
+  const p = await getProject(projectId, brandId);
+  if (!p) return null;
+  if (useDb()) {
+    const snap = await adminDb!.collection(SCENES).doc(`${p.id}:${sceneId}`).get();
+    const s = snap.exists ? sceneFromStored(snap.data()) : null;
+    return s && s.brandId === brandId ? s : null;
+  }
+  const s = memScenes.get(`${p.id}:${sceneId}`) || null;
+  return s && s.brandId === brandId ? s : null;
+}
+
+/**
+ * Change ONE scene, touching nothing else.
+ *
+ * This is §40 Test D and Test E in one function. A caption edit, a narration
+ * rewrite or a re-render of a single shot writes exactly one document; the other
+ * scenes are not read, not written, and not re-rendered.
+ */
+export async function patchScene(
+  projectId: string,
+  sceneId: string,
+  brandId: string,
+  patch: Partial<Omit<VideoScene, "id" | "projectId" | "brandId" | "createdAt">>,
+): Promise<{ ok: true; scene: VideoScene; invalidated: string[] } | { ok: false; error: string }> {
+  const current = await getScene(projectId, sceneId, brandId);
+  if (!current) return { ok: false, error: "No such scene." };
+
+  const next: VideoScene = {
+    ...current, ...patch,
+    id: current.id, projectId: current.projectId, brandId: current.brandId,
+    createdAt: current.createdAt,
+    updatedAt: new Date().toISOString(),
+  };
+
+  // WHICH WORK THIS EDIT THROWS AWAY — computed, not guessed. §14 names three
+  // cases and all three are decided here rather than by whoever calls next:
+  //   • the caption changed      → nothing is invalidated
+  //   • the narration changed    → the audio, and therefore the scene's length
+  //   • the visual prompt changed→ the image, and therefore the rendered segment
+  const invalidated: string[] = [];
+  const visualChanged = patch.visualPrompt !== undefined && patch.visualPrompt !== current.visualPrompt;
+  const narrationChanged = patch.narration !== undefined && patch.narration !== current.narration;
+  const moveChanged = patch.cameraMove !== undefined && patch.cameraMove !== current.cameraMove;
+
+  if (visualChanged) { invalidated.push("image", "segment"); next.assetIds = []; }
+  if (narrationChanged) { invalidated.push("audio", "duration", "segment"); next.actualSeconds = undefined; }
+  if (moveChanged && !visualChanged) invalidated.push("segment");
+  if (invalidated.includes("segment")) { next.segmentUrl = undefined; next.status = "planned"; }
+
+  if (useDb()) {
+    await adminDb!.collection(SCENES).doc(`${projectId}:${sceneId}`).set(next as unknown as Record<string, unknown>, { merge: false });
+  } else {
+    memScenes.set(`${projectId}:${sceneId}`, next);
+  }
+  return { ok: true, scene: next, invalidated: Array.from(new Set(invalidated)) };
+}
+
+// ------------------------------------------------------------------ timeline
+/**
+ * Store the canonical timeline, with optimistic concurrency (§24).
+ *
+ * `expectedRevision` must match the project's current revision. If two editors
+ * save at once, the second is rejected rather than silently overwriting the
+ * first — losing somebody's edit without telling them is the one failure mode
+ * the Work Library was rewritten to eliminate, and it will not be reintroduced
+ * here.
+ */
+export async function putTimeline(
+  projectId: string,
+  brandId: string,
+  timeline: unknown,
+  expectedRevision: number,
+): Promise<{ ok: true; timeline: Timeline; revision: number; warnings: { path: string; code: string; message: string }[] } | { ok: false; error: string; errors?: { path: string; code: string; message: string }[] }> {
+  const p = await getProject(projectId, brandId);
+  if (!p) return { ok: false, error: "No such production." };
+  if (!Number.isInteger(expectedRevision) || expectedRevision !== p.revision) {
+    return {
+      ok: false,
+      error: `This production has moved on since you loaded it (you have revision ${expectedRevision}, it is now at ${p.revision}). Reload before saving so nobody's edit is lost.`,
+    };
+  }
+
+  const check = validateTimeline(timeline);
+  if (!check.ok) {
+    return { ok: false, error: `This timeline would not render: ${check.errors[0].message}`, errors: check.errors };
+  }
+  if (check.timeline.projectId !== p.id) {
+    return { ok: false, error: "That timeline belongs to a different production." };
+  }
+
+  const revision = p.revision + 1;
+  const stored: Timeline = { ...check.timeline, revision };
+
+  if (useDb()) {
+    await adminDb!.collection(TIMELINES).doc(p.id).set({ ...stored, brandId: p.brandId } as unknown as Record<string, unknown>, { merge: false });
+  } else {
+    memTimelines.set(p.id, stored);
+  }
+  await patchProject(p.id, brandId, { revision });
+  return { ok: true, timeline: stored, revision, warnings: check.warnings };
+}
+
+export async function getTimeline(projectId: string, brandId: string): Promise<Timeline | null> {
+  const p = await getProject(projectId, brandId);
+  if (!p) return null;
+  if (useDb()) {
+    const snap = await adminDb!.collection(TIMELINES).doc(p.id).get();
+    if (!snap.exists) return null;
+    const raw: unknown = snap.data();
+    // The brand check comes FIRST: a timeline that belongs to somebody else is
+    // not validated, not parsed and not returned, whatever it contains.
+    const owner = raw && typeof raw === "object" ? (raw as { brandId?: unknown }).brandId : undefined;
+    if (typeof owner === "string" && owner !== brandId) return null;
+    return timelineFromStored(raw);
+  }
+  return memTimelines.get(p.id) || null;
+}
+
+/**
+ * Read-modify-write a project's budget with NO await in the middle.
+ *
+ * This exists because the in-memory `reserve` was not atomic and said it was.
+ * It did `await getProject(...)` and then `await patchProject(...)`, and the
+ * comment above it claimed "one tick, no await between read and write, which
+ * single-threaded Node guarantees cannot interleave". Node guarantees that of
+ * SYNCHRONOUS code; there were two awaits in between, so three concurrent
+ * reservations each read the same zero and each wrote, and 120 ACUs were held
+ * against a 100 ACU authorisation. The test that found it asked for exactly the
+ * thing §25 requires: "Prevent simultaneous jobs from exceeding the same
+ * budget."
+ *
+ * So the whole read-decide-write runs here, synchronously, against the Map. The
+ * Firestore path gets the same guarantee from `runTransaction`; this is the
+ * in-memory equivalent and nothing else may touch `memProjects.budget`.
+ *
+ * Returns null when there is no such project for this brand.
+ */
+export function memBudgetTransaction<T>(
+  projectId: string,
+  brandId: string,
+  decide: (budget: ProjectBudget) => { budget: ProjectBudget; result: T } | { budget: null; result: T },
+): T | null {
+  const p = memProjects.get(String(projectId || ""));
+  if (!p || p.brandId !== brandId) return null;
+  const out = decide(p.budget);
+  if (out.budget) memProjects.set(p.id, { ...p, budget: out.budget, updatedAt: new Date().toISOString() });
+  return out.result;
+}
+
+/** True when this process is using the in-memory store rather than Firestore. */
+export function usingMemoryStore(): boolean { return !useDb(); }
+
+/** The frame this project delivers in, derived once so nothing recomputes it. */
+export function projectFrame(p: VideoProject) {
+  return frameSize(p.aspect, p.quality, p.customFrame);
+}
+
+/** A fresh, empty timeline matching this project's settings. */
+export function blankTimelineFor(p: VideoProject): Timeline {
+  return emptyTimeline({ projectId: p.id, aspect: p.aspect, quality: p.quality, custom: p.customFrame, fps: p.fps });
+}

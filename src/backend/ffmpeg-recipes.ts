@@ -49,7 +49,15 @@ const CAPTION_STYLE =
 
 // Encode settings shared by every pass that re-encodes video. veryfast keeps a
 // render cheap; the upscale overrides it because quality is the whole point.
-const X264 = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"];
+//
+// EXPORTED because the Video Studio's scene composer (`video-compose.ts`) builds
+// multi-input commands this single-input recipe shape cannot express, and it
+// must encode IDENTICALLY — a scene encoded with different settings from the one
+// next to it is exactly the mismatch that makes a concatenation stutter. One
+// encode profile, two builders.
+export const VIDEO_ENCODE = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"] as const;
+export const AUDIO_ENCODE = ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"] as const;
+const X264 = [...VIDEO_ENCODE];
 
 export function buildRecipe(kind: VideoJobKind, params: Record<string, unknown>): RenderPass[] {
   switch (kind) {

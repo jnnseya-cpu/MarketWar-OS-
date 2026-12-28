@@ -1,0 +1,665 @@
+// The Video Studio, tested where it can be tested without a renderer.
+//
+// Everything here is pure: schemas, routing, money, state, parsing. The things
+// that need an actual ffmpeg — that nine camera moves really move, that eight
+// scenes really assemble, that a restart really does not re-render — are proved
+// by `scripts/drive-video-studio.mjs` against the real binary, because a mocked
+// ffmpeg proves only that the mock agrees with itself.
+//
+// Several of these tests exist because the behaviour they pin down was WRONG
+// first and was found by driving a real production. Those are marked.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  validateTimeline, frameSize, framesFor, secondsFor, emptyTimeline,
+  ANIMATION_METHODS, isPremiumMethod, ANIMATION_TIER, TIMELINE_SCHEMA_VERSION,
+} from "../src/shared/video-timeline.ts";
+import { routeScene, routeProduction, methodMeets } from "../src/shared/animation-router.ts";
+import {
+  createProject, putScenes, listScenes, getProject, patchScene, patchProject,
+  putTimeline, getTimeline, deleteProject, canTransition, modeBuildable,
+  projectFromStored, sceneFromStored, __resetVideoProjects, PRODUCTION_MODES,
+} from "../src/backend/video-projects.ts";
+import {
+  estimateScene, estimateProduction, reserve, settle, release, authorise,
+  fitsAuthorisation, remaining, committed, priceCatalogue,
+} from "../src/backend/video-budget.ts";
+import { runQc, durationTolerance, parseBlackSeconds, AAC_FRAME_SAMPLES } from "../src/backend/video-qc.ts";
+import { sceneArgs, isCameraMove, sceneSecondsFromAudio, estimateSceneSeconds, segmentsMatch, concatListFile } from "../src/backend/video-compose.ts";
+import { renderSceneFrame, sceneBackgroundSvg, compositionForSeed } from "../src/backend/video-scene-image.ts";
+
+const BRAND = "brand_test";
+const ORG = "org_test";
+
+/**
+ * A timeline that actually validates.
+ *
+ * `emptyTimeline` has no tracks and the validator rejects it, which is correct —
+ * but it meant two tests here failed for a reason that had nothing to do with
+ * what they were testing. That is the repository's second recurring defect
+ * class, committed in the tests written to catch it.
+ */
+function aTimeline(projectId) {
+  const t = emptyTimeline({ projectId, aspect: "16:9", quality: "1080p", fps: 30 });
+  t.durationFrames = 90;
+  t.tracks = [{ id: "tv", type: "visual", order: 0, clips: [{ id: "c1", startFrame: 0, durationFrames: 90 }] }];
+  return t;
+}
+
+async function aProject(over = {}) {
+  __resetVideoProjects();
+  const r = await createProject({
+    brandId: BRAND, orgId: ORG, title: "T", mode: "marketing_video",
+    brief: "A brief.", aspect: "16:9", quality: "1080p", fps: 30, ...over,
+  });
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  return r.project;
+}
+
+// ===========================================================================
+// THE TIMELINE
+// ===========================================================================
+
+test("every frame size is even — h264 cannot encode an odd dimension", () => {
+  for (const a of ["16:9", "9:16", "1:1", "4:5", "21:9"]) {
+    for (const q of ["480p", "720p", "1080p", "1440p", "2160p"]) {
+      const f = frameSize(a, q);
+      assert.equal(f.width % 2, 0, `${a} ${q} width ${f.width} is odd`);
+      assert.equal(f.height % 2, 0, `${a} ${q} height ${f.height} is odd`);
+    }
+  }
+});
+
+test("21:9 is the true ratio, not the 2560x1080 panel sold as one", () => {
+  const f = frameSize("21:9", "1080p");
+  assert.equal(f.width, 2520);
+  // 2520/1080 = 2.333… = 21/9 exactly. A label that does not match the pixels
+  // is the false-claim class this repository keeps producing.
+  assert.ok(Math.abs(f.width / f.height - 21 / 9) < 0.001);
+});
+
+test("a custom frame rounds DOWN to even, never up past what was asked for", () => {
+  const f = frameSize("custom", "1080p", { width: 1921, height: 1081 });
+  assert.equal(f.width, 1920);
+  assert.equal(f.height, 1080);
+});
+
+test("seconds become frames by rounding — never flooring a duration away", () => {
+  assert.equal(framesFor(3.5, 30), 105);
+  assert.equal(framesFor(0.99, 30), 30);          // not 29
+  assert.equal(framesFor(1 / 30 + 0.0001, 30), 1); // not 0
+  assert.ok(Math.abs(secondsFor(105, 30) - 3.5) < 1e-9);
+});
+
+test("a timeline from the future HARD FAILS rather than dropping fields it cannot see", () => {
+  const t = emptyTimeline({ projectId: "p", aspect: "16:9", quality: "720p", fps: 30 });
+  const ahead = { ...t, schemaVersion: TIMELINE_SCHEMA_VERSION + 1 };
+  const r = validateTimeline(ahead);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => /version/i.test(e.message)));
+});
+
+test("two clips overlapping on one track is an ERROR, not a warning", () => {
+  const t = emptyTimeline({ projectId: "p", aspect: "16:9", quality: "720p", fps: 30 });
+  t.durationFrames = 300;
+  t.tracks = [{
+    id: "t1", type: "visual", order: 0, clips: [
+      { id: "a", startFrame: 0, durationFrames: 100 },
+      { id: "b", startFrame: 50, durationFrames: 100 },
+    ],
+  }];
+  const r = validateTimeline(t);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => /overlap/i.test(e.code + e.message)));
+});
+
+test("two tracks claiming the same stacking order is an ERROR", () => {
+  const t = emptyTimeline({ projectId: "p", aspect: "16:9", quality: "720p", fps: 30 });
+  t.durationFrames = 100;
+  t.tracks = [
+    { id: "t1", type: "visual", order: 0, clips: [] },
+    { id: "t2", type: "overlay", order: 0, clips: [] },
+  ];
+  const r = validateTimeline(t);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => /order/i.test(e.code + e.message)));
+});
+
+test("duplicate clip ids are caught ACROSS tracks, not just within one", () => {
+  const t = emptyTimeline({ projectId: "p", aspect: "16:9", quality: "720p", fps: 30 });
+  t.durationFrames = 200;
+  t.tracks = [
+    { id: "t1", type: "visual", order: 0, clips: [{ id: "same", startFrame: 0, durationFrames: 50 }] },
+    { id: "t2", type: "overlay", order: 1, clips: [{ id: "same", startFrame: 0, durationFrames: 50 }] },
+  ];
+  const r = validateTimeline(t);
+  assert.equal(r.ok, false);
+});
+
+test("an odd dimension is rejected outright", () => {
+  const t = emptyTimeline({ projectId: "p", aspect: "16:9", quality: "720p", fps: 30 });
+  const r = validateTimeline({ ...t, width: 1281 });
+  assert.equal(r.ok, false);
+});
+
+// ===========================================================================
+// THE ROUTER
+// ===========================================================================
+
+const REQ = { motion: "none", characters: 0, speaks: false, cameraMove: false, physicalInteraction: false, graphics: false };
+const CTX = { available: [...ANIMATION_METHODS], quality: "standard", premiumAuthorised: false, remainingBudgetAcu: 100000, seconds: 4 };
+
+test("economy mode never reaches a premium tier, whatever the scene asks for", () => {
+  const d = routeScene(
+    { ...REQ, motion: "complex", characters: 3, physicalInteraction: true },
+    { canGenerateStill: true },
+    { ...CTX, quality: "economy", premiumAuthorised: true },
+  );
+  assert.notEqual(d.outcome, "routed");
+  if (d.outcome === "routed") assert.ok(!isPremiumMethod(d.method));
+});
+
+test("premium is NEVER chosen silently — unauthorised asks, it does not proceed", () => {
+  const d = routeScene(
+    { ...REQ, motion: "complex", physicalInteraction: true },
+    { canGenerateStill: true },
+    { ...CTX, quality: "premium", premiumAuthorised: false },
+  );
+  assert.equal(d.outcome, "needs_approval");
+  assert.ok(isPremiumMethod(d.method));
+});
+
+test("nothing is silently DOWNGRADED — an impossible scene says so", () => {
+  const d = routeScene(
+    { ...REQ, speaks: true, characters: 1 },
+    {},                                   // no viseme library, no rig, no image
+    { ...CTX, quality: "standard", premiumAuthorised: false },
+  );
+  assert.equal(d.outcome, "cannot_meet");
+  assert.ok(d.unblockedBy.length > 0, "and says what would unblock it");
+});
+
+// THIS TEST EXISTS BECAUSE THE BEHAVIOUR WAS WRONG. Requiring `stillImageId` at
+// routing time refused STILL and CAMERA_MOTION for every scene of every new
+// production and pushed them all to premium — the silent upgrade the router
+// forbids, reached through a precondition. Found by driving a real production.
+test("a scene whose image can be MADE routes to the cheap tier, not to premium", () => {
+  const d = routeScene({ ...REQ, motion: "camera", cameraMove: true }, { canGenerateStill: true }, CTX);
+  assert.equal(d.outcome, "routed");
+  assert.equal(d.method, "CAMERA_MOTION");
+  assert.equal(d.premium, false);
+  assert.equal(d.costAcu, 0);
+});
+
+test("…and one whose image can NEITHER exist nor be made still cannot", () => {
+  const d = routeScene({ ...REQ, motion: "camera", cameraMove: true }, {}, { ...CTX, available: ["STILL", "CAMERA_MOTION"] });
+  assert.equal(d.outcome, "cannot_meet");
+});
+
+test("has-an-image and can-make-an-image stay DIFFERENT questions", () => {
+  // They must not collapse into one flag: an existing image is free and counts
+  // as reuse; one that must be made costs money.
+  assert.equal(methodMeets("CAMERA_MOTION", { ...REQ, cameraMove: true }, {}).meets, false);
+  assert.equal(methodMeets("CAMERA_MOTION", { ...REQ, cameraMove: true }, { stillImageId: "i1" }).meets, true);
+  assert.equal(methodMeets("CAMERA_MOTION", { ...REQ, cameraMove: true }, { canGenerateStill: true }).meets, true);
+});
+
+// THIS TEST EXISTS BECAUSE THE BEHAVIOUR WAS WRONG. Decisions came back in
+// input order with no scene id, for callers to zip up by index — a filter or a
+// sort anywhere in between would have rendered every scene with its neighbour's
+// method and nothing would have said so.
+test("every routed decision names the scene it is about", () => {
+  const scenes = ["s1", "s2", "s3"].map((sceneId) => ({
+    sceneId, seconds: 4, req: { ...REQ, motion: "camera", cameraMove: true }, assets: { canGenerateStill: true },
+  }));
+  const plan = routeProduction(scenes, { available: [...ANIMATION_METHODS], quality: "economy", premiumAuthorised: false, remainingBudgetAcu: 1000 });
+  assert.deepEqual(plan.decisions.map((d) => d.sceneId), ["s1", "s2", "s3"]);
+});
+
+test("the budget shrinks as a production is planned, so a late scene cannot be promised spent money", () => {
+  const hard = { ...REQ, motion: "complex", physicalInteraction: true };
+  const scenes = Array.from({ length: 12 }, (_, i) => ({
+    sceneId: `s${i}`, seconds: 8, req: hard, assets: { canGenerateStill: true },
+  }));
+  const plan = routeProduction(scenes, {
+    available: [...ANIMATION_METHODS], quality: "premium", premiumAuthorised: true, remainingBudgetAcu: 400,
+    costPerSecondAcu: { PREMIUM_GENERATIVE: 36 },
+  });
+  const spent = plan.decisions.reduce((n, d) => n + (d.outcome === "routed" ? d.costAcu : 0), 0);
+  assert.ok(spent <= 400, `planned ${spent} against a 400 ACU budget`);
+  // The scenes it could not pay for come back as needs_approval, NOT as
+  // cannot_meet: an unaffordable scene is not an impossible one, and a top-up
+  // continues it. What must never happen is the third option —
+  assert.ok(plan.awaitingApproval > 0, "the unaffordable scenes are reported");
+  assert.ok(
+    plan.decisions.every((d) => d.outcome !== "routed" || isPremiumMethod(d.method)),
+    "and not one of them was quietly downgraded to something cheaper that cannot do the job",
+  );
+});
+
+test("premium share is MEASURED from the routing, never the assumed 5%", () => {
+  const scenes = Array.from({ length: 4 }, (_, i) => ({
+    sceneId: `s${i}`, seconds: 5, req: { ...REQ, motion: "camera", cameraMove: true }, assets: { canGenerateStill: true },
+  }));
+  const plan = routeProduction(scenes, { available: [...ANIMATION_METHODS], quality: "economy", premiumAuthorised: false, remainingBudgetAcu: 9999 });
+  assert.equal(plan.premiumSeconds, 0);
+  assert.equal(plan.premiumShare, 0);
+});
+
+test("the tier table and the premium predicate agree", () => {
+  for (const m of ANIMATION_METHODS) {
+    assert.equal(isPremiumMethod(m), ANIMATION_TIER[m] >= 6, m);
+  }
+});
+
+// ===========================================================================
+// PROJECTS, TENANCY AND STATE
+// ===========================================================================
+
+test("a production belonging to another brand reads as ABSENT, not forbidden", async () => {
+  const p = await aProject();
+  assert.equal(await getProject(p.id, "someone_else"), null);
+  // Absent and forbidden must look identical, or the difference tells an
+  // attacker that somebody else's production exists.
+  assert.equal(await getProject("vp_nope", BRAND), null);
+});
+
+test("scenes are tenant-scoped too", async () => {
+  const p = await aProject();
+  await putScenes(p.id, BRAND, [{ order: 0, objective: "a", description: "", narration: "", visualPrompt: "", targetSeconds: 3, estimatedAcu: 0, assetIds: [] }]);
+  assert.equal((await listScenes(p.id, BRAND)).length, 1);
+  assert.equal((await listScenes(p.id, "someone_else")).length, 0);
+});
+
+test("a mode nothing can produce is refused, not created as a dead project", async () => {
+  __resetVideoProjects();
+  for (const mode of PRODUCTION_MODES) {
+    const r = await createProject({ brandId: BRAND, orgId: ORG, title: "x", mode, brief: "b" });
+    assert.equal(r.ok, modeBuildable(mode), `${mode} buildable=${modeBuildable(mode)} but created=${r.ok}`);
+  }
+});
+
+test("the state machine refuses a transition it does not declare", async () => {
+  const p = await aProject();
+  const bad = await patchProject(p.id, BRAND, { state: "COMPLETED" });
+  assert.equal(bad.ok, false);
+  assert.ok(/cannot go from DRAFT to COMPLETED/.test(bad.error));
+});
+
+// THIS TEST EXISTS BECAUSE THE BEHAVIOUR WAS WRONG. QUEUED -> RENDERING_SCENES
+// was undeclared, every state change the director made was refused, and because
+// the director ignored the result a whole production reached "COMPLETED" with
+// its stored state still QUEUED.
+test("the director's real path through the machine is declared end to end", () => {
+  const path = ["DRAFT", "PLANNING", "QUEUED", "RENDERING_SCENES", "ASSEMBLING", "QUALITY_CHECK", "COMPLETED"];
+  for (let i = 0; i < path.length - 1; i++) {
+    assert.ok(canTransition(path[i], path[i + 1]), `${path[i]} -> ${path[i + 1]} is not declared`);
+  }
+});
+
+test("editing a caption invalidates nothing; editing the prompt invalidates the render", async () => {
+  const p = await aProject();
+  const w = await putScenes(p.id, BRAND, [{
+    order: 0, objective: "a", description: "", narration: "hello", visualPrompt: "a city",
+    targetSeconds: 3, estimatedAcu: 0, assetIds: ["asset_1"], status: "rendered", segmentUrl: "/tmp/x.mp4",
+  }]);
+  const id = w.scenes[0].id;
+
+  const caption = await patchScene(p.id, id, BRAND, { captionInstruction: "bigger" });
+  assert.deepEqual(caption.invalidated, []);
+  assert.equal(caption.scene.segmentUrl, "/tmp/x.mp4", "the render survives a caption edit");
+
+  const visual = await patchScene(p.id, id, BRAND, { visualPrompt: "a forest" });
+  assert.ok(visual.invalidated.includes("image"));
+  assert.ok(visual.invalidated.includes("segment"));
+  assert.equal(visual.scene.segmentUrl, undefined);
+  assert.equal(visual.scene.status, "planned");
+});
+
+test("a narration edit throws away the audio and the measured length, not the image", async () => {
+  const p = await aProject();
+  const w = await putScenes(p.id, BRAND, [{
+    order: 0, objective: "a", description: "", narration: "one", visualPrompt: "v",
+    targetSeconds: 3, actualSeconds: 4.2, estimatedAcu: 0, assetIds: ["img"], status: "rendered", segmentUrl: "/tmp/x.mp4",
+  }]);
+  const r = await patchScene(p.id, w.scenes[0].id, BRAND, { narration: "two" });
+  assert.ok(r.invalidated.includes("audio"));
+  assert.ok(r.invalidated.includes("duration"));
+  assert.equal(r.scene.actualSeconds, undefined);
+  assert.deepEqual(r.scene.assetIds, ["img"], "the image is NOT regenerated for a narration change");
+});
+
+test("a timeline saved against a stale revision is REFUSED, never silently merged", async () => {
+  const p = await aProject();
+  const t = aTimeline(p.id);
+  const first = await putTimeline(p.id, BRAND, t, p.revision);
+  assert.equal(first.ok, true, first.ok ? "" : first.error);
+  const stale = await putTimeline(p.id, BRAND, t, p.revision);
+  assert.equal(stale.ok, false);
+  assert.ok(/moved on/.test(stale.error));
+});
+
+test("a timeline belonging to another production is refused", async () => {
+  const p = await aProject();
+  const r = await putTimeline(p.id, BRAND, aTimeline("some_other_project"), p.revision);
+  assert.equal(r.ok, false);
+});
+
+test("erasing a production takes its scenes and timeline with it", async () => {
+  const p = await aProject();
+  await putScenes(p.id, BRAND, [{ order: 0, objective: "a", description: "", narration: "", visualPrompt: "", targetSeconds: 3, estimatedAcu: 0, assetIds: [] }]);
+  const put = await putTimeline(p.id, BRAND, aTimeline(p.id), p.revision + 1);
+  assert.equal(put.ok, true, put.ok ? "" : put.error);
+  const del = await deleteProject(p.id, BRAND);
+  assert.equal(del.ok, true);
+  assert.equal(await getProject(p.id, BRAND), null);
+  assert.equal((await listScenes(p.id, BRAND)).length, 0);
+  assert.equal(await getTimeline(p.id, BRAND), null);
+});
+
+test("a corrupt stored row returns null rather than a half-built object", () => {
+  assert.equal(projectFromStored(null), null);
+  assert.equal(projectFromStored({ id: "x" }), null);
+  assert.equal(projectFromStored({ id: "x", brandId: "b", state: "NOPE", mode: "marketing_video" }), null);
+  assert.equal(sceneFromStored({ id: "s" }), null);
+});
+
+test("a stored row missing its premium flag reads as NOT authorised", () => {
+  const p = projectFromStored({ id: "x", brandId: "b", state: "DRAFT", mode: "marketing_video" });
+  assert.equal(p.premiumAuthorised, false, "a corrupt row must never read as permission to spend");
+  assert.equal(p.budget.authorisedAcu, 0);
+});
+
+// ===========================================================================
+// MONEY
+// ===========================================================================
+
+test("every price in the catalogue is derived and positive", () => {
+  const c = priceCatalogue();
+  assert.ok(c.acu.image > 0);
+  assert.ok(c.acu.llmCall > 0);
+  assert.ok(c.acu.renderPerProcessingMinute > 0);
+  assert.ok(c.acu.premiumVideoPerSecond.veo > 0);
+  assert.equal(typeof c.takenAt, "string");
+});
+
+test("a reused asset costs nothing and is counted as a saving", () => {
+  const made = estimateScene({ sceneId: "s", seconds: 4, method: "CAMERA_MOTION", newImages: 1, reusedImages: 0, narrationChars: 0 });
+  const reused = estimateScene({ sceneId: "s", seconds: 4, method: "CAMERA_MOTION", newImages: 0, reusedImages: 1, narrationChars: 0 });
+  assert.ok(reused.totalAcu < made.totalAcu);
+  assert.ok(reused.savedAcu > 0);
+  assert.equal(reused.imagesAcu, 0);
+});
+
+test("a zero-premium production reports a zero premium share, not a nominal one", () => {
+  const e = estimateProduction({
+    scenes: Array.from({ length: 5 }, (_, i) => ({ sceneId: `s${i}`, seconds: 6, method: "CAMERA_MOTION", newImages: 1, reusedImages: 0, narrationChars: 200 })),
+  });
+  assert.equal(e.premiumSeconds, 0);
+  assert.equal(e.premiumShare, 0);
+  assert.ok(e.acuPerFinishedMinute > 0);
+  assert.ok(e.explanation.some((l) => /No premium generative video/.test(l)));
+});
+
+test("a reservation cannot exceed the authorisation, and nothing is charged when it is refused", async () => {
+  const p = await aProject();
+  await authorise(p.id, BRAND, 100);
+  const a = await reserve(p.id, BRAND, 60);
+  assert.equal(a.ok, true);
+  const b = await reserve(p.id, BRAND, 60);
+  assert.equal(b.ok, false);
+  assert.equal(b.code, "insufficient_budget");
+  assert.equal(b.shortfall, 20);
+  const after = await getProject(p.id, BRAND);
+  assert.equal(after.budget.actualAcu, 0, "a refused reservation charges nothing");
+  assert.equal(after.budget.reservedAcu, 60, "and does not disturb the one that succeeded");
+});
+
+test("two reservations in flight cannot together exceed the budget", async () => {
+  const p = await aProject();
+  await authorise(p.id, BRAND, 100);
+  // Fired without awaiting in between — the in-memory store is single-ticked,
+  // which is exactly the guarantee the Firestore path gets from a transaction.
+  const [a, b, c] = await Promise.all([
+    reserve(p.id, BRAND, 40), reserve(p.id, BRAND, 40), reserve(p.id, BRAND, 40),
+  ]);
+  const okCount = [a, b, c].filter((r) => r.ok).length;
+  assert.equal(okCount, 2, "two fit in 100 ACUs, the third does not");
+  const after = await getProject(p.id, BRAND);
+  assert.ok(after.budget.reservedAcu <= 100);
+});
+
+test("spending less than was reserved gives the difference back", async () => {
+  const p = await aProject();
+  await authorise(p.id, BRAND, 200);
+  await reserve(p.id, BRAND, 80);
+  await settle(p.id, BRAND, 80, 30, 12);
+  const after = await getProject(p.id, BRAND);
+  assert.equal(after.budget.reservedAcu, 0);
+  assert.equal(after.budget.actualAcu, 30);
+  assert.equal(after.budget.savedByReuseAcu, 12);
+  assert.equal(remaining(after.budget), 170);
+});
+
+test("a pass that reached no provider is released, not charged", async () => {
+  const p = await aProject();
+  await authorise(p.id, BRAND, 200);
+  await reserve(p.id, BRAND, 50);
+  await release(p.id, BRAND, 50);
+  const after = await getProject(p.id, BRAND);
+  assert.equal(committed(after.budget), 0);
+});
+
+test("an authorisation cannot be lowered below what is already committed", async () => {
+  const p = await aProject();
+  await authorise(p.id, BRAND, 200);
+  await reserve(p.id, BRAND, 150);
+  const r = await authorise(p.id, BRAND, 50);
+  assert.equal(r.ok, false);
+  assert.ok(/already committed/.test(r.error));
+});
+
+test("with nothing authorised, nothing may be spent", async () => {
+  const p = await aProject();
+  const r = await reserve(p.id, BRAND, 1);
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "not_authorised");
+});
+
+test("an estimate beyond the authorisation reports the shortfall rather than proceeding", async () => {
+  const p = await aProject();
+  await authorise(p.id, BRAND, 10);
+  const est = estimateProduction({ scenes: [{ sceneId: "s", seconds: 10, method: "CAMERA_MOTION", newImages: 1, reusedImages: 0, narrationChars: 500 }] });
+  const fresh = await getProject(p.id, BRAND);
+  const fit = fitsAuthorisation(est, fresh.budget);
+  assert.equal(fit.fits, false);
+  assert.ok(fit.shortfall > 0);
+  assert.ok(/Nothing has been charged/.test(fit.message));
+});
+
+// ===========================================================================
+// THE QUALITY GATE
+// ===========================================================================
+
+test("the duration tolerance is DERIVED from AAC framing, not chosen", () => {
+  // 1024 samples at 48 kHz = 21.333 ms per segment, plus one video frame.
+  const t3 = durationTolerance({ segments: 3, fps: 30, sampleRate: 48000 });
+  const expected = 3 * (AAC_FRAME_SAMPLES / 48000) + 1 / 30;
+  assert.ok(Math.abs(t3 - expected) < 1e-9, `${t3} vs ${expected}`);
+  // More segments means more accumulated padding, so more tolerance.
+  assert.ok(durationTolerance({ segments: 8, fps: 30 }) > t3);
+});
+
+test("the real measured drifts pass, and a missing scene does not", () => {
+  // These are the numbers three real 3.5s scenes actually produced on this
+  // machine: 10.560s through the filter path and 10.521s through stream copy
+  // against a nominal 10.500s. The tolerance has to admit both.
+  const base = { bytes: 200_000, width: 1920, height: 1080, fps: 30, videoCodec: "h264", pixelFormat: "yuv420p", hasVideo: true, hasAudio: true, audioCodec: "aac", sampleRate: 48000, channels: 2 };
+  const expect = { durationSec: 10.5, width: 1920, height: 1080, fps: 30, segments: 3 };
+  for (const d of [10.560, 10.521, 10.533]) {
+    assert.equal(runQc({ probe: { ...base, durationSec: d }, expect }).pass, true, `${d}s should pass`);
+  }
+  // One 3.5s scene missing is three and a half SECONDS, not milliseconds.
+  const short = runQc({ probe: { ...base, durationSec: 10.521 }, expect: { ...expect, durationSec: 14, segments: 4 } });
+  assert.equal(short.pass, false);
+  assert.ok(short.findings.some((f) => f.check === "duration" && f.severity === "fail"));
+});
+
+test("a silent video fails, and the report says why", () => {
+  const r = runQc({
+    probe: { durationSec: 10, bytes: 200_000, width: 1920, height: 1080, fps: 30, videoCodec: "h264", pixelFormat: "yuv420p", hasVideo: true, hasAudio: false, audioCodec: "", sampleRate: 0, channels: 0 },
+    expect: { durationSec: 10, width: 1920, height: 1080, fps: 30, segments: 1 },
+  });
+  assert.equal(r.pass, false);
+  assert.ok(r.findings.some((f) => f.check === "audio_stream"));
+});
+
+test("a mostly-black video fails", () => {
+  const r = runQc({
+    probe: { durationSec: 10, bytes: 200_000, width: 1920, height: 1080, fps: 30, videoCodec: "h264", pixelFormat: "yuv420p", hasVideo: true, hasAudio: true, audioCodec: "aac", sampleRate: 48000, channels: 2 },
+    expect: { durationSec: 10, width: 1920, height: 1080, fps: 30, segments: 1 },
+    blackSeconds: 9.6,
+  });
+  assert.equal(r.pass, false);
+  assert.ok(r.findings.some((f) => f.check === "black_frames"));
+});
+
+// THIS TEST EXISTS BECAUSE THE BEHAVIOUR WAS WRONG. An unmeasured true peak was
+// substituted with 0 on the way into the gate, which came out as a confident
+// warning about a reading nobody took.
+test("an unmeasured loudness is never reported as a measurement", () => {
+  const probe = { durationSec: 10, bytes: 200_000, width: 1920, height: 1080, fps: 30, videoCodec: "h264", pixelFormat: "yuv420p", hasVideo: true, hasAudio: true, audioCodec: "aac", sampleRate: 48000, channels: 2 };
+  const expect = { durationSec: 10, width: 1920, height: 1080, fps: 30, segments: 1 };
+  const r = runQc({ probe, expect, loudness: { lufs: null, truePeakDb: null } });
+  assert.ok(!r.findings.some((f) => f.check === "true_peak"));
+  assert.ok(!r.findings.some((f) => f.check === "loudness"));
+  assert.equal(r.measured.truePeakDb, null);
+});
+
+test("a measured loudness IS reported", () => {
+  const probe = { durationSec: 10, bytes: 200_000, width: 1920, height: 1080, fps: 30, videoCodec: "h264", pixelFormat: "yuv420p", hasVideo: true, hasAudio: true, audioCodec: "aac", sampleRate: 48000, channels: 2 };
+  const r = runQc({
+    probe, expect: { durationSec: 10, width: 1920, height: 1080, fps: 30, segments: 1 },
+    loudness: { lufs: -36.9, truePeakDb: -34.7 },
+  });
+  assert.ok(r.findings.some((f) => f.check === "loudness" && f.severity === "warn"));
+  assert.equal(r.pass, true, "too quiet is a note, not a failure — the file still plays");
+});
+
+// THIS TEST EXISTS BECAUSE THE BEHAVIOUR WAS WRONG. The parser looked for the
+// word "blackdetect" to decide whether the filter had run — but the filter
+// prints its name ONLY when it finds black, so a clean video returned "could not
+// tell" every single time.
+test("the black parser tells 'none found' apart from 'could not tell'", () => {
+  assert.equal(parseBlackSeconds("[blackdetect @ 0x1] black_start:0 black_end:3.96 black_duration:3.96"), 3.96);
+  // A completed pass with no black: that is a real zero.
+  assert.equal(parseBlackSeconds("frame=  316 fps=0.0 q=-0.0 Lsize=N/A time=00:00:10.50 bitrate=N/A"), 0);
+  // Nothing that says the pass finished: unknown, and it must say so.
+  assert.equal(parseBlackSeconds("ffmpeg version 6.1.1"), null);
+  assert.equal(parseBlackSeconds(""), null);
+});
+
+// ===========================================================================
+// THE COMPOSER
+// ===========================================================================
+
+test("no caller value is ever interpolated into a shell", () => {
+  const { args } = sceneArgs({
+    imagePath: "/tmp/a b; rm -rf /.png", outputPath: "/tmp/out.mp4",
+    width: 1280, height: 720, fps: 30, seconds: 2, move: "zoom_in", fit: "cover",
+  });
+  // The hostile path is ONE argument, intact and unescaped — which is exactly
+  // right, because execFile never gives it to a shell.
+  assert.ok(args.includes("/tmp/a b; rm -rf /.png"));
+  assert.ok(!args.some((a) => typeof a !== "string"));
+});
+
+test("a background colour that is not a colour cannot reach the filtergraph", () => {
+  const { args } = sceneArgs({
+    imagePath: "/tmp/a.png", outputPath: "/tmp/o.mp4", width: 640, height: 360, fps: 30,
+    seconds: 2, move: "hold", fit: "contain", background: "red;drawtext=text='x'",
+  });
+  const graph = args[args.indexOf("-filter_complex") + 1];
+  assert.ok(!/drawtext/.test(graph), "an injected filter must not survive");
+});
+
+test("a sub-two-frame scene degrades to a hold rather than dividing by zero", () => {
+  const r = sceneArgs({ imagePath: "/a.png", outputPath: "/o.mp4", width: 640, height: 360, fps: 30, seconds: 0.01, move: "zoom_in", fit: "cover" });
+  assert.ok(r.frames >= 1);
+  const graph = r.args[r.args.indexOf("-filter_complex") + 1];
+  assert.ok(!/NaN|Infinity/.test(graph));
+});
+
+test("every declared camera move produces a graph, and only declared ones are accepted", () => {
+  for (const m of ["hold", "zoom_in", "zoom_out", "pan_left", "pan_right", "tilt_up", "tilt_down", "dolly_in", "dolly_out", "ken_burns", "shake", "cinematic_crop"]) {
+    assert.equal(isCameraMove(m), true, m);
+    const { args } = sceneArgs({ imagePath: "/a.png", outputPath: "/o.mp4", width: 640, height: 360, fps: 30, seconds: 2, move: m, fit: "cover" });
+    assert.ok(args.includes("-filter_complex"));
+  }
+  assert.equal(isCameraMove("rm -rf"), false);
+  assert.equal(isCameraMove(undefined), false);
+});
+
+test("a scene is as long as its audio, with room for the last word", () => {
+  // 0.25s before, 0.45s after — so a cut never clips the final syllable.
+  assert.ok(Math.abs(sceneSecondsFromAudio(1.0) - 1.70) < 1e-9);
+  assert.ok(Math.abs(sceneSecondsFromAudio(2.5) - 3.20) < 1e-9);
+  // And a scene is never shorter than the floor, however short the audio.
+  assert.ok(sceneSecondsFromAudio(0.1) >= 1.5);
+  // Estimated length rises with the word count.
+  assert.ok(estimateSceneSeconds("one two three four five") < estimateSceneSeconds("one two three four five six seven eight nine ten eleven twelve"));
+});
+
+test("segments are only joined fast when they really do match", () => {
+  const a = { durationSec: 3, bytes: 1, width: 1920, height: 1080, fps: 30, videoCodec: "h264", pixelFormat: "yuv420p", hasVideo: true, hasAudio: true, audioCodec: "aac", sampleRate: 48000, channels: 2 };
+  assert.equal(segmentsMatch([a, { ...a }]).ok, true);
+  const mismatched = segmentsMatch([a, { ...a, width: 1280, height: 720 }]);
+  assert.equal(mismatched.ok, false);
+  assert.ok(mismatched.reasons.length > 0, "and says what differs, rather than returning a bare false");
+});
+
+test("a quote in a filename cannot break out of the concat list", () => {
+  const list = concatListFile(["/tmp/it's here.mp4"]);
+  assert.ok(/'\\''/.test(list) || !/^file '\/tmp\/it's here\.mp4'$/m.test(list), "the quote is escaped");
+});
+
+// ===========================================================================
+// THE SCENE FRAME
+// ===========================================================================
+
+test("a scene frame is EXACTLY the size asked for, at every aspect", async () => {
+  for (const a of ["16:9", "9:16", "1:1", "4:5", "21:9"]) {
+    const f = frameSize(a, "720p");
+    const fr = await renderSceneFrame({ width: f.width, height: f.height, palette: { primary: "#1d4ed8" }, seed: 1 });
+    assert.equal(fr.width, f.width, a);
+    assert.equal(fr.height, f.height, a);
+  }
+});
+
+test("the same scene renders the same picture every time", async () => {
+  const one = await renderSceneFrame({ width: 320, height: 180, palette: { primary: "#1d4ed8" }, seed: 99 });
+  const two = await renderSceneFrame({ width: 320, height: 180, palette: { primary: "#1d4ed8" }, seed: 99 });
+  assert.ok(one.png.equals(two.png), "a re-render must not silently change an approved cut");
+  const other = await renderSceneFrame({ width: 320, height: 180, palette: { primary: "#1d4ed8" }, seed: 100 });
+  assert.ok(!one.png.equals(other.png), "and different scenes must not all look the same");
+});
+
+test("a hostile colour cannot reach the SVG", () => {
+  const svg = sceneBackgroundSvg({
+    width: 320, height: 180, seed: 1,
+    palette: { primary: '"/><script>alert(1)</script>', secondary: "#aabbcc" },
+  });
+  assert.ok(!/script/i.test(svg), "an unvalidated colour must never become markup");
+  assert.ok(/#[0-9a-f]{6}/.test(svg));
+});
+
+test("the composition varies with the seed but is always a declared one", () => {
+  const seen = new Set();
+  for (let i = 0; i < 40; i++) seen.add(compositionForSeed(i));
+  assert.ok(seen.size > 1, "forty scenes must not be forty copies of one slide");
+  for (const c of seen) {
+    assert.ok(["wide", "close", "horizon", "vignette", "radial", "diagonal", "layered", "spotlight"].includes(c), c);
+  }
+});

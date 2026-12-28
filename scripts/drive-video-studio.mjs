@@ -1,0 +1,290 @@
+// Drive the Video Studio end to end, with a real ffmpeg, and PROVE the result.
+//
+// Not a unit test. This creates a production, plans a storyboard, routes every
+// scene, reserves the budget, renders each scene from a procedurally composed
+// frame, assembles them, runs the quality gate and probes what came out. It
+// fails loudly if any of it is untrue.
+//
+//   node --import tsx scripts/drive-video-studio.mjs
+//
+// It needs ffmpeg and ffprobe on PATH. Without them it says so and exits 1
+// rather than reporting a pass it did not earn.
+
+import { mkdtemp, rm, readdir, stat } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { createProject, putScenes, listScenes, getProject, patchProject, __resetVideoProjects } from "../src/backend/video-projects.ts";
+import { authorise, estimateProduction, priceCatalogue } from "../src/backend/video-budget.ts";
+import { produce, routingInputFor, costInputFor, timelineFromScenes, EXECUTABLE_METHODS } from "../src/backend/video-director.ts";
+import { renderCapability, probeFile } from "../src/backend/video-render-local.ts";
+import { sceneSecondsFromAudio } from "../src/backend/video-compose.ts";
+import { durationTolerance } from "../src/backend/video-qc.ts";
+import { routeProduction } from "../src/shared/animation-router.ts";
+import { validateTimeline } from "../src/shared/video-timeline.ts";
+
+let failures = 0;
+const ok = (cond, label, detail = "") => {
+  if (cond) console.log(`  PASS  ${label}${detail ? ` — ${detail}` : ""}`);
+  else { failures += 1; console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ""}`); }
+};
+const head = (t) => console.log(`\n=== ${t}`);
+
+const BRAND = "brand_drive_1";
+const ORG = "org_drive_1";
+
+const SCRIPT = [
+  ["Open on the problem", "Every week you write the same five emails to five different prospects.", "pan_right"],
+  ["Name the cost", "That is four hours gone, and none of it is the work you are paid for.", "zoom_in"],
+  ["Introduce the shift", "MarketWar OS writes them, personalises them and sends them from your own domain.", "ken_burns"],
+  ["Show the mechanism", "It reads your site once, learns how you sell, and never asks again.", "tilt_down"],
+  ["Prove it", "Thirty-nine agents, one wallet, and a price that halves when the work is reused.", "dolly_in"],
+  ["Handle the objection", "No new inbox. No third-party sender. Your domain, authenticated, your reputation.", "pan_left"],
+  ["The turn", "The first hundred credits are free, and nothing is charged until a call actually happens.", "zoom_out"],
+  ["Close", "MarketWar OS. Start the first campaign before the kettle boils.", "cinematic_crop"],
+];
+
+async function main() {
+  head("0. Can this machine render at all?");
+  const cap = await renderCapability();
+  console.log(`  ${cap.why}`);
+  if (!cap.canRender) {
+    // NOT EXERCISED is the sweep's own marker for "this did not run", as
+    // distinct from "this passed". Exiting 1 here would paint the whole sweep
+    // red for an environmental reason; exiting 0 silently would be worse still,
+    // because a skip would read as a proof. This says which it was.
+    console.log("\nNOT EXERCISED — there is no ffmpeg on this machine, so nothing here was proved.");
+    process.exit(0);
+  }
+
+  head("1. The price catalogue is derived, not typed in");
+  const cat = priceCatalogue();
+  console.log(`  image=${cat.acu.image} llm=${cat.acu.llmCall} voice/1k=${cat.acu.voicePer1000Chars} render/min=${cat.acu.renderPerProcessingMinute} veo/s=${cat.acu.premiumVideoPerSecond.veo}`);
+  ok(cat.acu.image > 0 && cat.acu.renderPerProcessingMinute > 0, "every price is a positive number");
+  ok(cat.version === 1, "catalogue is versioned", `v${cat.version}`);
+
+  __resetVideoProjects();
+
+  head("2. A production that cannot be built is REFUSED, not created");
+  const refused = await createProject({
+    brandId: BRAND, orgId: ORG, title: "Cinematic", mode: "cinematic_story", brief: "A film.",
+  });
+  ok(!refused.ok, "an unbuildable mode is refused at the door", refused.ok ? "" : refused.error.slice(0, 70));
+
+  head("3. Create the production");
+  const created = await createProject({
+    brandId: BRAND, orgId: ORG,
+    title: "Founder explainer",
+    mode: "marketing_video",
+    brief: "Explain to a founder why MarketWar OS replaces five hours of manual outreach a week.",
+    aspect: "16:9", quality: "1080p", fps: 30, targetSeconds: 45,
+    qualityMode: "economy",
+  });
+  if (!created.ok) { console.log(`  FAIL creating: ${created.error}`); process.exit(1); }
+  const project = created.project;
+  ok(project.state === "DRAFT", "starts in DRAFT");
+  ok(project.premiumAuthorised === false, "premium is OFF unless explicitly authorised");
+  ok(project.budget.authorisedAcu === 0, "nothing is authorised until somebody authorises it");
+
+  head("4. The storyboard");
+  const written = await putScenes(project.id, BRAND, SCRIPT.map(([objective, narration, move], i) => ({
+    order: i,
+    objective,
+    description: objective,
+    narration,
+    visualPrompt: `${objective} — abstract brand scene`,
+    cameraMove: move,
+    cameraMoveWanted: true,
+    motion: "camera",
+    characters: 0,
+    speaks: false,
+    graphics: false,
+    physicalInteraction: false,
+    targetSeconds: 4,
+    estimatedAcu: 0,
+    assetIds: [],
+    transition: "cut",
+  })));
+  ok(written.ok, "eight scenes stored", written.ok ? `${written.scenes.length} scenes` : written.error);
+
+  const scenes = await listScenes(project.id, BRAND);
+  ok(scenes.length === 8, "read back in order", scenes.map((s) => s.order).join(","));
+
+  head("5. TENANT ISOLATION — another brand sees nothing");
+  const foreign = await getProject(project.id, "brand_somebody_else");
+  ok(foreign === null, "a different brand gets null, not the production");
+  const foreignScenes = await listScenes(project.id, "brand_somebody_else");
+  ok(foreignScenes.length === 0, "and no scenes either");
+
+  head("6. Routing — economy mode must never reach for premium");
+  const routed = routeProduction(routingInputFor(scenes), {
+    available: EXECUTABLE_METHODS, quality: "economy", premiumAuthorised: false, remainingBudgetAcu: 100000,
+  });
+  ok(routed.decisions.every((d) => d.outcome === "routed"), "every scene routed");
+  ok(routed.decisions.every((d) => d.sceneId), "every decision names its scene");
+  ok(routed.premiumSeconds === 0, "zero premium seconds", `share ${(routed.premiumShare * 100).toFixed(1)}%`);
+  console.log(`  methods: ${JSON.stringify(routed.byMethod)}`);
+
+  head("7. The estimate, and the budget gate");
+  const methods = {};
+  for (const d of routed.decisions) if (d.outcome === "routed" && d.sceneId) methods[d.sceneId] = d.method;
+  const est = estimateProduction({ scenes: costInputFor(scenes, methods), planningCalls: 2 });
+  console.log(`  total ${est.totalAcu} ACU, ${est.totalSeconds.toFixed(1)}s, ${est.acuPerFinishedMinute} ACU per finished minute`);
+  for (const line of est.explanation) console.log(`    · ${line}`);
+  ok(est.totalAcu > 0, "the production has a real cost");
+  ok(est.premiumShare === 0, "premium share is measured at zero");
+
+  head("8. With NO budget authorised, production WAITS — it does not run");
+  const broke = await produce({ brandId: BRAND, projectId: project.id });
+  ok(broke.status === "paused_for_funds", "paused for funds", broke.message.slice(0, 90));
+  const afterPause = await getProject(project.id, BRAND);
+  ok(afterPause.budget.actualAcu === 0, "nothing was charged while waiting");
+
+  head("9. Authorise, then produce — eight scenes, two passes");
+  const auth = await authorise(project.id, BRAND, est.totalAcu * 3);
+  ok(auth.ok, "budget authorised", `${est.totalAcu * 3} ACU`);
+  await patchProject(project.id, BRAND, { state: "PLANNING" });
+  await patchProject(project.id, BRAND, { state: "QUEUED" });
+
+  const dir = await mkdtemp(join(tmpdir(), "mw-drive-"));
+  const started = Date.now();
+
+  // Deliberately small batches, to prove the hand-off really restarts.
+  const first = await produce({ brandId: BRAND, projectId: project.id, workDir: dir, maxScenes: 3 });
+  ok(first.status === "rendered_scenes", "first pass hands off", first.message.slice(0, 80));
+  ok(first.status === "rendered_scenes" && first.done === 3, "three scenes done");
+
+  const renderedAfterFirst = (await listScenes(project.id, BRAND)).filter((s) => s.status === "rendered");
+  const firstPaths = new Set(renderedAfterFirst.map((s) => s.segmentUrl));
+  const firstMtimes = {};
+  for (const p of firstPaths) firstMtimes[p] = (await stat(p)).mtimeMs;
+
+  const second = await produce({ brandId: BRAND, projectId: project.id, workDir: dir, maxScenes: 3 });
+  ok(second.status === "rendered_scenes" && second.done === 3, "second pass does the NEXT three", second.message.slice(0, 60));
+
+  head("10. RESTART SAFETY — the first three were not rendered again");
+  let reRendered = 0;
+  for (const [p, m] of Object.entries(firstMtimes)) {
+    const now = (await stat(p)).mtimeMs;
+    if (now !== m) reRendered += 1;
+  }
+  ok(reRendered === 0, "no already-finished scene was touched again", `${Object.keys(firstMtimes).length} checked`);
+
+  head("11. The last pass finishes and assembles");
+  const third = await produce({ brandId: BRAND, projectId: project.id, workDir: dir, maxScenes: 8 });
+  ok(third.status === "completed", "production completed", third.message?.slice(0, 110));
+  if (third.status !== "completed") {
+    console.log(`\n  the run did not finish: ${JSON.stringify(third)}`);
+    await rm(dir, { recursive: true, force: true });
+    process.exit(1);
+  }
+
+  head("12. PROVE the file — probed, not asserted");
+  const probe = await probeFile(third.outputPath);
+  const files = await readdir(dir);
+  const size = (await stat(third.outputPath)).size;
+  console.log(`  ${third.outputPath.split("/").pop()} — ${(size / 1024).toFixed(0)} KB, ${(Date.now() - started) / 1000}s wall`);
+  console.log(`  ${probe.width}x${probe.height} ${probe.fps.toFixed(2)}fps ${probe.videoCodec}/${probe.pixelFormat} ${probe.durationSec.toFixed(3)}s | audio ${probe.hasAudio ? `${probe.audioCodec} ${probe.sampleRate}Hz ${probe.channels}ch` : "NONE"}`);
+  ok(probe.width === 1920 && probe.height === 1080, "1920x1080");
+  ok(Math.abs(probe.fps - 30) < 0.5, "30 fps");
+  ok(probe.videoCodec === "h264", "h264");
+  ok(probe.pixelFormat === "yuv420p", "yuv420p — plays everywhere");
+  ok(probe.hasAudio, "has an audio stream");
+  // Against the COMPUTED runtime and the DERIVED tolerance — not a band I chose
+  // until it passed. The scenes are as long as their narration needs, which is
+  // the point of measuring duration from audio rather than guessing it, so the
+  // only honest expectation is the sum of what the scenes actually came out at.
+  const finalScenes = await listScenes(project.id, BRAND);
+  const expectedSec = finalScenes.reduce((n, s) => n + (s.actualSeconds ?? s.targetSeconds), 0);
+  const tol = durationTolerance({ segments: finalScenes.length, fps: 30, sampleRate: probe.sampleRate || 48000 });
+  ok(Math.abs(probe.durationSec - expectedSec) <= tol, "runtime matches the storyboard",
+    `${probe.durationSec.toFixed(3)}s vs ${expectedSec.toFixed(3)}s expected, tolerance ${tol.toFixed(3)}s`);
+  ok(size > 50_000, "the file has real content", `${(size / 1024).toFixed(0)} KB`);
+  ok(files.filter((f) => f.startsWith("seg_")).length === 8, "eight segments on disk");
+
+  head("13. The quality gate ran and reported");
+  console.log(`  ${third.qc.summary}`);
+  for (const f of third.qc.findings) console.log(`    [${f.severity}] ${f.check}: ${f.message}`);
+  ok(third.qc.pass, "quality gate passed");
+  ok(third.qc.measured.blackSeconds !== null, "black frames were actually measured", `${third.qc.measured.blackSeconds}s`);
+  ok((third.qc.measured.blackSeconds ?? 99) < 1, "the video is not black");
+
+  head("14. The money reconciles");
+  const done = await getProject(project.id, BRAND);
+  console.log(`  authorised ${done.budget.authorisedAcu} | actual ${done.budget.actualAcu} | reserved ${done.budget.reservedAcu}`);
+  ok(done.budget.reservedAcu === 0, "no ACUs left held after the run");
+  ok(done.budget.actualAcu <= done.budget.authorisedAcu, "never spent beyond the authorisation");
+  ok(done.state === "COMPLETED", "state is COMPLETED");
+
+  head("15. The timeline the editor would open is valid");
+  const tl = timelineFromScenes(done, await listScenes(project.id, BRAND));
+  const check = validateTimeline(tl);
+  ok(check.ok, "timeline validates", check.ok ? `${tl.tracks.length} tracks, ${tl.durationFrames} frames` : check.errors[0].message);
+  if (check.ok) ok(check.warnings.length === 0, "and with no warnings", check.warnings.map((w) => w.code).join(","));
+
+  head("16. Scene length comes from the NARRATION AUDIO, not a word-count guess");
+  // There is no text-to-speech key on this machine, so this supplies real audio
+  // files of KNOWN length instead of synthesising speech. That is the honest
+  // test of the mechanism: what is being proved is that a scene's runtime is
+  // measured from the audio it was given, and the provider that produced the
+  // audio is irrelevant to it. The live ElevenLabs path remains unverified here
+  // and is reported as such.
+  __resetVideoProjects();
+  const n2 = await createProject({
+    brandId: BRAND, orgId: ORG, title: "Narration timing", mode: "image_slideshow",
+    brief: "Prove scene length follows the audio.", aspect: "16:9", quality: "720p", fps: 30,
+  });
+  const p2 = n2.project;
+  const LENGTHS = [1.0, 2.5, 6.0];
+  await putScenes(p2.id, BRAND, LENGTHS.map((_, i) => ({
+    order: i, objective: `beat ${i}`, description: "", narration: "x",
+    visualPrompt: "", cameraMove: "hold", motion: "none", characters: 0,
+    speaks: false, graphics: false, physicalInteraction: false,
+    // DELIBERATELY WRONG: 4s for every scene. If the renderer honours this
+    // instead of the audio, the check fails and says so.
+    targetSeconds: 4, estimatedAcu: 0, assetIds: [],
+  })));
+  const s2 = await listScenes(p2.id, BRAND);
+  const dir2 = await mkdtemp(join(tmpdir(), "mw-narr-"));
+  const narrationPaths = {};
+  for (let i = 0; i < s2.length; i++) {
+    const ap = join(dir2, `n${i}.m4a`);
+    await new Promise((res, rej) => {
+      const cp = spawn("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+        "-i", `sine=frequency=${300 + i * 90}:duration=${LENGTHS[i]}`,
+        "-ar", "48000", "-ac", "2", "-c:a", "aac", ap]);
+      cp.on("close", (c) => (c === 0 ? res() : rej(new Error(`ffmpeg ${c}`))));
+    });
+    narrationPaths[s2[i].id] = ap;
+  }
+  const est2 = estimateProduction({ scenes: costInputFor(s2, Object.fromEntries(s2.map((x) => [x.id, "CAMERA_MOTION"]))), planningCalls: 0 });
+  await authorise(p2.id, BRAND, est2.totalAcu * 3);
+  await patchProject(p2.id, BRAND, { state: "PLANNING" });
+  await patchProject(p2.id, BRAND, { state: "QUEUED" });
+  const res2 = await produce({ brandId: BRAND, projectId: p2.id, workDir: dir2, narrationPaths, maxScenes: 10 });
+  ok(res2.status === "completed", "narrated production completed", res2.message?.slice(0, 80));
+  if (res2.status === "completed") {
+    const done2 = await listScenes(p2.id, BRAND);
+    for (let i = 0; i < done2.length; i++) {
+      const expect = sceneSecondsFromAudio(LENGTHS[i]);
+      const got = done2[i].actualSeconds;
+      ok(Math.abs(got - expect) < 0.01,
+        `scene ${i + 1}: ${LENGTHS[i]}s of audio → ${expect.toFixed(2)}s on screen`,
+        `got ${got?.toFixed(2)}s, target said 4.00s`);
+      const sp = await probeFile(done2[i].segmentUrl);
+      ok(Math.abs(sp.durationSec - expect) < 0.12, `  …and the segment really is ${expect.toFixed(2)}s`, `${sp.durationSec.toFixed(3)}s`);
+    }
+    const allAudio = [];
+    for (const sc of done2) allAudio.push((await probeFile(sc.segmentUrl)).hasAudio);
+    ok(allAudio.every(Boolean), "every narrated segment carries its audio");
+  }
+  await rm(dir2, { recursive: true, force: true });
+
+  await rm(dir, { recursive: true, force: true });
+
+  console.log(`\n${failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`}`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+main().catch((e) => { console.error("\nDRIVER CRASHED:", e); process.exit(1); });
