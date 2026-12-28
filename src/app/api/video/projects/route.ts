@@ -14,6 +14,7 @@ import { renderCapability } from "@/backend/video-render-local";
 import { resolveBrandAccess } from "@/backend/brand-access";
 import { rateLimit, clientKey } from "@/backend/guard";
 import { voiceConfigured } from "@/backend/voice";
+import { enqueueStudioProduction } from "@/backend/video-jobs";
 import { ACTION_COST_ACU } from "@/backend/wallet";
 
 // THE VIDEO STUDIO — the customer-facing contract.
@@ -70,7 +71,15 @@ export async function POST(req: NextRequest) {
   if (action === "capability") {
     const cap = await renderCapability();
     return NextResponse.json({
+      // UNCHANGED MEANING: "can this node run ffmpeg itself". Other callers read
+      // it and it keeps saying exactly what it always said.
       canRender: cap.canRender,
+      // WHERE a production would be finished — local, worker, or nowhere. The
+      // page needs the three-way answer, because "no ffmpeg here" and "no way to
+      // finish this video" are different facts and only one of them is a dead
+      // end for the customer.
+      renderVia: cap.via,
+      canProduce: cap.canRender || cap.via === "worker",
       why: cap.why,
       modes: PRODUCTION_MODES.map((m) => ({ mode: m, available: modeBuildable(m), phase: modePhase(m) })),
       buildableModes: BUILDABLE_MODES,
@@ -233,6 +242,37 @@ export async function POST(req: NextRequest) {
     case "produce": {
       const p = await getProject(s("projectId"), brandId);
       if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+
+      // CAN THIS NODE RENDER AT ALL? If not, but a worker is connected, the
+      // production is QUEUED rather than refused — the customer's answer is
+      // "it is being made", not "it is impossible". This is the whole point of
+      // renderCapability's third answer: a web deployment has no ffmpeg and
+      // never will, and saying so as a failure described the wrong thing.
+      const cap = await renderCapability();
+      if (!cap.canRender) {
+        if (cap.via === "worker") {
+          const queued = await enqueueStudioProduction({ brandId, projectId: p.id });
+          if (!queued.ok) return NextResponse.json({ error: queued.error }, { status: 409 });
+          return NextResponse.json({
+            status: "queued",
+            jobId: queued.job?.id,
+            // An ALREADY-queued production is not an error and not a second job.
+            // Two workers rendering one production would both bill it.
+            existing: Boolean(queued.existing),
+            message: queued.existing
+              ? "This production is already in the render queue — the same job, not a second one. Nothing extra has been charged."
+              : "Queued for the render worker. Nothing has been charged yet: each scene is billed as it renders, never beyond the ceiling you authorised.",
+            budget: budgetReport(p),
+          }, { status: 202 });
+        }
+        return NextResponse.json({
+          status: "blocked",
+          reason: "no_renderer",
+          message: cap.why,
+          budget: budgetReport(p),
+        }, { status: 409 });
+      }
+
       const out = await produce({
         brandId, projectId: p.id, maxScenes: n("maxScenes"),
         // NARRATION IS ON for a real customer request, and the caller is carried

@@ -24,7 +24,7 @@ if (typeof window !== "undefined") {
 import { adminDb, adminConfigured } from "@/backend/firebase-admin";
 import { spendAcus, creditAcus, type Spender } from "@/backend/wallet";
 import { walletIdForBrand } from "@/backend/brand-access";
-import { buildRecipe, RecipeError, hostedApiUnsupportedReason } from "@/backend/ffmpeg-recipes";
+import { buildRecipe, RecipeError, hostedApiUnsupportedReason, type VideoJobKind as RecipeKind } from "@/backend/ffmpeg-recipes";
 import { ffmpegCloudConfigured, submitPass, getTranscode, getDownloadUrl, outputStillFetchable } from "@/backend/ffmpeg-cloud";
 import { uploadPublicMedia } from "@/backend/storage";
 import { requiredAcus } from "@/backend/subscription";
@@ -37,7 +37,15 @@ export type VideoJobKind =
   | "brand"           // intro/outro/watermark
   | "broll"           // composite B-roll over the base
   | "bg_remove"       // background removal / green screen
-  | "upscale";        // resolution upscale
+  | "upscale"         // resolution upscale
+  // A WHOLE VIDEO STUDIO PRODUCTION — many scenes plus an assembly, not one
+  // pass over one source. It rides this queue because the queue is already
+  // crash-safe, atomic and leased, and building a second one would be a second
+  // source of truth for the same concept. It is unlike every kind above in
+  // three ways, each of which is handled explicitly rather than by a default:
+  // it has no source video, it has no FFmpeg recipe (the director builds its
+  // own filtergraphs per scene), and IT IS NOT CHARGED HERE.
+  | "studio_production";
 
 export type VideoJobStatus = "queued" | "running" | "done" | "failed";
 
@@ -67,6 +75,11 @@ const RENDER_MINUTES: Record<VideoJobKind, number> = {
   broll: 2.5,         // two decoded sources composited
   bg_remove: 3,       // chroma-key + VP9, which is slow
   upscale: 5,         // slow preset, crf 18, larger frames — the heaviest
+  // Not priced by this table. A production's cost depends on its scenes, its
+  // length and its quality, and `video-budget.ts` already computes it per scene
+  // and bills it as each one renders. A number here would be a second price for
+  // the same work.
+  studio_production: 0,
 };
 
 function priceRender(kind: VideoJobKind): number {
@@ -103,6 +116,13 @@ export const JOB_COST_ACU: Record<VideoJobKind, number> = {
   broll: priceRender("broll"),
   bg_remove: priceRender("bg_remove"),
   upscale: priceRender("upscale"),
+  // ZERO, AND DELIBERATELY SO. The Video Studio prices a production scene by
+  // scene through `estimateProduction`, reserves against the project's own
+  // authorisation, and settles what each scene actually spent as it renders.
+  // Charging again at enqueue would bill the customer twice for one video —
+  // once by the studio's cost controller and once by this queue. The job is a
+  // CARRIER for work that is already paid for, not a purchase of its own.
+  studio_production: 0,
 };
 
 // Exposed so the margin floor can be verified against the real numbers rather
@@ -115,7 +135,25 @@ export const RENDER_PROVIDER_COST_GBP: Record<VideoJobKind, number> = {
   broll: RENDER_COST_PER_MIN_GBP * RENDER_MINUTES.broll,
   bg_remove: RENDER_COST_PER_MIN_GBP * RENDER_MINUTES.bg_remove,
   upscale: RENDER_COST_PER_MIN_GBP * RENDER_MINUTES.upscale,
+  // A production's machine cost is per scene, per second and per QUALITY —
+  // `RENDER_CPU_FACTOR` in video-budget.ts, measured. One number here would be
+  // the flat-factor mistake that priced 4K twenty-five times under cost.
+  studio_production: 0,
 };
+
+/**
+ * Does this kind have an FFmpeg recipe?
+ *
+ * `ffmpeg-recipes.ts` owns a NARROWER kind union, and that is correct rather
+ * than an oversight: a studio production has no single source and no single
+ * pass, because the director builds a filtergraph per scene and then assembles
+ * them. Making this a type guard rather than a comment means the compiler finds
+ * every place that assumed otherwise — which it did, in four files, the moment
+ * the kind was added.
+ */
+export function isRecipeKind(kind: VideoJobKind): kind is RecipeKind {
+  return kind !== "studio_production";
+}
 
 export type VideoJob = {
   id: string;
@@ -132,6 +170,12 @@ export type VideoJob = {
   claimedAt?: string | null;
   finishedAt?: string | null;
   progress?: number;              // 0-100, worker-reported
+  /**
+   * Why a queued job is waiting rather than being worked on — a balance, not a
+   * fault. Deliberately NOT `error`: telling a customer their production failed
+   * when it is waiting for a top-up is a false statement about their video.
+   */
+  waitingFor?: string;
   // Which executor owns this job. "worker" waits for a container to claim it;
   // "cloud" was already submitted to the hosted API and is polled instead.
   provider?: "worker" | "cloud";
@@ -164,6 +208,15 @@ export async function enqueueVideoJob(input: {
   spender?: Spender | null;
 }): Promise<{ ok: boolean; job?: VideoJob; error?: string; balanceAcu?: number }> {
   const cost = JOB_COST_ACU[input.kind];
+  // THE STUDIO HAS ITS OWN DOOR, and it must not come through this one. This
+  // function charges at enqueue; a production is already paid for scene by
+  // scene by the studio's cost controller, so letting it through here would
+  // bill the same video twice. Refused rather than special-cased, because a
+  // money path with a branch that skips the charge is a money path one edit
+  // away from skipping it for everything.
+  if (!isRecipeKind(input.kind)) {
+    return { ok: false, error: "A studio production is enqueued with enqueueStudioProduction, which does not charge — its cost is settled per scene as it renders." };
+  }
   if (!input.sourceUrl) return { ok: false, error: "A source video is required." };
 
   // Build the recipe BEFORE taking any money. A job with missing or malformed
@@ -236,6 +289,112 @@ export async function enqueueVideoJob(input: {
   return { ok: true, job, balanceAcu: debit.balanceAcu };
 }
 
+/**
+ * Put a whole Video Studio production on the worker queue.
+ *
+ * SEPARATE FROM `enqueueVideoJob` ON PURPOSE, and the purpose is money. That
+ * function charges before it queues, which is right for a one-pass render bought
+ * on its own. A production is NOT bought here: `video-budget.ts` has already
+ * priced it per scene, the customer has already authorised a ceiling, and each
+ * scene settles what it actually spent as it renders. A branch inside the paid
+ * path that skipped the charge would be one edit away from skipping it for
+ * everything, so the door is its own.
+ *
+ * What it shares is everything that matters: the same collection, the same job
+ * shape, the same transactional claim, the same twenty-minute stale lease, the
+ * same `complete` and `fail`. One queue, one source of truth.
+ *
+ * Idempotent per production: queueing the same project twice while the first is
+ * still queued or running returns the EXISTING job rather than a second one.
+ * Two workers rendering one production would both bill it.
+ */
+export async function enqueueStudioProduction(input: {
+  brandId: string;
+  projectId: string;
+}): Promise<{ ok: boolean; job?: VideoJob; error?: string; existing?: boolean }> {
+  const brandId = String(input.brandId || "").trim();
+  const projectId = String(input.projectId || "").trim();
+  if (!brandId || !projectId) return { ok: false, error: "A brand and a production are required." };
+
+  if (!workerConfigured()) {
+    return { ok: false, error: canRenderKind("studio_production").reason };
+  }
+
+  const open = await findOpenStudioJob(brandId, projectId);
+  if (open) return { ok: true, job: open, existing: true };
+
+  const job: VideoJob = {
+    id: newId(), brandId, kind: "studio_production", status: "queued",
+    // No source video: the production IS the input, and it lives in Firestore.
+    sourceUrl: "", params: { projectId }, outputUrls: [],
+    chargedAcu: 0, attempts: 0, createdAt: nowIso(), claimedAt: null, finishedAt: null, progress: 0,
+    provider: "worker",
+  };
+
+  if (useDb()) await adminDb!.collection(COLLECTION).doc(job.id).set(job);
+  else mem.set(job.id, job);
+  return { ok: true, job };
+}
+
+/** A queued or running job for this production, if one is already waiting. */
+async function findOpenStudioJob(brandId: string, projectId: string): Promise<VideoJob | null> {
+  const isOpen = (j: VideoJob) =>
+    j.kind === "studio_production" && j.brandId === brandId &&
+    j.params?.projectId === projectId && (j.status === "queued" || j.status === "running");
+
+  if (!useDb()) {
+    for (const j of mem.values()) if (isOpen(j)) return j;
+    return null;
+  }
+  const snap = await adminDb!.collection(COLLECTION)
+    .where("brandId", "==", brandId)
+    .where("kind", "==", "studio_production")
+    .where("status", "in", ["queued", "running"])
+    .limit(20).get();
+  for (const d of snap.docs) {
+    const j = jobFromStored(d.data());
+    if (j && j.params?.projectId === projectId) return j;
+  }
+  return null;
+}
+
+/**
+ * When did a worker last take a job, and how much is waiting?
+ *
+ * The health endpoint reads this to answer "is a worker actually connected",
+ * which is a different question from "is the secret set". A capability is
+ * proved by work done, never by configuration present.
+ */
+export async function workerActivity(): Promise<{
+  configured: boolean;
+  lastClaimAt: string | null;
+  lastCompletedAt: string | null;
+  queued: number;
+  running: number;
+  oldestQueuedAt: string | null;
+}> {
+  const configured = workerConfigured();
+  const all: VideoJob[] = [];
+  if (!useDb()) {
+    all.push(...mem.values());
+  } else {
+    const snap = await adminDb!.collection(COLLECTION).orderBy("createdAt", "desc").limit(200).get();
+    for (const d of snap.docs) { const j = jobFromStored(d.data()); if (j) all.push(j); }
+  }
+  const claims = all.map((j) => j.claimedAt || "").filter(Boolean).sort();
+  const dones = all.filter((j) => j.status === "done").map((j) => j.finishedAt || "").filter(Boolean).sort();
+  const queued = all.filter((j) => j.status === "queued");
+  const oldest = queued.map((j) => j.createdAt).sort()[0] || null;
+  return {
+    configured,
+    lastClaimAt: claims.length ? claims[claims.length - 1] : null,
+    lastCompletedAt: dones.length ? dones[dones.length - 1] : null,
+    queued: queued.length,
+    running: all.filter((j) => j.status === "running").length,
+    oldestQueuedAt: oldest,
+  };
+}
+
 function workerConfigured(): boolean {
   return Boolean((process.env.VIDEO_WORKER_SECRET || "").trim());
 }
@@ -263,6 +422,24 @@ export function renderingAvailable(): { ok: boolean; via: ("cloud" | "worker")[]
 export function canRenderKind(kind: VideoJobKind): { ok: boolean; via: "cloud" | "worker" | null; reason: string } {
   const hosted = ffmpegCloudConfigured();
   const worker = workerConfigured();
+
+  // WORKER OR NOTHING, and asking the hosted API would get the WRONG ANSWER.
+  // `hostedApiUnsupportedReason` decides by building the recipe and inspecting
+  // its passes; a studio production has no recipe, so `buildRecipe` throws, the
+  // pass list is empty, and `[].every(...)` is vacuously TRUE — the hosted API
+  // would be reported as able to do the one thing it certainly cannot. A check
+  // that returns "supported" because it found nothing to object to is this
+  // repository's second defect class, and it would have sent every production
+  // to a service with no filter_complex.
+  if (!isRecipeKind(kind)) {
+    return worker
+      ? { ok: true, via: "worker", reason: "" }
+      : {
+          ok: false, via: null,
+          reason: "Finishing a video needs a render worker. Every camera move is an FFmpeg filter_complex, which the hosted render service cannot run, so FFMPEG_CLOUD_API_KEY does not help here. Deploy infra/render-node and set VIDEO_WORKER_SECRET. Everything before the render — storyboard, routing, pricing and authorisation — works without it and is saved.",
+        };
+  }
+
   const hostedCannot = hostedApiUnsupportedReason(kind);
 
   if (worker) return { ok: true, via: "worker", reason: "" };
@@ -283,6 +460,10 @@ export function canRenderKind(kind: VideoJobKind): { ok: boolean; via: "cloud" |
 // is why cutting 10 clips creates 10 hosted jobs — they run concurrently there.
 async function submitToCloud(job: VideoJob): Promise<{ ok: true; cloudJobIds: string[] } | { ok: false; error: string }> {
   let passes: ReturnType<typeof buildRecipe>;
+  // Unreachable for a studio production — `canRenderKind` sends it to the
+  // worker and `enqueueVideoJob` refuses it outright — but stated rather than
+  // assumed, because "it cannot get here" is how things get here.
+  if (!isRecipeKind(job.kind)) return { ok: false, error: "A studio production cannot be submitted to the hosted renderer: it has no single recipe, and every camera move needs filter_complex." };
   try { passes = buildRecipe(job.kind, job.params); }
   catch (e) { return { ok: false, error: e instanceof RecipeError ? e.message : "Those render settings are not usable." }; }
 
@@ -424,7 +605,23 @@ export function jobFromStored(data: unknown): VideoJob | null {
   };
 }
 
-const KIND_SET = new Set<string>(["trim", "clips", "captions_burn", "brand", "broll", "bg_remove", "upscale"]);
+/**
+ * ONE LIST, so this set can never again disagree with the kind union.
+ *
+ * THE DEFECT THIS REPLACES. `KIND_SET` was a hand-written copy of the kinds,
+ * and `jobFromStored` rejects any document whose kind is not in it. Adding
+ * `studio_production` to the union without adding it here would have made every
+ * studio job READ BACK AS NULL — invisible in Firestore while passing every
+ * test, because the in-memory path never goes through this reader. That is this
+ * repository's first defect class exactly: a value that exists on one side of a
+ * boundary and never crosses it. Exported and derived so the compiler, not a
+ * reviewer's memory, keeps the two in step.
+ */
+export const VIDEO_JOB_KINDS = [
+  "trim", "clips", "captions_burn", "brand", "broll", "bg_remove", "upscale", "studio_production",
+] as const satisfies readonly VideoJobKind[];
+
+const KIND_SET = new Set<string>(VIDEO_JOB_KINDS);
 const STATUS_SET = new Set<string>(["queued", "running", "done", "failed"]);
 
 /** Newest first, and it cannot throw on a document with no timestamp. */
@@ -534,6 +731,40 @@ export async function completeVideoJob(id: string, outputUrls: string[]): Promis
 
 // Fail a job. When no retry remains the customer is REFUNDED — they must never
 // pay for a render that did not produce a file.
+/**
+ * Put a job back on the queue WITHOUT counting the attempt.
+ *
+ * THE EFFORT LAW, implemented rather than quoted: "a pass that cannot be paid
+ * for does not run and the job WAITS — nothing charged, no attempt counted, a
+ * top-up continues it."
+ *
+ * `failVideoJob` is the wrong door for this. It re-queues too, but it records an
+ * error and keeps the attempt that `claimNextJob` added, so three top-up waits
+ * would exhaust MAX_ATTEMPTS and give up on a production whose only problem was
+ * a balance — the customer's video abandoned for a reason that was never a
+ * failure. This gives the attempt back, because the claim did no work.
+ *
+ * Not for errors. A render that threw still goes to `failVideoJob`, or a broken
+ * worker would retry forever and this would be the bug that let it.
+ */
+export async function waitVideoJob(id: string, reason: string): Promise<{ ok: boolean; attempts: number }> {
+  const job = await getVideoJob(id);
+  if (!job) return { ok: false, attempts: 0 };
+  const patch = {
+    status: "queued" as const,
+    claimedAt: null,
+    // The attempt is HANDED BACK. Never below zero, and never above where it
+    // was: a claim that waited is a claim that did not happen.
+    attempts: Math.max(0, job.attempts - 1),
+    // Not `error`: this is not one, and a customer reading the field should not
+    // be told their production failed when it is waiting for them.
+    waitingFor: reason,
+  };
+  if (useDb()) await adminDb!.collection(COLLECTION).doc(id).set(patch, { merge: true });
+  else mem.set(id, { ...job, ...patch });
+  return { ok: true, attempts: patch.attempts };
+}
+
 export async function failVideoJob(id: string, error: string): Promise<{ refunded: number }> {
   const job = await getVideoJob(id);
   if (!job) return { refunded: 0 };

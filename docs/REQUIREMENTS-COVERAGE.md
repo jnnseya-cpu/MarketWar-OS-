@@ -16132,3 +16132,140 @@ the drain loop, the `studio_production` job kind, the third answer from
 `renderCapability()`, and the health endpoint's `worker` section, whose blocker
 clears only when a worker has actually COMPLETED a job and never when the secret
 is merely set.
+
+---
+
+## §209 — The render host, BUILT — and the five defects building it exposed
+
+**Requirement:** the owner's instruction to fix everything on the render host
+plan, and to build, fix and test it.
+
+✅ All five planned steps are built. The plan (§208) is annotated as such.
+
+### What shipped
+
+| Piece | Where |
+|---|---|
+| The container: Dockerfile, README, SETUP-CHECKLIST, docker-compose, .env.example | `infra/render-node/` |
+| The drain loop, as a real process | `infra/render-node/worker.mjs` |
+| The `studio_production` job kind | `src/backend/video-jobs.ts` |
+| Its own enqueue door, idempotent per production | `enqueueStudioProduction` |
+| Waiting for ACUs without burning an attempt | `waitVideoJob` + the `wait` action |
+| The three-way capability answer | `renderCapability().via` |
+| The worker section of the preflight | `/api/health/video-studio` |
+| 25 checks against a stand-in platform with real ffmpeg | `scripts/drive-render-node.mjs` |
+| 12 tests, four of them mutation-proven | `tests/video-studio.test.mjs` |
+
+The worker ships the application rather than a standalone script, so a studio
+production is rendered by the SAME restartable `produce()` the test suite
+exercises. One definition of what a scene render is; the cost is that the image
+needs the same Firebase service account the web app uses, which `README.md`
+states rather than buries.
+
+### ✅ The five defects, each found by building rather than by reading
+
+**1. `KIND_SET` would have made every studio job invisible in production.**
+`jobFromStored` rejects any document whose kind is not in a hand-written set.
+Adding `studio_production` to the type union without adding it to that set would
+have made every studio job read back as **null from Firestore while passing
+every test**, because the in-memory path never goes through that reader. This
+repository's first defect class exactly — a value that exists on one side of a
+boundary and never crosses it. Fixed by deriving the set from an exported
+`VIDEO_JOB_KINDS` list with `satisfies readonly VideoJobKind[]`, so the compiler
+keeps the two in step instead of a reviewer's memory.
+
+**2. The `wait` handler was unreachable.** The worker-action allow-list is
+`["claim", "progress", "complete", "fail"]`. A `wait` would have fallen through
+to the CUSTOMER actions, which demand a brandId and a signed-in session — so a
+production short of ACUs would have sat claimed until the stale lease expired.
+The same boundary defect as (1), in the same change, twice in one afternoon.
+
+**3. `canRenderKind` would have reported the hosted API as able to run a studio
+production.** `hostedApiUnsupportedReason` decides by building the recipe and
+inspecting its passes. A production has no recipe, so `buildRecipe` throws, the
+pass list is empty, and `[].every(...)` is **vacuously true** — the service that
+certainly cannot run `filter_complex` would have been reported as able to run the
+one thing made entirely of it. A check that returns "supported" because it found
+nothing to object to is this repository's second defect class. Fixed by
+answering worker-or-nothing before the question is asked.
+
+**4. A queued production was painted RED.** The studio page's status tone mapped
+`completed`, `rendered_scenes` and `paused_for_funds`, and fell through to
+`"bad"` for everything else — so a video successfully handed to the render
+worker was shown to the customer as a failure. A false statement about their
+video, of exactly the kind that screen exists to avoid.
+
+**5. My own driver passed on two checks that proved nothing.** The first run
+reported ALL CHECKS PASSED. It was wrong twice: the recipe job's source URL
+contained the literal string `PORT`, never substituted, so the fetch failed and
+**ffmpeg never ran** — and the check "ffmpeg did not reject the server's
+arguments" passed because there was no ffmpeg to reject them. The no-bucket
+section failed on an empty URL instead, and "the failure names a real, actionable
+cause" passed on the message `Failed to parse URL from `. Both fixed by filling
+the queue after the port is known, asserting on POSITIVE evidence (a progress
+report, which the worker only sends after a pass finishes) and requiring the
+failure to name `FIREBASE_STORAGE_BUCKET`. Third defect class: my own
+instruments wrong in the direction of reporting success.
+
+### ✅ The money rules, stated and tested
+
+- **A studio production is charged ZERO at the queue.** It is priced per scene by
+  `video-budget.ts`, against a ceiling the customer authorises, and settles what
+  each scene actually spent. Charging at both doors would bill one video twice.
+  The paid `enqueueVideoJob` **refuses** the kind outright rather than branching
+  around its own charge, because a money path with a branch that skips the charge
+  is one edit from skipping it for everything.
+- Three pre-existing tests — "every job kind has a price and none is free", "no
+  render is free", and the 100% margin floor — correctly fired on that zero. They
+  were not loosened: each now carries the exemption **with its reason**, and a new
+  test proves the production is still paid for, by the module that knows its
+  length, method and quality. An exemption without that second half would be the
+  hole.
+- **The effort law is implemented, not quoted.** `waitVideoJob` hands the attempt
+  back, because `claimNextJob` spends one on every claim and three top-up waits
+  would otherwise exhaust `MAX_ATTEMPTS` and abandon a production for a reason
+  that was never a failure. It records `waitingFor`, never `error`: telling a
+  customer their video failed when it is waiting for them is a false statement
+  about their video.
+
+### ✅ A correction to §208's own recommendation
+
+§208 recommended Cloud Run "scaled to zero so an idle studio costs nothing".
+**That was wrong.** A pull-based worker claims work from a queue; with no
+instance running, nothing claims it, so the work sits there — which is precisely
+the job the worker was supposed to be doing. A scale-to-zero *service* and a
+queue-draining worker cannot both be true. The honest shape is a Cloud Run
+**Job** on a schedule: `WORKER_EXIT_WHEN_IDLE=1` drains the queue and exits,
+which really does cost nothing while idle, at the price of up to one scheduling
+interval of latency. Both §208 and the README now say so.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 12 structural gates | ALL PASS (run twice) |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:render-node` | **ALL CHECKS PASSED** — 25 checks, real ffmpeg, real process |
+| `npm run drive:video-studio` | ALL CHECKS PASSED |
+| `tests/video-studio.test.mjs` | 85 pass, 0 fail |
+| Four mutations of the money and boundary rules | **all four bite** |
+| Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |
+| `check:lock` | PASS — 1,536 items |
+
+### 📦 What remains unverified, said plainly
+
+**The upload itself.** There is no Firebase service account in the build
+container, so `uploadPublicMedia` returns null and no finished file can be
+stored here. The driver pins the worker's behaviour in exactly that case —
+render, then fail the job naming `FIREBASE_STORAGE_BUCKET` — because a worker
+that reported success anyway would be the dangerous outcome. **The store-and-
+report-back step is unverified until it runs where a bucket exists**, which is
+step 4 of `infra/render-node/SETUP-CHECKLIST.md`.
+
+### Owner action
+
+Four steps, in `infra/render-node/SETUP-CHECKLIST.md`. The last one is the only
+one that proves anything: produce one short video and check that
+`worker.provenByCompletedWork` turns true. Everything before it proves
+configuration.

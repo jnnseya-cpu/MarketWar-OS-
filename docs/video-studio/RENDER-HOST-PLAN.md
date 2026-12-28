@@ -31,8 +31,11 @@ speaks is live in `/api/video/jobs`:
 | Charge on enqueue, refund on failure | **Built** | `spendAcus` / `creditAcus` |
 | Upload the finished file to Storage | **Built** | `storage.ts` → `uploadPublicMedia` |
 | Infrastructure-as-a-directory precedent | **Built** | `infra/sending-node/` |
-| **The worker container itself** | **MISSING** | — |
-| **Studio work expressed as jobs this queue can carry** | **MISSING** | — |
+| The worker container itself | **Built** | `infra/render-node/` |
+| Studio work expressed as jobs this queue can carry | **Built** | `enqueueStudioProduction` + `studio_production` |
+| Waiting for ACUs without burning an attempt | **Built** | `waitVideoJob` + the `wait` action |
+| The three-way capability answer | **Built** | `renderCapability().via` |
+| The health endpoint's worker section | **Built** | `/api/health/video-studio` |
 
 So this is not "build a render host". It is **build the container that drains a
 queue that already exists, and teach the studio to put work on it.**
@@ -86,10 +89,23 @@ Firestore queue  ◄──────────┘      POST {action:"progres
                                    POST {action:"complete", outputUrls}
 ```
 
-**Pick Cloud Run.** Not because the others cannot do it — Fly and Railway both
-can — but because the platform is already Firebase-backed, so Cloud Run shares
-the project, the service account and the Storage bucket with no new identity to
-manage, and it scales to zero so an idle studio costs nothing.
+**Pick Cloud Run — as a JOB, not a service.** The platform is already
+Firebase-backed, so Cloud Run shares the project, the service account and the
+Storage bucket with no new identity to manage.
+
+> **CORRECTION, found while building this.** The first version of this plan said
+> "a service that scales to zero so an idle studio costs nothing". **Those two
+> things contradict each other.** A pull-based worker claims work from a queue;
+> with no instance running, nothing claims it, so the work sits there — which is
+> precisely the job the worker was supposed to be doing. A scale-to-zero service
+> and a queue-draining worker cannot both be true.
+>
+> The honest shape is a **Cloud Run Job on a schedule**: it starts, drains
+> everything waiting, and exits. That really does cost nothing while idle. The
+> price is up to one scheduling interval of latency before a production starts,
+> which against a render that takes minutes is not worth paying to avoid. The
+> worker ships with `WORKER_EXIT_WHEN_IDLE` so one image serves both shapes, and
+> `infra/render-node/README.md` states the trade.
 
 | | Cloud Run | Fly.io | Railway |
 |---|---|---|---|
@@ -165,22 +181,25 @@ wrong cost basis there is wrong in every direction at once.
 
 ---
 
-## 5. The work, in order
+## 5. The work, in order — **ALL FIVE STEPS ARE NOW BUILT**
 
-Each step leaves the platform working. None is a big-bang.
+Each step left the platform working. None was a big-bang. What follows is what
+was planned; everything in it exists, is driven by `npm run drive:render-node`,
+and is covered by tests. Four defects found while building are recorded in
+`docs/REQUIREMENTS-COVERAGE.md` §209.
 
-**Step 1 — `infra/render-node/`, mirroring `infra/sending-node/`.**
+**Step 1 — ✅ `infra/render-node/`, mirroring `infra/sending-node/`.**
 A Dockerfile on a small Node base with ffmpeg installed, a `README.md`, a
 `SETUP-CHECKLIST.md`, and a `docker-compose.yml` for running it locally. Nothing
 clever: the existing sending node is the template and it is a good one.
 
-**Step 2 — the drain loop (~150 lines).**
+**Step 2 — ✅ the drain loop.**
 Claim, render, report progress, upload, complete; on any throw, `fail` so the
 existing refund path runs. It already has a server to talk to, a secret to
 authenticate with, and a protocol to speak. The one genuinely new decision is
 *how it gets the scene definitions* — see Step 3.
 
-**Step 3 — teach the studio to enqueue, which is the only real design work.**
+**Step 3 — ✅ teach the studio to enqueue, which was the only real design work.**
 `RenderPass` is single-input; a production is many scenes plus an assembly.
 Two options, and the second is better:
 
@@ -191,21 +210,21 @@ Two options, and the second is better:
   `"studio_production"` whose payload is just `{ projectId, brandId }`. The
   worker calls `produce()` — the same function, unchanged, which is already
   restartable and already renders in passes — and reports progress per scene.
-  **Recommended.** The director's existing pass/hand-off design means a long
-  production works without any new orchestration, and `maxScenes` becomes a
-  worker-side tuning knob rather than a protocol concern.
+  **Chosen and built.** The director's existing pass/hand-off design means a long
+  production works without any new orchestration, and `WORKER_MAX_PASSES` became
+  a worker-side tuning knob rather than a protocol concern.
 
 Option B means the worker needs the backend modules, so the image ships the app
 rather than a standalone script. That is a feature: one codebase, one set of
 tests, and `produce()` cannot drift from what the tests exercise.
 
-**Step 4 — the studio page stops saying "cannot render here".**
+**Step 4 — ✅ the studio page stops saying "cannot render here".**
 `renderCapability()` gains a third answer between *yes* and *no*: **"not here,
 but a worker is connected"**, shown when `VIDEO_WORKER_SECRET` is set and a
 worker has claimed a job recently. The Produce button then enqueues and the page
 polls, exactly as the existing Render Farm does.
 
-**Step 5 — prove it, then delete the blocker.**
+**Step 5 — ✅ prove it, then delete the blocker.**
 `GET /api/health/video-studio` (built in §207) gains a `worker` section: last
 claim time, jobs in queue, oldest queued age. The `blockers` array loses its
 ffmpeg entry only when a worker has actually completed a job — **not** when the

@@ -40,6 +40,10 @@ import { authedFetch } from "@/frontend/api-client";
 // ---------------------------------------------------------------- the shapes
 type Capability = {
   canRender: boolean;
+  /** Where a production would actually be finished. */
+  renderVia?: "local" | "worker" | "none";
+  /** Whether pressing Produce leads anywhere — locally OR on a worker. */
+  canProduce?: boolean;
   why: string;
   modes: { mode: string; available: boolean; phase: string }[];
   executableMethods: string[];
@@ -222,6 +226,10 @@ export default function VideoStudioPage() {
   const produce = () => guard("produce", async () => {
     if (!active) return;
     const d = await call("produce", { projectId: active.id, maxScenes: 8 });
+    // A 202 with status "queued" is what a worker deployment returns: the
+    // production is on the render queue, not finished and not failed. The page
+    // has to be able to say that, or a customer whose video is being made is
+    // shown nothing and assumes it broke.
     setRun(d as unknown as ProduceResult);
     await openProject(active.id);
   });
@@ -240,7 +248,12 @@ export default function VideoStudioPage() {
     );
   }
 
-  const canProduce = Boolean(cap?.canRender);
+  // THE THREE-WAY ANSWER, not the two-way one. A serverless web node has no
+  // ffmpeg and never will; with a render worker connected the production still
+  // finishes, just not here. Reading `canRender` alone told a customer their
+  // video was impossible when it was merely elsewhere.
+  const canProduce = Boolean(cap?.canProduce ?? cap?.canRender);
+  const rendersOnWorker = cap?.renderVia === "worker";
   const buildable = cap?.modes.filter((m) => m.available) ?? [];
   const planned = cap?.modes.filter((m) => !m.available) ?? [];
 
@@ -274,7 +287,13 @@ export default function VideoStudioPage() {
           <div className="flex flex-wrap items-start gap-3">
             {canProduce ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" /> : <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />}
             <div className="min-w-0">
-              <p className="text-xs font-semibold text-white">{canProduce ? "This deployment can render video." : "This deployment cannot render video here."}</p>
+              <p className="text-xs font-semibold text-white">
+                {rendersOnWorker
+                  ? "Productions are finished on your render worker."
+                  : canProduce
+                    ? "This deployment can render video."
+                    : "This deployment cannot render video here."}
+              </p>
               <p className="mt-1 text-[11px] text-slate-400">{cap.why}</p>
               <p className={`mt-1.5 text-[11px] ${cap.narration.available ? "text-emerald-300/80" : "text-amber-300/80"}`}>
                 {cap.narration.why}
@@ -525,7 +544,17 @@ export default function VideoStudioPage() {
                 {run && (
                   <div className="mt-4 rounded-lg border border-white/[0.06] p-3">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Pill tone={run.status === "completed" ? "good" : run.status === "rendered_scenes" ? "info" : run.status === "paused_for_funds" ? "warn" : "bad"}>
+                      {/* A QUEUED PRODUCTION IS NOT A FAILURE. This mapping fell
+                          through to "bad" for any status it did not name, so a
+                          video successfully handed to the render worker was shown
+                          to the customer in red — a false statement about their
+                          video, of exactly the kind this screen exists to avoid. */}
+                      <Pill tone={
+                        run.status === "completed" ? "good"
+                          : run.status === "rendered_scenes" || run.status === "queued" ? "info"
+                          : run.status === "paused_for_funds" ? "warn"
+                          : "bad"
+                      }>
                         {run.status.replace(/_/g, " ")}
                       </Pill>
                       {typeof run.seconds === "number" && <span className="text-[11px] text-slate-400">{run.seconds.toFixed(2)}s of video</span>}

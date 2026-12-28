@@ -96,7 +96,23 @@ let cached: { ffmpeg: boolean; ffprobe: boolean; version: string } | null = null
  * because a capability probe that runs per scene is 40 extra spawns on a
  * 40-scene production.
  */
-export async function renderCapability(): Promise<{ canRender: boolean; ffmpeg: boolean; ffprobe: boolean; version: string; why: string }> {
+export async function renderCapability(): Promise<{
+  canRender: boolean;
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  version: string;
+  why: string;
+  /**
+   * Where a production would actually be finished.
+   *
+   * THREE ANSWERS, NOT TWO, because "yes" and "no" could not describe the
+   * deployment this platform actually runs on. A serverless web node has no
+   * ffmpeg and never will, but with a render worker connected the production
+   * still finishes — just not here. Collapsing that into `canRender: false`
+   * told a customer their video was impossible when it was merely elsewhere.
+   */
+  via: "local" | "worker" | "none";
+}> {
   if (!cached) {
     const v = await run(FFMPEG, ["-version"], 10_000);
     const p = await run(FFPROBE, ["-version"], 10_000);
@@ -107,9 +123,24 @@ export async function renderCapability(): Promise<{ canRender: boolean; ffmpeg: 
     };
   }
   const canRender = cached.ffmpeg && cached.ffprobe;
+  // Read per call, never captured: a worker can be connected after this module
+  // was first imported, and a capability answer that cannot change is a
+  // capability answer that will be wrong.
+  const workerConnected = Boolean((process.env.VIDEO_WORKER_SECRET || "").trim());
+
+  if (!canRender && workerConnected) {
+    return {
+      canRender: false,
+      ...cached,
+      via: "worker",
+      why: "There is no ffmpeg on this node, but a render worker is configured — productions are queued and finished there. Everything else happens here.",
+    };
+  }
+
   return {
     canRender,
     ...cached,
+    via: canRender ? "local" : "none",
     why: canRender
       ? `${cached.version} is available on this node.`
       : !cached.ffmpeg && !cached.ffprobe

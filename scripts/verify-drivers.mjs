@@ -49,6 +49,13 @@ const RUN = [
   // how every hole in this repository got in. Where there is no ffmpeg it
   // prints NOT EXERCISED and the sweep reports it as a skip, not a pass.
   "video-studio",
+  // The render node as a REAL PROCESS against a stand-in platform, with real
+  // ffmpeg (~25s): the source fetched, a pass completed, the secret refused
+  // when wrong, the right failure when there is nowhere to store the result,
+  // and the exit when the queue is empty. In the fast list for the same reason
+  // as video-studio — it is the only thing that proves the container that
+  // finishes a customer's video actually runs.
+  "render-node",
 ];
 
 /** Hermetic but too slow for every run. Named, not hidden. */
