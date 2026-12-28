@@ -74,7 +74,7 @@ const PILLARS = [
     icon: Crosshair,
     color: SERIES[2],
     title: "AI Marketing Engine",
-    desc: "Generate ads, landing pages, emails, social campaigns, images and brand content that convert — plus vertical clips cut straight out of your long videos, captioned and branded in the browser. A generated ad stays editable: the headline is a string you can retype and every placement is a fresh layout rather than a crop, so fixing a typo costs nothing instead of a whole new generation.",
+    desc: "Generate ads, landing pages, emails, social campaigns, images and brand content that convert — plus vertical clips cut straight out of your long videos, captioned and branded in the browser. A generated ad stays editable: the headline is a string you can retype and every placement is a fresh layout rather than a crop, so fixing a typo costs nothing instead of a whole new generation. Narrated videos are built scene by scene from a storyboard you can edit one scene of, and each scene is cut to the length of its actual narration rather than a guess from the word count — which is the timing mistake that makes most AI video sound a beat off.",
     cta: "Create Campaigns",
     href: "/signup",
   },

@@ -26254,6 +26254,13 @@ test("the lane audit: every route, both directions", async () => {
     "GET /api/health/ai", "GET /api/health/apollo", "GET /api/health/auth", "GET /api/health/email",
     "GET /api/health/google", "GET /api/health/live", "GET /api/health/serper",
     "GET /api/health/smtp", "GET /api/health/storage", "GET /api/health/stripe",
+    // /api/health/video-studio is open for its VERDICT only — whether this
+    // deployment can render and narrate, which is configuration state and no
+    // value. Its `?probe=voice` makes a real provider call and is therefore the
+    // one thing in this directory that costs money, so that branch demands a
+    // platform-admin session or the scheduler bearer and is rate-limited. An
+    // endpoint a stranger could refresh to bill the owner is a tap left running.
+    "GET /api/health/video-studio",
     // /api/health/store is in the open LANE like its siblings — that is what this
     // list records — but unlike them it does not redact for a signed-out caller,
     // it refuses. It reports whether this deployment is being refused for quota

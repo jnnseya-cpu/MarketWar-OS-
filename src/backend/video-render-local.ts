@@ -113,7 +113,14 @@ export async function renderCapability(): Promise<{ canRender: boolean; ffmpeg: 
     why: canRender
       ? `${cached.version} is available on this node.`
       : !cached.ffmpeg && !cached.ffprobe
-        ? "Neither ffmpeg nor ffprobe is on this node, so video cannot be rendered here. Rendering runs on the worker container (infra: worker/), not on the web deployment."
+        // NAME THE PATH THAT EXISTS. This sentence used to point at "the worker
+        // container (infra: worker/)" — a directory that was never built. A
+        // remedy naming something that does not exist is worse than no remedy:
+        // it sends somebody looking for a thing they will not find, and it reads
+        // as though the capability is one deployment away when it is not. The
+        // real hosted render path on this platform is `ffmpeg-cloud.ts`, gated
+        // on FFMPEG_CLOUD_API_KEY, which is what the render queue already uses.
+        ? "Neither ffmpeg nor ffprobe is on this node, so nothing can be rendered here. A serverless web deployment has no ffmpeg binary and a short invocation ceiling, so this is expected rather than broken: set FFMPEG_CLOUD_API_KEY to render through the hosted pipeline the render queue already uses, or run the studio where ffmpeg is installed. Everything up to the render — storyboard, routing, pricing and authorisation — works here and is saved."
         : cached.ffmpeg
           ? "ffmpeg is present but ffprobe is not, so a render could not be verified — and an unverified render is not a finished video."
           : "ffprobe is present but ffmpeg is not, so nothing can be rendered.",

@@ -904,6 +904,69 @@ Certificates describe a process that existed on the day of the audit. What you a
   },
   // ───────────────────────────────────────────── THE PRICE OF THE WORK ──
   {
+    slug: "why-your-marketing-video-takes-a-week",
+    engineId: "video-projects",
+    title: "Why does a 60-second marketing video take a week?",
+    description:
+      "Where the week actually goes when you make a short marketing video, which parts a machine can do, and the one timing mistake that makes AI video look cheap.",
+    category: "Content and creative",
+    keywords: ["ai video generator", "marketing video production time", "how long to make a marketing video", "ai video scenes", "automated video editing"],
+    proof:
+      "Scene length is MEASURED from the narration audio, never guessed from the word count. On a real three-scene run, narration of 1.0s, 2.5s and 6.0s produced 1.70s, 3.20s and 6.70s on screen — against a storyboard that said 4.00s for all three. Each scene is priced and shown to you before anything is authorised, a long film is finished by continuing rather than by one long wait (nothing already rendered is ever rendered twice), and re-running the same script costs nothing: on a measured second run the voice provider was called zero times for zero credits, because the same sentence in the same voice is the same audio.",
+    limit:
+      "The scene backdrop is composed brand artwork — colour, depth and camera movement — not photoreal footage of real people or places. If your video needs a specific product on a specific shelf, that is a camera and not a prompt. Finishing a video also needs the platform to be running somewhere with FFmpeg installed; everything before the render — storyboard, routing, pricing, authorisation — works anywhere and is saved.",
+    requiresCapability: "video_render",
+    related: ["what-does-an-ai-action-cost", "resize-an-ad-for-every-placement", "why-your-ad-text-is-unreadable"],
+    faq: [
+      { q: "Can I change one scene without rebuilding the whole video?", a: "Yes, and that is the point of storing a production rather than a file. Editing scene seven invalidates scene seven's image, audio and segment, and leaves the other scenes exactly as they were — so a late change costs one scene, not a whole re-render." },
+      { q: "What does it cost to run the same script twice?", a: "Close to nothing for the narration. Audio is cached against the exact sentence, voice, model and speed, so a re-run of an unchanged script makes no provider calls at all. Change the voice and it is new audio, because it genuinely is." },
+      { q: "What if my script is too long for the voice provider?", a: "It is split at sentence boundaries and the pieces are rejoined. It is never truncated — a cut-off narration is not a cheaper video, it is a broken one." },
+      { q: "Does it pick the expensive option by default?", a: "No. Every scene is routed to the cheapest method that can actually deliver what the scene asks for, and anything billed per second of generated footage needs explicit authorisation first. With nothing authorised, the production waits rather than spending." },
+    ],
+    body: `Ask anybody who has made a 60-second marketing video where the week went, and almost none of it is the part you imagine. The filming is an afternoon. The week is the scripting, the re-scripting, the voiceover re-record because scene four ran long, and the conform at the end where somebody nudges every clip because the narration no longer fits the cuts.
+
+That last one is worth naming, because it is also the mistake that makes most AI video look cheap.
+
+## The timing mistake
+
+Almost every automated video tool decides how long a scene should be *before* it knows how long the narration is. It counts the words, divides by an assumed speaking rate, and renders a four-second scene.
+
+Then the voice arrives and it is 6.2 seconds. Now the last word is clipped, or the scene holds in silence for two seconds, and the video has that distinctive not-quite-right rhythm you can spot from across a room.
+
+**The fix is not a better guess. It is to stop guessing.** Here the narration is made first, its real duration is read back from the audio file, and the scene is cut to fit it — plus a short head and tail so the picture does not snap on the first syllable.
+
+In a measured three-scene run, narration of 1.0s, 2.5s and 6.0s produced scenes of 1.70s, 3.20s and 6.70s on screen. The storyboard for that run said 4.00 seconds for all three. The storyboard was wrong, and the audio was right.
+
+## What the machine is actually good at
+
+Not taste. The parts of video production a machine genuinely removes are the mechanical ones:
+
+- **Holding the structure.** A production is a thing you keep — a brief, scenes, a budget, a state — rather than a prompt that produced a file. You can change scene seven.
+- **Not redoing finished work.** A long film is produced in passes. Scenes already rendered are never rendered again, so a 40-scene piece is finished by continuing rather than by one heroic wait that fails at scene 38.
+- **Not buying the same thing twice.** Narration is cached against the exact sentence, voice, model and speed. Re-run an unchanged script and the voice provider is not called at all.
+- **Choosing the cheap method that still works.** Every scene is routed to the least expensive technique that can actually deliver what that scene needs, rather than sending everything to the most expensive generator because it is the most impressive.
+
+## The price, before you agree to it
+
+The thing most AI video tools will not do is tell you what the video costs before making it.
+
+Here, planning a production spends nothing and returns the whole arithmetic: the cost per scene, the total, the cost per finished minute, and which scenes — if any — need something billed per second of generated footage. Those need explicit authorisation. Set no budget and the production simply waits; it does not quietly spend and apologise afterwards.
+
+If you want the general rule behind that, [what an AI action costs](/features/what-does-an-ai-action-cost) explains the unit and what happens when a balance runs out mid-job.
+
+## What it will not do
+
+It will not film your product. The scene backdrop is composed brand artwork — colour, depth, and real camera movement across it — and it is genuinely usable as a backdrop for narration, titles and data. It is not a photograph of your shop, and no amount of prompting makes it one.
+
+So the honest split is this: if your video is *an argument* — a founder explaining a problem, a process walked through, numbers that need to land — this makes it in minutes and it looks composed rather than generated. If your video is *evidence* — this product, in these hands, in this room — you need a camera, and then this is where the result gets cut, captioned and resized.
+
+## The question worth asking a video tool
+
+Not "is it AI". Ask: **how does it decide how long a scene is?**
+
+If the answer is a word count, you will hear it in the first ten seconds of everything it makes.`,
+  },
+  {
     slug: "what-does-an-ai-action-cost",
     engineId: "acu",
     title: "What does an AI marketing action actually cost?",

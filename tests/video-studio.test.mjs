@@ -11,6 +11,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   validateTimeline, frameSize, framesFor, secondsFor, emptyTimeline,
@@ -781,4 +782,116 @@ test("scenes without narration are skipped rather than reported as problems", as
   });
   assert.equal(out.notes.length, 0, "a scene with nothing to say is not a fault");
   assert.equal(out.waitingForFunds, false);
+});
+
+// ---------------------------------------------------------------------------
+// THE DEPLOYMENT PREFLIGHT — "will this work when we test it for real?"
+//
+// The studio was proved on a container with ffmpeg and no provider keys; the
+// live platform is the exact inverse. Neither can answer the question alone, so
+// the deployment is asked directly. These pin the two ways that answer could
+// quietly become a lie.
+// ---------------------------------------------------------------------------
+import { voiceBase } from "../src/backend/voice.ts";
+
+test("a redirected speech endpoint is refused unless it is loopback", () => {
+  const original = process.env.ELEVENLABS_BASE_URL;
+  try {
+    // THE ATTACK THIS BLOCKS: the API key rides in a header on every speech
+    // request, so a plain-http override to any host but loopback would put a
+    // live credential on the wire in clear. A bad value must be REFUSED and the
+    // real provider used — never silently honoured.
+    process.env.ELEVENLABS_BASE_URL = "http://evil.example.com";
+    assert.equal(voiceBase(), "https://api.elevenlabs.io/v1", "a non-loopback http override must not be honoured");
+
+    process.env.ELEVENLABS_BASE_URL = "not a url at all";
+    assert.equal(voiceBase(), "https://api.elevenlabs.io/v1", "an unparseable override falls back to the provider");
+
+    process.env.ELEVENLABS_BASE_URL = "http://127.0.0.1:4455";
+    assert.equal(voiceBase(), "http://127.0.0.1:4455", "loopback is allowed, so the path can be driven");
+
+    process.env.ELEVENLABS_BASE_URL = "https://proxy.example.com/v1/";
+    assert.equal(voiceBase(), "https://proxy.example.com/v1", "https is allowed and the trailing slash is trimmed");
+
+    process.env.ELEVENLABS_BASE_URL = "";
+    assert.equal(voiceBase(), "https://api.elevenlabs.io/v1", "unset means the real provider");
+  } finally {
+    if (original === undefined) delete process.env.ELEVENLABS_BASE_URL;
+    else process.env.ELEVENLABS_BASE_URL = original;
+  }
+});
+
+test("the preflight never claims a key that cannot help would help", async () => {
+  // THE DEFECT THIS PINS. The first version of this endpoint told an owner whose
+  // deployment had no ffmpeg that FFMPEG_CLOUD_API_KEY was set "so the render
+  // queue can render", implying the studio was one wiring job away. It is not:
+  // `hostedApiUnsupportedReason` records that the hosted service cannot run
+  // filter_complex, and EVERY camera move the studio makes is a filter_complex.
+  // A remedy that sends somebody shopping for a key that cannot work is worse
+  // than no remedy.
+  const { hostedApiUnsupportedReason } = await import("../src/backend/ffmpeg-recipes.ts");
+  const reason = hostedApiUnsupportedReason("broll");
+  assert.ok(reason, "compositing must still be reported as unsupported on the hosted API");
+  assert.match(reason, /filter_complex/, "and the reason must name why");
+
+  const src = readFileSync(new URL("../src/app/api/health/video-studio/route.ts", import.meta.url), "utf8");
+  assert.match(src, /does NOT help here/, "the preflight must say the key does not help");
+  assert.match(src, /filter_complex/, "and must name the real cause");
+  assert.ok(
+    !/that is the outstanding Phase 3 item/.test(src),
+    "it must not describe an absent capability at the other end as our own unfinished wiring",
+  );
+});
+
+test("the preflight promises to spend nothing unless it is asked to", () => {
+  const src = readFileSync(new URL("../src/app/api/health/video-studio/route.ts", import.meta.url), "utf8");
+  // A health check the owner refreshes should not bill them for every refresh.
+  // The ONLY call that reaches a provider must sit behind the explicit flag.
+  const probeCall = src.indexOf("await probeVoice(");
+  const gate = src.indexOf("if (wantsVoiceProbe)");
+  assert.ok(gate >= 0 && probeCall > gate, "the provider call must sit inside the probe gate");
+  assert.match(src, /probe=voice/, "and the flag must be documented in the response");
+});
+
+test("the preflight never returns the key, its length, or a prefix of it", () => {
+  const src = readFileSync(new URL("../src/app/api/health/video-studio/route.ts", import.meta.url), "utf8");
+  // `keyPresent` is a boolean and `host` is a host. Neither the key nor the full
+  // base URL (which could carry a path someone treated as a secret) is returned.
+  assert.ok(!/ELEVENLABS_API_KEY\s*\)?\s*\.(slice|substring|length)/.test(src), "no prefix or length of the key");
+  assert.ok(!/base,/.test(src.split("return NextResponse.json(")[1] || ""), "the full base URL must not be returned, only its host");
+});
+
+test("the paid probe fails closed, and `ok` alone is not a gate", () => {
+  const raw = readFileSync(new URL("../src/app/api/health/video-studio/route.ts", import.meta.url), "utf8");
+  // SCAN THE CODE, NOT THE PROSE ABOUT THE CODE. The first version of this test
+  // failed because the source comment EXPLAINING the bug quotes the bug, so a
+  // negative match on the whole file found my own explanation and called it the
+  // defect. That is this repository's second defect class — a check that fails
+  // for a reason unrelated to what it tests — appearing inside the check written
+  // to prevent the first two.
+  const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+  // DEFECT ONE, CAUGHT BY DRIVING THE BUILT SERVER SIGNED OUT. `requireAuth`
+  // returns `{ ok: true, enforced: false }` when Firebase Admin is unconfigured
+  // — the documented behaviour that keeps the zero-config demo working. A gate
+  // that reads `ok` alone is therefore no gate at all on exactly the deployments
+  // most likely to be mid-setup. `/api/health/email` carries a long comment
+  // about having been found open for precisely this reason.
+  assert.match(src, /session\.enforced === true/, "the paid branch must demand ENFORCED identity, not merely ok");
+
+  // DEFECT TWO, SAME DRIVE. `cronAuthorised` returns `{ ok, reason }`, and an
+  // object is always truthy — so `cronAuthorised(req) || …` is `if (true)` and
+  // the whole gate evaporates. An anonymous caller went on spending until the
+  // provider's own request count was read rather than the response believed.
+  assert.match(src, /cronAuthorised\(req\)\.ok/, "cronAuthorised must be read through .ok, never used as a boolean");
+  assert.ok(
+    !/cronAuthorised\(req\)\s*\|\|/.test(src),
+    "using the returned object as a boolean makes the condition always true",
+  );
+
+  // And the verdict itself stays open, like every sibling health route, because
+  // it is configuration state and no value. Gating it would hide the one thing
+  // an operator needs when the studio will not finish a video.
+  assert.ok(src.indexOf("if (wantsVoiceProbe)") > src.indexOf("const blockers"),
+    "the verdict must be computed before and outside the paid gate");
 });
