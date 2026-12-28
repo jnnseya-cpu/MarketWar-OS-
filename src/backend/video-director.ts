@@ -57,6 +57,7 @@ import {
 } from "@/backend/video-compose";
 import { renderTo, probeFile, measureLoudness, measureBlack, renderCapability } from "@/backend/video-render-local";
 import { runQc, type QcReport } from "@/backend/video-qc";
+import type { StudioQuality } from "@/shared/video-timeline";
 import { narrateScenes, type NarrationSettings } from "@/backend/video-narration";
 import type { Spender } from "@/backend/wallet";
 import { renderSceneFrame } from "@/backend/video-scene-image";
@@ -175,9 +176,19 @@ export type RouterInput = {
 };
 
 /** What each scene will cost, from the routing. */
-export function costInputFor(scenes: VideoScene[], methods: Record<string, AnimationMethod>): SceneCostInput[] {
+export function costInputFor(
+  scenes: VideoScene[],
+  methods: Record<string, AnimationMethod>,
+  // THE QUALITY HAS TO CROSS THIS BOUNDARY. CPU cost is four times higher at
+  // 2160p than at 1080p, so an estimate that does not carry the quality prices
+  // every production as if it were the default — and under-charges the
+  // expensive ones by up to four times. Optional only so existing callers keep
+  // compiling; it falls back to the DEFAULT, never to the cheapest.
+  quality?: StudioQuality,
+): SceneCostInput[] {
   return scenes.map((s) => ({
     sceneId: s.id,
+    quality,
     seconds: s.actualSeconds ?? s.targetSeconds,
     method: methods[s.id] || "STILL",
     // A scene that already has its image does not need another one.
@@ -242,7 +253,12 @@ export async function produce(opts: ProduceOptions): Promise<DirectorOutcome> {
     };
   }
 
-  const estimate = estimateProduction({ scenes: costInputFor(scenes, methods), planningCalls: 0, burnCaptions: Boolean(opts.subtitlePath) });
+  const estimate = estimateProduction({
+    scenes: costInputFor(scenes, methods, project.quality),
+    planningCalls: 0,
+    burnCaptions: Boolean(opts.subtitlePath),
+    quality: project.quality,
+  });
   // What each scene actually costs, keyed by scene. Taken from the estimate that
   // was just computed rather than from `scene.estimatedAcu`, which is whatever
   // planning last wrote there and is zero on a storyboard that was imported or

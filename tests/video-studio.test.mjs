@@ -895,3 +895,57 @@ test("the paid probe fails closed, and `ok` alone is not a gate", () => {
   assert.ok(src.indexOf("if (wantsVoiceProbe)") > src.indexOf("const blockers"),
     "the verdict must be computed before and outside the paid gate");
 });
+
+// ---------------------------------------------------------------------------
+// WHAT A RENDER COSTS US — the number that decides whether the studio is a
+// product or a subsidy.
+// ---------------------------------------------------------------------------
+import { RENDER_CPU_FACTOR, renderCpuFactor, processingMinutes, DEFAULT_QUALITY } from "../src/backend/video-budget.ts";
+
+test("the render cost factor is per quality, and rises with the pixels", () => {
+  // MEASURED on the build container (ffmpeg 6.1.1), CPU-seconds per finished
+  // second of 30fps video: 720p 1.13, 1080p 2.04, 1440p 3.49, 2160p 8.83.
+  //
+  // THE DEFECT THIS PINS. The old value was a single 0.35 for every quality,
+  // taken from a WALL-clock observation on a box using ~2.8 cores and then used
+  // as a CPU figure — a value measured one way and spent another. At £0.03 per
+  // processing minute that priced a 1080p minute at ~£0.042 against a ~£0.061
+  // cost, and under-priced 2160p by twenty-five times. A render the customer is
+  // proudest of was the one we lost the most on.
+  const order = ["480p", "720p", "1080p", "1440p", "2160p"];
+  for (let i = 1; i < order.length; i++) {
+    assert.ok(
+      RENDER_CPU_FACTOR[order[i]] > RENDER_CPU_FACTOR[order[i - 1]],
+      `${order[i]} must cost more CPU than ${order[i - 1]} — it has more pixels`,
+    );
+  }
+
+  // Each stored figure must be at or above what was actually measured, because
+  // the price must never be set from the fastest case.
+  const MEASURED = { "720p": 1.13, "1080p": 2.04, "1440p": 3.49, "2160p": 8.83 };
+  for (const [q, cpu] of Object.entries(MEASURED)) {
+    assert.ok(RENDER_CPU_FACTOR[q] >= cpu, `${q} is priced at ${RENDER_CPU_FACTOR[q]} CPU-s/s but measured ${cpu}`);
+    assert.ok(RENDER_CPU_FACTOR[q] < cpu * 1.5, `${q} is priced at ${RENDER_CPU_FACTOR[q]} against ${cpu} measured — conservative is one thing, uncompetitive is another`);
+  }
+
+  // 2160p is the one that was most wrong, so it is asserted on its own.
+  assert.ok(RENDER_CPU_FACTOR["2160p"] > RENDER_CPU_FACTOR["1080p"] * 3,
+    "4K burns over four times the CPU of 1080p; pricing them within 3x loses money on every 4K render");
+});
+
+test("a missing quality costs the default, never the cheapest", () => {
+  // A field nobody filled in must not quietly buy the customer a discount.
+  assert.equal(renderCpuFactor(undefined), RENDER_CPU_FACTOR[DEFAULT_QUALITY]);
+  assert.equal(renderCpuFactor("nonsense"), RENDER_CPU_FACTOR[DEFAULT_QUALITY]);
+  assert.ok(RENDER_CPU_FACTOR[DEFAULT_QUALITY] > RENDER_CPU_FACTOR["720p"],
+    "the default must not be the cheapest tier");
+  assert.ok(processingMinutes(60) > processingMinutes(60, "720p"),
+    "an unspecified quality must not be priced as the cheapest one");
+});
+
+test("processing minutes scale with both length and quality", () => {
+  assert.ok(processingMinutes(120, "1080p") > processingMinutes(60, "1080p"), "twice the video is more work");
+  assert.ok(processingMinutes(60, "2160p") > processingMinutes(60, "1080p") * 3, "4K is more than three times 1080p");
+  assert.equal(processingMinutes(0, "1080p"), 0, "no video is no work");
+  assert.equal(processingMinutes(-5, "1080p"), 0, "negative length cannot buy credit");
+});
