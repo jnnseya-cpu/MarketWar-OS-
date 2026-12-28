@@ -1,0 +1,270 @@
+import { NextRequest, NextResponse } from "next/server";
+import {
+  createProject, getProject, listProjects, patchProject, deleteProject,
+  putScenes, listScenes, patchScene, putTimeline, getTimeline,
+  PRODUCTION_MODES, BUILDABLE_MODES, modeBuildable, modePhase, projectFrame,
+  type ProductionMode,
+} from "@/backend/video-projects";
+import {
+  priceCatalogue, estimateProduction, authorise, budgetReport, fitsAuthorisation,
+} from "@/backend/video-budget";
+import { produce, routingInputFor, costInputFor, timelineFromScenes, EXECUTABLE_METHODS } from "@/backend/video-director";
+import { routeProduction } from "@/shared/animation-router";
+import { renderCapability } from "@/backend/video-render-local";
+import { resolveBrandAccess } from "@/backend/brand-access";
+import { rateLimit, clientKey } from "@/backend/guard";
+
+// THE VIDEO STUDIO — the customer-facing contract.
+//
+// One route, action-dispatched, exactly like `video/jobs` next door, so the
+// studio does not introduce a second convention for the same kind of work.
+//
+//   POST { action:"capability" }                                → what this build can do
+//   POST { action:"create",   brandId, mode, brief, ... }       → a production
+//   POST { action:"list",     brandId }
+//   POST { action:"get",      brandId, projectId }              → project + scenes + budget
+//   POST { action:"storyboard", brandId, projectId, scenes[] }  → write the scenes
+//   POST { action:"scene",    brandId, projectId, sceneId, patch } → change ONE scene
+//   POST { action:"plan",     brandId, projectId }              → route + cost, spends nothing
+//   POST { action:"authorise",brandId, projectId, acu }         → set the spend ceiling
+//   POST { action:"produce",  brandId, projectId }              → one pass of real work
+//   POST { action:"timeline", brandId, projectId }              → the edit timeline
+//   POST { action:"saveTimeline", brandId, projectId, timeline, revision }
+//   POST { action:"delete",   brandId, projectId }              → erase it and its scenes
+//
+// EVERY action takes `brandId` and goes through `resolveBrandAccess`, which
+// authenticates and then checks this caller owns that brand. Tenant isolation is
+// enforced twice over — here, and again inside every function in
+// `video-projects.ts`, which returns null for a brand mismatch.
+//
+// `plan` SPENDS NOTHING. It routes, costs and reports, so a customer always sees
+// the price before anything is authorised. `produce` is the only action that
+// does work, and even that reserves against the production's own authorisation
+// before it starts and releases what it did not use.
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const MAX_SCENES_PER_WRITE = 400;
+
+export async function POST(req: NextRequest) {
+  const rl = rateLimit(clientKey(req, "video-studio"), 120, 60_000, Date.now());
+  if (!rl.ok) {
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } });
+  }
+
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = await req.json();
+    if (parsed && typeof parsed === "object") body = parsed as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const s = (k: string) => (typeof body[k] === "string" ? (body[k] as string).trim() : "");
+  const n = (k: string) => (typeof body[k] === "number" && Number.isFinite(body[k] as number) ? (body[k] as number) : undefined);
+  const action = s("action");
+
+  // The one action that needs no brand: what can this deployment do at all?
+  if (action === "capability") {
+    const cap = await renderCapability();
+    return NextResponse.json({
+      canRender: cap.canRender,
+      why: cap.why,
+      modes: PRODUCTION_MODES.map((m) => ({ mode: m, available: modeBuildable(m), phase: modePhase(m) })),
+      buildableModes: BUILDABLE_MODES,
+      executableMethods: EXECUTABLE_METHODS,
+      prices: priceCatalogue(),
+    });
+  }
+
+  const access = await resolveBrandAccess(req, s("brandId"));
+  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
+  const brandId = s("brandId");
+
+  switch (action) {
+    case "create": {
+      const mode = s("mode") as ProductionMode;
+      const created = await createProject({
+        brandId,
+        orgId: s("orgId") || brandId,
+        title: s("title"),
+        mode,
+        brief: s("brief"),
+        briefSource: (s("briefSource") || "typed") as "typed",
+        language: s("language") || "en",
+        aspect: (s("aspect") || "16:9") as "16:9",
+        quality: (s("quality") || "1080p") as "1080p",
+        fps: (n("fps") || 30) as 30,
+        targetSeconds: n("targetSeconds"),
+        qualityMode: (s("qualityMode") || "economy") as "economy",
+        // Premium is opt-in, here as everywhere. A missing field is a NO.
+        premiumAuthorised: body.premiumAuthorised === true,
+        autoApprove: body.autoApprove === true,
+        authorisedAcu: n("authorisedAcu"),
+      });
+      if (!created.ok) return NextResponse.json({ error: created.error }, { status: 400 });
+      return NextResponse.json({ project: created.project, frame: projectFrame(created.project) });
+    }
+
+    case "list":
+      return NextResponse.json({ projects: await listProjects(brandId, n("limit") || 50) });
+
+    case "get": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      return NextResponse.json({
+        project: p,
+        frame: projectFrame(p),
+        scenes: await listScenes(p.id, brandId),
+        budget: budgetReport(p),
+      });
+    }
+
+    case "storyboard": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      const raw = Array.isArray(body.scenes) ? (body.scenes as unknown[]) : [];
+      if (!raw.length) return NextResponse.json({ error: "A storyboard needs at least one scene." }, { status: 400 });
+      if (raw.length > MAX_SCENES_PER_WRITE) {
+        return NextResponse.json({ error: `A storyboard may hold up to ${MAX_SCENES_PER_WRITE} scenes in one write.` }, { status: 400 });
+      }
+      // The scene fields are CUSTOMER TEXT. They are stored as data and reach the
+      // renderer only as a file path or subtitle text — never a command line.
+      const written = await putScenes(p.id, brandId, raw.map((r, i) => {
+        const o = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
+        const str = (k: string) => (typeof o[k] === "string" ? (o[k] as string) : "");
+        const num = (k: string, d: number) => (typeof o[k] === "number" && Number.isFinite(o[k] as number) ? (o[k] as number) : d);
+        return {
+          order: num("order", i),
+          objective: str("objective"),
+          description: str("description"),
+          narration: str("narration"),
+          visualPrompt: str("visualPrompt"),
+          cameraMove: str("cameraMove") as never,
+          cameraMoveWanted: o.cameraMoveWanted === true,
+          motion: (str("motion") || "none") as never,
+          characters: num("characters", 0),
+          speaks: o.speaks === true,
+          graphics: o.graphics === true,
+          physicalInteraction: o.physicalInteraction === true,
+          targetSeconds: num("targetSeconds", 4),
+          estimatedAcu: 0,
+          assetIds: Array.isArray(o.assetIds) ? (o.assetIds as unknown[]).filter((a): a is string => typeof a === "string") : [],
+        };
+      }));
+      if (!written.ok) return NextResponse.json({ error: written.error }, { status: 400 });
+      return NextResponse.json({ scenes: written.scenes });
+    }
+
+    case "scene": {
+      const patchRaw = (body.patch && typeof body.patch === "object" ? body.patch : {}) as Record<string, unknown>;
+      // Only fields a customer may set. Status, cost, segment URL and brand are
+      // the system's and are not accepted from the wire at any price.
+      const allowed = ["objective", "description", "narration", "visualPrompt", "cameraMove", "captionInstruction", "targetSeconds", "transition"];
+      const patch: Record<string, unknown> = {};
+      for (const k of allowed) if (k in patchRaw) patch[k] = patchRaw[k];
+      const r = await patchScene(s("projectId"), s("sceneId"), brandId, patch);
+      if (!r.ok) return NextResponse.json({ error: r.error }, { status: 404 });
+      return NextResponse.json({ scene: r.scene, invalidated: r.invalidated });
+    }
+
+    case "plan": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      const scenes = await listScenes(p.id, brandId);
+      if (!scenes.length) return NextResponse.json({ error: "This production has no scenes yet." }, { status: 400 });
+
+      const routing = routeProduction(routingInputFor(scenes), {
+        available: EXECUTABLE_METHODS,
+        quality: p.qualityMode,
+        premiumAuthorised: p.premiumAuthorised,
+        remainingBudgetAcu: Math.max(0, p.budget.authorisedAcu - p.budget.actualAcu - p.budget.reservedAcu),
+      });
+      const methods: Record<string, never> = {};
+      for (const d of routing.decisions) if (d.outcome === "routed" && d.sceneId) (methods as Record<string, unknown>)[d.sceneId] = d.method;
+      const estimate = estimateProduction({ scenes: costInputFor(scenes, methods), planningCalls: 0 });
+      return NextResponse.json({
+        routing: {
+          byMethod: routing.byMethod,
+          premiumShare: routing.premiumShare,
+          blocked: routing.blocked,
+          awaitingApproval: routing.awaitingApproval,
+          decisions: routing.decisions.map((d) => ({
+            sceneId: d.sceneId, outcome: d.outcome,
+            method: "method" in d ? d.method : null,
+            costAcu: "costAcu" in d ? d.costAcu : 0,
+            why: d.why,
+          })),
+        },
+        estimate,
+        fits: fitsAuthorisation(estimate, p.budget),
+        // Said plainly, because the customer is about to be asked for money.
+        spent: "Planning costs nothing. No ACUs have been charged or held by this request.",
+      });
+    }
+
+    case "authorise": {
+      const acu = n("acu");
+      if (acu === undefined || acu < 0) return NextResponse.json({ error: "acu is required." }, { status: 400 });
+      const r = await authorise(s("projectId"), brandId, acu);
+      if (!r.ok) return NextResponse.json({ error: r.error }, { status: 400 });
+      return NextResponse.json({ budget: r.budget });
+    }
+
+    case "produce": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      const out = await produce({ brandId, projectId: p.id, maxScenes: n("maxScenes") });
+      // A hand-off is a SUCCESS. 202 says "more to do", not "something broke".
+      const status = out.status === "completed" ? 200
+        : out.status === "rendered_scenes" ? 202
+        : out.status === "paused_for_funds" ? 402
+        : out.status === "blocked" ? 409
+        : 500;
+      return NextResponse.json({ ...out, budget: budgetReport((await getProject(p.id, brandId)) || p) }, { status });
+    }
+
+    case "timeline": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      const stored = await getTimeline(p.id, brandId);
+      // A production that has never been edited has no stored timeline, so one is
+      // derived from the scenes rather than returning nothing.
+      return NextResponse.json({
+        timeline: stored || timelineFromScenes(p, await listScenes(p.id, brandId)),
+        revision: p.revision,
+        stored: Boolean(stored),
+      });
+    }
+
+    case "saveTimeline": {
+      const rev = n("revision");
+      if (rev === undefined) return NextResponse.json({ error: "revision is required, so a concurrent edit is never overwritten." }, { status: 400 });
+      const r = await putTimeline(s("projectId"), brandId, body.timeline, rev);
+      if (!r.ok) return NextResponse.json({ error: r.error, errors: r.errors }, { status: 409 });
+      return NextResponse.json({ timeline: r.timeline, revision: r.revision, warnings: r.warnings });
+    }
+
+    case "settings": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      const patch: Record<string, unknown> = {};
+      if (s("title")) patch.title = s("title");
+      if (typeof body.autoApprove === "boolean") patch.autoApprove = body.autoApprove;
+      // Turning premium ON is an explicit act and nothing else here may do it.
+      if (typeof body.premiumAuthorised === "boolean") patch.premiumAuthorised = body.premiumAuthorised;
+      const r = await patchProject(p.id, brandId, patch);
+      if (!r.ok) return NextResponse.json({ error: r.error }, { status: 400 });
+      return NextResponse.json({ project: r.project });
+    }
+
+    case "delete": {
+      const r = await deleteProject(s("projectId"), brandId);
+      if (!r.ok) return NextResponse.json({ error: r.error }, { status: 404 });
+      return NextResponse.json({ deleted: true, deletedScenes: r.deletedScenes });
+    }
+
+    default:
+      return NextResponse.json({ error: `Unknown action "${action}".` }, { status: 400 });
+  }
+}

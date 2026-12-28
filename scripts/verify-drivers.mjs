@@ -41,6 +41,14 @@ const RUN = [
   "security",
   // A list of businesses into a list of drafts, with the refusals explained.
   "outreach",
+  // The Video Studio, end to end with a REAL ffmpeg (~40s): eight scenes
+  // rendered, handed off mid-production and restarted, assembled, probed and
+  // quality-checked. It is in the fast list rather than named as excluded
+  // because it is the only thing that proves the studio produces a video at
+  // all, and a proof that runs only when somebody remembers to type its name is
+  // how every hole in this repository got in. Where there is no ffmpeg it
+  // prints NOT EXERCISED and the sweep reports it as a skip, not a pass.
+  "video-studio",
 ];
 
 /** Hermetic but too slow for every run. Named, not hidden. */

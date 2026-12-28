@@ -1,0 +1,571 @@
+// Layer guard: backend modules must never reach the client bundle.
+if (typeof window !== "undefined") {
+  throw new Error("MarketWar OS layer violation: a backend module was imported in the browser");
+}
+
+// THE SCENE COMPOSER — where a still image becomes a second of video for free.
+//
+// This is the engine room of the cost-reduction strategy. Everything in §11 Tier
+// 0 and Tier 1 — a held image, a push in, a pan across, a Ken Burns drift — is
+// produced here by FFmpeg, which costs CPU and nothing else. No model is called.
+// No provider is billed. For the default production profile that is the large
+// majority of the finished runtime.
+//
+// WHY THIS IS A SEPARATE MODULE FROM `ffmpeg-recipes.ts`, AND NOT A DUPLICATE.
+// The recipe module TRANSFORMS one existing video (`$IN` → `$OUT`, with at most
+// one secondary asset). A scene is COMPOSED from parts that do not include a
+// video at all: an image, an audio file, a duration, a camera move. That is a
+// different shape — several inputs, no primary video — and forcing it into the
+// single-`$IN` `RenderPass` would mean widening that type across the worker and
+// the hosted executor for a case neither of them needs. So: two builders, ONE
+// encode profile, imported from the recipe module so a scene and a transform can
+// never disagree about how they encode.
+//
+// THREE RULES THIS MODULE EXISTS TO ENFORCE:
+//
+//   EVERY SEGMENT IS NORMALISED AT BIRTH. Identical codec, pixel format, frame
+//   rate, SAR, sample rate and channel layout — and every segment carries an
+//   audio stream even when the scene is silent, because a concatenation of
+//   clips where some have audio and some do not drifts out of sync. §17: "Do not
+//   concatenate files blindly."
+//
+//   DURATION COMES FROM THE AUDIO, NOT FROM A READING-SPEED GUESS. §08. The
+//   caller measures the narration with `probeArgs` and passes the real number.
+//   This module pads the audio to the scene length (`apad`) so the stream is
+//   exactly as long as the picture.
+//
+//   NOTHING IS INTERPOLATED INTO A SHELL. Every command is an argv array for
+//   `spawn` without a shell. Numbers are coerced with `Number()` before they
+//   reach a filtergraph, and any path that must appear INSIDE a graph goes
+//   through `escapeFilterPath`. Uploaded media metadata therefore has no route
+//   into a command — §36.
+//
+// WHAT IS NOT HERE, SAID PLAINLY RATHER THAN STUBBED:
+//   • Focus simulation (§11 Tier 1). A smooth focus pull needs a blur whose
+//     strength varies over time; `gblur` in this FFmpeg takes a constant sigma,
+//     so the only thing available is a step change, which is not a focus pull.
+//     It is NOT offered. Listed in the known-limitations register.
+//   • Keyframe-driven motion (§11 Tier 1, last item) is the manual timeline
+//     editor's job — Phase 3 — and reads `Clip.keyframes`.
+//   • Crossfades and wipes between scenes are Phase 3; Phase 2 assembles on
+//     cuts, and `CAMERA_MOVES` below is the complete list of what works today.
+
+import { VIDEO_ENCODE, AUDIO_ENCODE, escapeFilterPath } from "@/backend/ffmpeg-recipes";
+
+export class ComposeError extends Error {}
+
+// A finite, positive number or the fallback. Every value that reaches a
+// filtergraph passes through here first.
+function pos(v: unknown, fallback: number, min = 0.0001): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+const r2 = (n: number) => Math.round(n * 1000) / 1000;
+
+// ------------------------------------------------------------- camera moves
+// Exactly what is implemented. Nothing aspirational.
+export const CAMERA_MOVES = [
+  "hold",            // Tier 0 — the image, held
+  "zoom_in", "zoom_out",
+  "pan_left", "pan_right",
+  "tilt_up", "tilt_down",
+  "dolly_in", "dolly_out",   // zoom with a slight drift, which reads as a dolly
+  "ken_burns",               // zoom in with a diagonal drift
+  "shake",                   // handheld
+  "cinematic_crop",          // 2.39:1 bars over a held frame
+] as const;
+export type CameraMove = typeof CAMERA_MOVES[number];
+
+export function isCameraMove(v: unknown): v is CameraMove {
+  return (CAMERA_MOVES as readonly string[]).includes(String(v));
+}
+
+// Which moves actually move. `hold` and `cinematic_crop` do not, so they skip
+// the oversample and render at native size — a measurable CPU saving on a long
+// slideshow, and it keeps a held frame perfectly sharp.
+const STATIC_MOVES = new Set<CameraMove>(["hold", "cinematic_crop"]);
+
+export function moveLabel(m: CameraMove): string {
+  switch (m) {
+    case "hold": return "Held frame";
+    case "zoom_in": return "Push in";
+    case "zoom_out": return "Pull out";
+    case "pan_left": return "Pan left";
+    case "pan_right": return "Pan right";
+    case "tilt_up": return "Tilt up";
+    case "tilt_down": return "Tilt down";
+    case "dolly_in": return "Dolly in";
+    case "dolly_out": return "Dolly out";
+    case "ken_burns": return "Ken Burns drift";
+    case "shake": return "Handheld";
+    case "cinematic_crop": return "Cinematic crop";
+  }
+}
+
+// How much the frame is oversampled before a move. A zoompan or crop expression
+// steps x/y in WHOLE PIXELS of its input; at 2× the output size, one step is
+// half an output pixel, which is the difference between a smooth drift and the
+// visible stutter that makes a cheap slideshow look cheap.
+const OVERSAMPLE = 2;
+
+// ------------------------------------------------------------- the scene build
+export type SceneComposition = {
+  /** The still image this scene is built from. */
+  imagePath: string;
+  /** Narration/dialogue for this scene. Omit for a silent scene. */
+  audioPath?: string;
+  /** Scene length in seconds — measured from the audio where there is any. */
+  seconds: number;
+  width: number;
+  height: number;
+  fps: number;
+  move: CameraMove;
+  /**
+   * How hard the move is. 0.12 means a 12% zoom or a pan across 12% of the
+   * frame over the whole scene — enough to read as motion, little enough that a
+   * 1080p source is never upscaled past its own detail.
+   */
+  intensity?: number;
+  /** "cover" fills the frame and crops the overflow; "contain" letterboxes. */
+  fit?: "cover" | "contain";
+  /** Letterbox colour for "contain". Hex without the hash, or a colour name. */
+  background?: string;
+  outputPath: string;
+};
+
+/**
+ * Build the FFmpeg argv for ONE scene: image (+ audio) → a normalised MP4
+ * segment the assembler can concatenate without re-encoding.
+ */
+export function sceneArgs(c: SceneComposition): { args: string[]; label: string; frames: number } {
+  const W = Math.max(2, Math.floor(pos(c.width, 1920, 2) / 2) * 2);
+  const H = Math.max(2, Math.floor(pos(c.height, 1080, 2) / 2) * 2);
+  const fps = Math.max(1, Math.round(pos(c.fps, 30, 1)));
+  const seconds = pos(c.seconds, 4, 0.1);
+  const frames = Math.max(1, Math.round(seconds * fps));
+  const move: CameraMove = isCameraMove(c.move) ? c.move : "hold";
+  const amount = Math.min(0.5, Math.max(0.02, pos(c.intensity, 0.12, 0.001)));
+  const fit = c.fit === "contain" ? "contain" : "cover";
+  // A colour reaches the filtergraph, so it is whitelisted rather than trusted.
+  const bg = /^(?:#?[0-9a-fA-F]{6}|black|white)$/.test(String(c.background || ""))
+    ? String(c.background).replace(/^#/, "0x")
+    : "black";
+
+  if (!c.imagePath) throw new ComposeError("A scene needs an image to animate.");
+  if (!c.outputPath) throw new ComposeError("A scene needs an output path.");
+
+  // One frame cannot hold a move, and dividing by (frames - 1) would be a
+  // division by zero. Degrade to a held frame rather than emit a broken graph.
+  const effectiveMove: CameraMove = frames < 2 ? "hold" : move;
+  const isStatic = STATIC_MOVES.has(effectiveMove);
+  const os = isStatic ? 1 : OVERSAMPLE;
+  const OW = W * os, OH = H * os;
+
+  // Stage 1 — get the source to exactly OW×OH.
+  const geometry = fit === "contain"
+    ? `scale=${OW}:${OH}:force_original_aspect_ratio=decrease,pad=${OW}:${OH}:(ow-iw)/2:(oh-ih)/2:color=${bg}`
+    : `scale=${OW}:${OH}:force_original_aspect_ratio=increase,crop=${OW}:${OH}`;
+
+  // Stage 2 — the move. `on` is the output frame index, so `on/(frames-1)`
+  // ramps 0→1 across the scene exactly once, whatever the duration.
+  const last = frames - 1;
+  const ramp = `(on/${last})`;
+  const centreX = "iw/2-(iw/zoom/2)";
+  const centreY = "ih/2-(ih/zoom/2)";
+  const zp = (z: string, x: string, y: string) =>
+    `zoompan=z='${z}':x='${x}':y='${y}':d=1:s=${W}x${H}:fps=${fps}`;
+
+  let motion: string;
+  switch (effectiveMove) {
+    case "hold":
+      motion = "";
+      break;
+    case "cinematic_crop": {
+      // 2.39:1 inside the delivery frame, bars top and bottom. Static by design.
+      const inner = Math.max(2, Math.floor((W / 2.39) / 2) * 2);
+      motion = `scale=${W}:${inner},pad=${W}:${H}:0:(oh-ih)/2:color=black`;
+      break;
+    }
+    case "zoom_in":
+      motion = zp(`1+${r2(amount)}*${ramp}`, centreX, centreY);
+      break;
+    case "zoom_out":
+      motion = zp(`${r2(1 + amount)}-${r2(amount)}*${ramp}`, centreX, centreY);
+      break;
+    case "dolly_in":
+      // A zoom with a slow rise reads as a camera moving, not a lens zooming.
+      motion = zp(`1+${r2(amount)}*${ramp}`, centreX, `(ih-ih/zoom)*(0.5-0.12*${ramp})`);
+      break;
+    case "dolly_out":
+      motion = zp(`${r2(1 + amount)}-${r2(amount)}*${ramp}`, centreX, `(ih-ih/zoom)*(0.38+0.12*${ramp})`);
+      break;
+    case "ken_burns":
+      motion = zp(`1+${r2(amount)}*${ramp}`, `(iw-iw/zoom)*${ramp}`, `(ih-ih/zoom)*${ramp}`);
+      break;
+    case "pan_left":
+    case "pan_right":
+    case "tilt_up":
+    case "tilt_down": {
+      // Pure translation. A crop expression is used rather than zoompan because
+      // zoompan recomputes a zoom it does not need, and crop's expressions are
+      // evaluated per frame with no rounding beyond the pixel grid — which the
+      // 2× oversample has already halved.
+      const travelX = `(iw-ow)`;
+      const travelY = `(ih-oh)`;
+      const t = `(min(1,max(0,t/${r2(seconds)})))`;
+      let x = `(iw-ow)/2`, y = `(ih-oh)/2`;
+      if (effectiveMove === "pan_right") x = `${travelX}*${t}`;
+      if (effectiveMove === "pan_left") x = `${travelX}*(1-${t})`;
+      if (effectiveMove === "tilt_down") y = `${travelY}*${t}`;
+      if (effectiveMove === "tilt_up") y = `${travelY}*(1-${t})`;
+      motion = `crop=${W}:${H}:x='${x}':y='${y}'`;
+      break;
+    }
+    case "shake": {
+      // Two incommensurate frequencies so the loop is not visible. Amplitude is
+      // a fraction of the oversample margin, so it can never crop past the edge.
+      const amp = Math.max(1, Math.round((OW - W) * 0.4));
+      motion = `crop=${W}:${H}:x='(iw-ow)/2+${amp}*sin(2*PI*t*2.3)':y='(ih-oh)/2+${amp}*cos(2*PI*t*3.1)'`;
+      break;
+    }
+  }
+
+  const chain = [geometry, motion, `fps=${fps}`, "setsar=1", "format=yuv420p"]
+    .filter(Boolean)
+    .join(",");
+
+  const args: string[] = [
+    "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+    // The image, looped at the delivery frame rate so `on` and `t` advance.
+    "-loop", "1", "-framerate", String(fps), "-i", c.imagePath,
+  ];
+
+  if (c.audioPath) {
+    args.push("-i", c.audioPath);
+  } else {
+    // A SILENT SCENE STILL HAS AN AUDIO STREAM. This is the single most common
+    // cause of A/V drift in a concatenated video: one segment with no audio
+    // track, and everything after it slips.
+    args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
+  }
+
+  args.push(
+    "-filter_complex", `[0:v]${chain}[v]`,
+    "-map", "[v]", "-map", "1:a",
+    // apad extends the audio with silence to the scene length; -t then cuts both
+    // streams at exactly the same point, so picture and sound are the same
+    // length to the sample.
+    "-af", "apad",
+    "-t", String(r2(seconds)),
+    ...VIDEO_ENCODE, "-r", String(fps),
+    ...AUDIO_ENCODE,
+    // A faststart segment costs nothing extra and means a preview plays before
+    // it has finished downloading.
+    "-movflags", "+faststart",
+    c.outputPath,
+  );
+
+  return { args, label: `${moveLabel(effectiveMove)} · ${r2(seconds)}s`, frames };
+}
+
+// --------------------------------------------------------------- assembly
+export type MusicBed = {
+  path: string;
+  /** 0–1. 0.18 is a bed you can talk over; 0.5 competes with the narration. */
+  volume?: number;
+  /** Duck the music under narration (§34). */
+  duck?: boolean;
+};
+
+export type Assembly = {
+  /** Scene segments, in order. */
+  segmentPaths: string[];
+  width: number;
+  height: number;
+  fps: number;
+  music?: MusicBed;
+  /** Burn these captions into the frame. SRT text, written to disk by the caller. */
+  subtitlePath?: string;
+  outputPath: string;
+};
+
+/**
+ * Concatenate scenes into the finished video, normalising every input first.
+ *
+ * This ALWAYS re-encodes. That is the point: a segment may be one of our own
+ * renders (already normalised) or a piece of the customer's own footage (any
+ * codec, any frame rate, any aspect), and the only way to be certain the joins
+ * are clean is to force every input through the same geometry and the same audio
+ * format before the concat filter sees it. `concatCopyArgs` below is the fast
+ * path, and it is available only once something has VERIFIED the inputs match.
+ */
+export function assembleArgs(a: Assembly): { args: string[]; label: string } {
+  const W = Math.max(2, Math.floor(pos(a.width, 1920, 2) / 2) * 2);
+  const H = Math.max(2, Math.floor(pos(a.height, 1080, 2) / 2) * 2);
+  const fps = Math.max(1, Math.round(pos(a.fps, 30, 1)));
+  const segs = (a.segmentPaths || []).filter((p) => typeof p === "string" && p.length > 0);
+  if (!segs.length) throw new ComposeError("There is nothing to assemble — no scene has been rendered yet.");
+  if (!a.outputPath) throw new ComposeError("Assembly needs an output path.");
+
+  const args: string[] = ["-y", "-hide_banner", "-loglevel", "error", "-nostdin"];
+  for (const s of segs) args.push("-i", s);
+
+  const musicIndex = a.music?.path ? segs.length : -1;
+  if (musicIndex >= 0) args.push("-i", a.music!.path);
+
+  const parts: string[] = [];
+  const concatIn: string[] = [];
+  segs.forEach((_, i) => {
+    // force_original_aspect_ratio=decrease + pad means a segment of the wrong
+    // shape is letterboxed, never stretched. A stretched face is the kind of
+    // defect a customer notices immediately and cannot unsee.
+    parts.push(
+      `[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,` +
+      `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=${fps},format=yuv420p[v${i}]`,
+    );
+    parts.push(`[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a${i}]`);
+    concatIn.push(`[v${i}][a${i}]`);
+  });
+  parts.push(`${concatIn.join("")}concat=n=${segs.length}:v=1:a=1[vcat][acat]`);
+
+  let vOut = "[vcat]";
+  let aOut = "[acat]";
+
+  if (musicIndex >= 0) {
+    const vol = Math.min(1, Math.max(0, pos(a.music?.volume, 0.18, 0)));
+    // aloop with a very large size repeats the bed for as long as the video
+    // runs; the concat output length then decides where it stops.
+    parts.push(`[${musicIndex}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,aloop=loop=-1:size=2147483647,volume=${r2(vol)}[musraw]`);
+    if (a.music?.duck !== false) {
+      // Ducking: the MUSIC is compressed, with the narration as the sidechain
+      // key. Getting these two the wrong way round compresses the voice under
+      // the music, which is the opposite of what anybody wants.
+      //
+      // The narration is needed TWICE — once as the thing you hear, once as the
+      // key that pushes the music down — and a filtergraph label may be consumed
+      // exactly once, so it has to be split. (Found by rendering: without the
+      // asplit, FFmpeg rejects the graph with "Invalid stream specifier: acat".)
+      parts.push(`[acat]asplit=2[avoice][akey]`);
+      parts.push(`[musraw][akey]sidechaincompress=threshold=0.045:ratio=9:attack=15:release=350[musduck]`);
+      parts.push(`[avoice][musduck]amix=inputs=2:duration=first:normalize=0[amixed]`);
+    } else {
+      parts.push(`[acat][musraw]amix=inputs=2:duration=first:normalize=0[amixed]`);
+    }
+    aOut = "[amixed]";
+  }
+
+  // A limiter rather than a normaliser: loudness is MEASURED separately
+  // (`loudnessArgs`) and reported, while clipping is prevented here. Claiming a
+  // broadcast loudness target we have not measured would be the same class of
+  // false statement this platform keeps having to undo.
+  parts.push(`${aOut}alimiter=limit=0.95:level=disabled[aout]`);
+  aOut = "[aout]";
+
+  if (a.subtitlePath) {
+    // The path goes INSIDE a filtergraph, so it must be escaped — a colon in a
+    // path otherwise terminates the filter's argument list.
+    parts.push(`${vOut}subtitles=${escapeFilterPath(a.subtitlePath)}[vout]`);
+    vOut = "[vout]";
+  }
+
+  args.push(
+    "-filter_complex", parts.join(";"),
+    "-map", vOut, "-map", aOut,
+    ...VIDEO_ENCODE, "-r", String(fps),
+    ...AUDIO_ENCODE,
+    "-movflags", "+faststart",
+    a.outputPath,
+  );
+
+  return {
+    args,
+    label: `Assembling ${segs.length} scene(s)${a.music?.path ? " with a music bed" : ""}${a.subtitlePath ? " and burnt-in captions" : ""}`,
+  };
+}
+
+/**
+ * The fast path: stream-copy concatenation, for segments ALREADY PROVEN
+ * identical.
+ *
+ * It is an order of magnitude cheaper than re-encoding, and it is silently wrong
+ * if the inputs differ in codec, frame rate, pixel format or audio layout — the
+ * output plays, and the back half is out of sync. So the caller must pass the
+ * probe results and `segmentsMatch` must agree. There is no "trust me" option.
+ */
+export function concatCopyArgs(listFilePath: string, outputPath: string): string[] {
+  if (!listFilePath || !outputPath) throw new ComposeError("Stream-copy concatenation needs a list file and an output path.");
+  return [
+    "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+    // `-safe 0` is required for absolute paths. The list file is written by us
+    // from our own temp paths, never from anything a customer supplied.
+    "-f", "concat", "-safe", "0", "-i", listFilePath,
+    // Regenerate presentation timestamps: concatenated segments each start at 0,
+    // and without this the player sees the second segment jump back in time.
+    "-fflags", "+genpts",
+    "-c", "copy", "-movflags", "+faststart",
+    outputPath,
+  ];
+}
+
+/** The contents of a concat demuxer list file. Single quotes in a path are escaped. */
+export function concatListFile(paths: string[]): string {
+  return paths.map((p) => `file '${String(p).replace(/'/g, "'\\''")}'`).join("\n") + "\n";
+}
+
+// ------------------------------------------------------------------- probing
+export function probeArgs(path: string): string[] {
+  return [
+    "-v", "error",
+    "-show_entries", "stream=index,codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels,pix_fmt",
+    "-show_entries", "format=duration,size,format_name",
+    "-of", "json", path,
+  ];
+}
+
+export type ProbeResult = {
+  durationSec: number;
+  bytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  videoCodec: string;
+  pixelFormat: string;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  audioCodec: string;
+  sampleRate: number;
+  channels: number;
+};
+
+function ratio(s: unknown): number {
+  const str = String(s || "");
+  const m = /^(\d+)\/(\d+)$/.exec(str);
+  if (m) {
+    const d = Number(m[2]);
+    return d === 0 ? 0 : Number(m[1]) / d;
+  }
+  const n = Number(str);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function parseProbe(json: string): ProbeResult | null {
+  let body: unknown;
+  try { body = JSON.parse(json); } catch { return null; }
+  if (!body || typeof body !== "object") return null;
+  const o = body as { streams?: unknown[]; format?: Record<string, unknown> };
+  const streams = Array.isArray(o.streams) ? (o.streams as Record<string, unknown>[]) : [];
+  const v = streams.find((s) => s.codec_type === "video");
+  const a = streams.find((s) => s.codec_type === "audio");
+  return {
+    durationSec: Number(o.format?.duration) || 0,
+    bytes: Number(o.format?.size) || 0,
+    width: Number(v?.width) || 0,
+    height: Number(v?.height) || 0,
+    fps: v ? ratio(v.r_frame_rate) : 0,
+    videoCodec: String(v?.codec_name || ""),
+    pixelFormat: String(v?.pix_fmt || ""),
+    hasVideo: Boolean(v),
+    hasAudio: Boolean(a),
+    audioCodec: String(a?.codec_name || ""),
+    sampleRate: Number(a?.sample_rate) || 0,
+    channels: Number(a?.channels) || 0,
+  };
+}
+
+/**
+ * Are these segments safe to stream-copy together?
+ *
+ * Returns the reasons they are not, rather than a bare boolean, so the caller
+ * can say WHY it had to re-encode instead of leaving a cost increase unexplained.
+ */
+export function segmentsMatch(probes: ProbeResult[]): { ok: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (probes.length === 0) return { ok: false, reasons: ["No segments were probed."] };
+  const first = probes[0];
+  if (!first.hasVideo) reasons.push("The first segment has no video stream.");
+  probes.forEach((p, i) => {
+    if (i === 0) return;
+    if (p.width !== first.width || p.height !== first.height) reasons.push(`Segment ${i + 1} is ${p.width}×${p.height} and the first is ${first.width}×${first.height}.`);
+    if (Math.abs(p.fps - first.fps) > 0.01) reasons.push(`Segment ${i + 1} runs at ${p.fps.toFixed(2)}fps and the first at ${first.fps.toFixed(2)}fps.`);
+    if (p.videoCodec !== first.videoCodec) reasons.push(`Segment ${i + 1} is ${p.videoCodec || "unknown"} and the first is ${first.videoCodec}.`);
+    if (p.pixelFormat !== first.pixelFormat) reasons.push(`Segment ${i + 1} is ${p.pixelFormat || "unknown"} and the first is ${first.pixelFormat}.`);
+    if (p.hasAudio !== first.hasAudio) reasons.push(`Segment ${i + 1} ${p.hasAudio ? "has" : "has no"} audio and the first ${first.hasAudio ? "has" : "has none"} — a mix of the two drifts out of sync.`);
+    if (p.hasAudio && first.hasAudio) {
+      if (p.sampleRate !== first.sampleRate) reasons.push(`Segment ${i + 1} is ${p.sampleRate}Hz and the first is ${first.sampleRate}Hz.`);
+      if (p.channels !== first.channels) reasons.push(`Segment ${i + 1} has ${p.channels} channel(s) and the first has ${first.channels}.`);
+    }
+  });
+  return { ok: reasons.length === 0, reasons };
+}
+
+/**
+ * Measure integrated loudness (EBU R128). This REPORTS; it does not correct.
+ * Used by the quality pass so "the narration is too quiet" is a measurement
+ * rather than an impression.
+ */
+export function loudnessArgs(path: string): string[] {
+  return [
+    "-hide_banner", "-nostdin", "-i", path,
+    "-af", "ebur128=peak=true", "-f", "null", "-",
+  ];
+}
+
+/** Pull the integrated LUFS and true peak out of ebur128's summary block. */
+export function parseLoudness(stderr: string): { lufs: number | null; truePeakDb: number | null } {
+  const tail = stderr.slice(-4000);
+  const lufsMatch = /I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/.exec(tail);
+  const peakMatch = /Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/.exec(tail);
+  return {
+    lufs: lufsMatch ? Number(lufsMatch[1]) : null,
+    truePeakDb: peakMatch ? Number(peakMatch[1]) : null,
+  };
+}
+
+// ------------------------------------------------------- scene duration maths
+/**
+ * How long a scene should be, given the narration that was actually generated.
+ *
+ * §08: "Scene duration must be recalculated after actual audio generation. Do
+ * not rely exclusively on estimated reading speed." The estimate is still needed
+ * — the storyboard has to propose a length before any audio exists — so both are
+ * here, next to each other, and the function that uses the real measurement says
+ * so in its name.
+ */
+export const WORDS_PER_MINUTE = 150;      // a measured narration pace, not a fast read
+export const SCENE_HEAD_PAD_SEC = 0.25;   // a beat before the voice starts
+export const SCENE_TAIL_PAD_SEC = 0.45;   // a beat after it stops, so a cut does not clip the last word
+export const MIN_SCENE_SEC = 1.5;         // below this a shot does not register
+export const MAX_SCENE_SEC = 20;          // above this one image is a screensaver
+
+export function estimateSceneSeconds(narration: string): number {
+  const words = String(narration || "").trim().split(/\s+/).filter(Boolean).length;
+  if (!words) return MIN_SCENE_SEC;
+  const spoken = (words / WORDS_PER_MINUTE) * 60;
+  return clampScene(spoken + SCENE_HEAD_PAD_SEC + SCENE_TAIL_PAD_SEC);
+}
+
+export function sceneSecondsFromAudio(measuredAudioSeconds: number): number {
+  const s = Number(measuredAudioSeconds);
+  if (!Number.isFinite(s) || s <= 0) return MIN_SCENE_SEC;
+  return clampScene(s + SCENE_HEAD_PAD_SEC + SCENE_TAIL_PAD_SEC);
+}
+
+function clampScene(s: number): number {
+  return Math.min(MAX_SCENE_SEC, Math.max(MIN_SCENE_SEC, Math.round(s * 100) / 100));
+}
+
+/**
+ * MAX_SCENE_SEC is a ceiling on ONE IMAGE, not on a scene's narration. When the
+ * voice runs longer than one image can hold, the scene needs more than one
+ * image — which is a storyboard decision, so this reports it rather than
+ * silently truncating the audio.
+ */
+export function needsMoreImages(measuredAudioSeconds: number): { needed: number; why: string } | null {
+  const total = Number(measuredAudioSeconds) + SCENE_HEAD_PAD_SEC + SCENE_TAIL_PAD_SEC;
+  if (!Number.isFinite(total) || total <= MAX_SCENE_SEC) return null;
+  const needed = Math.ceil(total / MAX_SCENE_SEC);
+  return {
+    needed,
+    why: `This scene's narration runs ${total.toFixed(1)}s. One image held for longer than ${MAX_SCENE_SEC}s stops reading as a shot, so this scene needs ${needed} images rather than one.`,
+  };
+}

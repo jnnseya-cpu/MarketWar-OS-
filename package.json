@@ -59,6 +59,7 @@
     "drive:commerce": "node --import tsx scripts/drive-commerce.mjs",
     "drive:capi": "node --import tsx scripts/drive-capi.mjs",
     "drive:contacts": "node --import tsx scripts/drive-contacts.mjs",
+    "drive:video-studio": "node --import tsx scripts/drive-video-studio.mjs",
     "drive:bulk": "node --import tsx scripts/drive-bulk.mjs",
     "drive:deliver": "node --import tsx scripts/drive-deliverability.mjs",
     "drive:index": "node --import tsx scripts/drive-indexability.mjs",

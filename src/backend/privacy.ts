@@ -207,6 +207,14 @@ export const DATA_STORES: readonly DataStore[] = [
   { collection: "site_facts", holds: "What the crawler learned about the brand's website", personal: false, scope: { by: "docId" }, retention: ERASE },
   { collection: "trend_watches", holds: "Trend sweeps run for the brand", personal: false, scope: { by: "field", field: "brandId" }, retention: ERASE },
   { collection: "video_jobs", holds: "Video renders for the brand", personal: false, scope: { by: "field", field: "brandId" }, retention: ERASE },
+  // The Video Studio's three collections. A production is the customer's own
+  // creative work and is erased in full with the brand. The brief can carry
+  // anything the customer typed or imported — a product description, a case
+  // study, a person's name in a testimonial — so the project row is marked
+  // PERSONAL even though it has no dedicated name or contact field.
+  { collection: "video_projects", holds: "Video productions — the brief, the settings, the state and the authorised budget", personal: true, scope: { by: "field", field: "brandId" }, retention: ERASE },
+  { collection: "video_scenes", holds: "The storyboard — one row per scene, with its narration, visual prompt, chosen animation method and cost", personal: true, scope: { by: "field", field: "brandId" }, retention: ERASE },
+  { collection: "video_timelines", holds: "The canonical edit timeline for a production — tracks, clips, keyframes and captions", personal: true, scope: { by: "field", field: "brandId" }, retention: ERASE },
   { collection: "webhook_receipts", holds: "The last payment webhook we accepted, for monitoring", personal: false, scope: { by: "unreachable", why: "A single document recording the last payment webhook the platform accepted, for monitoring — it has no tenant dimension and holds nothing about any customer." }, retention: { mode: "retain", basis: PLATFORM_OWN } },
   { collection: "work_library", holds: "Everything the agents produced for the brand", personal: false, scope: { by: "field", field: "brandId" }, retention: ERASE },
   { collection: "workspaces", holds: "Workspaces and the brands inside them", personal: false, scope: { by: "unreachable", why: "A workspace can hold several brands, so erasing one brand must not remove it." }, retention: ERASE },

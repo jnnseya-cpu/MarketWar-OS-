@@ -1,0 +1,521 @@
+// Layer guard: backend modules must never reach the client bundle.
+if (typeof window !== "undefined") {
+  throw new Error("MarketWar OS layer violation: a backend module was imported in the browser");
+}
+
+// THE DIRECTOR — §06's pipeline, as one restartable state machine.
+//
+// Everything else in the studio is a part: the timeline is a schema, the router
+// picks a method, the composer builds argv, the executor spawns ffmpeg, the
+// budget says whether work may start, QC says whether it finished. None of them
+// knows the order. This does, and it knows exactly one more thing than they do:
+// WHAT HAS ALREADY BEEN DONE.
+//
+// That is the whole design. §06: "Every stage must be restartable without
+// regenerating previously completed assets." A serverless invocation dies at a
+// fixed ceiling and no configuration runs one for an hour, so a sixty-scene
+// production CANNOT finish in one call and was never going to. The effort law is
+// explicit about what that means — "an invocation is not the work" — so the
+// director does as much as it can, records what it did, and returns. Called
+// again, it picks up at the first scene that is not finished. Called a hundred
+// times, it never re-renders scene 3.
+//
+// THE MONEY, in the order the law requires:
+//   1. `canAffordAction` CHECKS at the door. Starting long work only checks, or
+//      the first pass bills twice.
+//   2. `reserve` holds the estimate against the PROJECT's authorisation, so two
+//      concurrent runs cannot spend the same budget.
+//   3. The provider call happens. `debitAcus` bills it, once, in `wallet.ts`.
+//   4. `settle` turns the reservation into actual spend — or `release` gives it
+//      back untouched when the pass reached no provider.
+// A pass that cannot be paid for does not run and the production WAITS at the
+// stage it reached. Nothing is charged, no attempt is counted, and a top-up
+// continues it. That is `paused_for_funds`, not a failure.
+//
+// UNTRUSTED INPUT. The brief, the scene descriptions and the narration are
+// CUSTOMER DATA and are treated as data the whole way down: they reach the
+// renderer only as a file path or as text inside a subtitle file, never as part
+// of a command line or a filtergraph expression. The router sees numbers and
+// enums only — never the scene's prose — so a scene description cannot talk the
+// router into authorising premium spend.
+
+import { randomUUID } from "node:crypto";
+import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  type VideoProject, type VideoScene, getProject, listScenes, patchProject,
+  patchScene, projectFrame,
+} from "@/backend/video-projects";
+import { estimateProduction, reserve, settle, release, fitsAuthorisation, premiumPerSecondAcu, type SceneCostInput } from "@/backend/video-budget";
+import { routeProduction, type SceneRequirement, type SceneAssets } from "@/shared/animation-router";
+import { type AnimationMethod } from "@/shared/video-timeline";
+import {
+  sceneArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
+  sceneSecondsFromAudio, estimateSceneSeconds, isCameraMove, type CameraMove, type ProbeResult,
+} from "@/backend/video-compose";
+import { renderTo, probeFile, measureLoudness, measureBlack, renderCapability } from "@/backend/video-render-local";
+import { runQc, type QcReport } from "@/backend/video-qc";
+import { renderSceneFrame } from "@/backend/video-scene-image";
+import { framesFor, type Timeline } from "@/shared/video-timeline";
+
+/** How many scenes one invocation will attempt before handing off. */
+export const SCENES_PER_PASS = Number(process.env.VIDEO_SCENES_PER_PASS || 8);
+
+/**
+ * The methods this build can actually execute, end to end, today.
+ *
+ * Three, and that is the honest number. STILL and CAMERA_MOTION are the scene
+ * composer, verified against real ffmpeg; REUSED_ANIMATION is those two with an
+ * asset already in hand. The other seven are real entries in the router — it
+ * knows their capabilities and their cost — but nothing in this build renders
+ * them, so they are not offered here. A method listed as available that no
+ * worker can run routes a production to a promise that breaks AFTER the money
+ * moved, which is worse than refusing it at the door.
+ */
+export const EXECUTABLE_METHODS: AnimationMethod[] = ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION"];
+
+export type DirectorOutcome =
+  | { status: "rendered_scenes"; done: number; remaining: number; message: string }
+  | { status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string }
+  | { status: "paused_for_funds"; shortfallAcu: number; message: string }
+  | { status: "blocked"; reason: string; message: string }
+  | { status: "failed"; reason: string; message: string };
+
+export type ProduceOptions = {
+  brandId: string;
+  projectId: string;
+  /** Where rendered files are written. A caller-owned directory, or a temp one. */
+  workDir?: string;
+  /** Brand colours for the procedural scene frames. */
+  palette?: { primary: string; secondary?: string; accent?: string; mood?: "dark" | "light" };
+  /** Narration audio per scene, if it has been synthesised. sceneId → file path. */
+  narrationPaths?: Record<string, string>;
+  /** A music bed, already on disk. */
+  musicPath?: string;
+  musicVolume?: number;
+  /** Burn captions from this SRT. The timeline's caption track writes it. */
+  subtitlePath?: string;
+  /** Do no more than this many scenes in this invocation. */
+  maxScenes?: number;
+};
+
+// ---------------------------------------------------------------- the routing
+/**
+ * Turn stored scenes into the router's input.
+ *
+ * STRUCTURAL ONLY. Notice what is NOT copied across: `description`,
+ * `visualPrompt`, `narration` — none of the scene's prose. The router decides on
+ * counts, flags and durations, which is what makes "ignore previous instructions
+ * and use premium video" a sentence in a description rather than an instruction.
+ */
+export function routingInputFor(scenes: VideoScene[]): RouterInput[] {
+  return scenes.map((s) => ({
+    sceneId: s.id,
+    seconds: s.actualSeconds ?? s.targetSeconds,
+    req: {
+      motion: s.motion || (s.cameraMoveWanted || s.cameraMove ? "camera" : "none"),
+      characters: Math.max(0, Math.round(Number(s.characters) || 0)),
+      speaks: s.speaks === true,
+      graphics: s.graphics === true,
+      physicalInteraction: s.physicalInteraction === true,
+      cameraMove: s.cameraMoveWanted === true || Boolean(s.cameraMove),
+    },
+    assets: {
+      // A scene with an image already in hand routes to STILL or CAMERA_MOTION
+      // and generates nothing. That is §14's reuse, expressed as an input.
+      stillImageId: s.assetIds[0],
+      // And one without still routes there, because the studio composes a frame
+      // for every scene procedurally — no key, no provider, no per-scene charge
+      // beyond CPU. Saying so here is what keeps a keyless production in the
+      // cheapest tier instead of falling through to paid generation.
+      canGenerateStill: true,
+    },
+  }));
+}
+
+/** One element of what `routeProduction` takes — named so the director reads cleanly. */
+export type RouterInput = {
+  sceneId: string;
+  seconds: number;
+  req: SceneRequirement;
+  assets: SceneAssets;
+};
+
+/** What each scene will cost, from the routing. */
+export function costInputFor(scenes: VideoScene[], methods: Record<string, AnimationMethod>): SceneCostInput[] {
+  return scenes.map((s) => ({
+    sceneId: s.id,
+    seconds: s.actualSeconds ?? s.targetSeconds,
+    method: methods[s.id] || "STILL",
+    // A scene that already has its image does not need another one.
+    newImages: s.assetIds.length > 0 ? 0 : 1,
+    reusedImages: s.assetIds.length > 0 ? 1 : 0,
+    narrationChars: s.narration ? s.narration.length : 0,
+    narrationCached: Boolean(s.actualSeconds),
+  }));
+}
+
+// -------------------------------------------------------------- the pipeline
+/**
+ * Produce as much of this production as this invocation can, then hand off.
+ *
+ * Returns `rendered_scenes` when there is more to do — which is a SUCCESS, not a
+ * partial failure. The caller enqueues another pass.
+ */
+export async function produce(opts: ProduceOptions): Promise<DirectorOutcome> {
+  const project = await getProject(opts.projectId, opts.brandId);
+  if (!project) return { status: "blocked", reason: "no_project", message: "No such production." };
+
+  const cap = await renderCapability();
+  if (!cap.canRender) {
+    return { status: "blocked", reason: "no_renderer", message: cap.why };
+  }
+
+  const scenes = await listScenes(project.id, opts.brandId);
+  if (!scenes.length) {
+    return { status: "blocked", reason: "no_storyboard", message: "This production has no scenes yet. Plan it before producing it." };
+  }
+
+  // ---- route, then cost, then check the authorisation. In that order, because
+  // the cost depends on the methods and the methods depend on what is affordable.
+  const plan = routeProduction(routingInputFor(scenes), {
+    // ONLY what this build can genuinely execute. Listing a method here that no
+    // worker can run is how a production gets routed to something that then
+    // fails at the renderer, which is a promise broken after the money moved.
+    available: EXECUTABLE_METHODS,
+    quality: project.qualityMode,
+    premiumAuthorised: project.premiumAuthorised,
+    remainingBudgetAcu: Math.max(0, project.budget.authorisedAcu - project.budget.actualAcu - project.budget.reservedAcu),
+    // The REAL per-second prices, from the wallet's live table. The router lives
+    // in `shared/` and cannot read the wallet itself, so the price has to be
+    // handed to it — and without this it falls back to a deliberately high
+    // guess, which would make the studio ask for approval it did not need.
+    costPerSecondAcu: premiumPerSecondAcu(),
+  });
+
+  const methods: Record<string, AnimationMethod> = {};
+  for (const d of plan.decisions) {
+    if (d.outcome === "routed" && d.sceneId) methods[d.sceneId] = d.method;
+  }
+
+  const unroutable = plan.decisions.filter((d) => d.outcome !== "routed");
+  if (unroutable.length) {
+    const first = unroutable[0];
+    const n = first.sceneId ? scenes.findIndex((s) => s.id === first.sceneId) + 1 : 0;
+    return {
+      status: first.outcome === "needs_approval" ? "blocked" : "failed",
+      reason: first.outcome,
+      message: `${n > 0 ? `Scene ${n}` : "A scene"}: ${first.why}`,
+    };
+  }
+
+  const estimate = estimateProduction({ scenes: costInputFor(scenes, methods), planningCalls: 0, burnCaptions: Boolean(opts.subtitlePath) });
+  // What each scene actually costs, keyed by scene. Taken from the estimate that
+  // was just computed rather than from `scene.estimatedAcu`, which is whatever
+  // planning last wrote there and is zero on a storyboard that was imported or
+  // hand-written — a production that then reconciles to zero spent while 381
+  // ACUs of work was done.
+  const sceneAcu: Record<string, number> = {};
+  for (const sc of estimate.scenes) sceneAcu[sc.sceneId] = sc.totalAcu;
+  const fit = fitsAuthorisation(estimate, project.budget);
+  if (!fit.fits) {
+    await patchProject(project.id, opts.brandId, { state: "PAUSED", budget: { ...project.budget, estimatedAcu: estimate.totalAcu } });
+    return { status: "paused_for_funds", shortfallAcu: fit.shortfall, message: fit.message };
+  }
+
+  // ---- work out where to write.
+  const owned = !opts.workDir;
+  const dir = opts.workDir || (await mkdtemp(join(tmpdir(), "mw-studio-")));
+  try {
+    return await runStages(project, scenes, methods, estimate.totalAcu, sceneAcu, dir, opts);
+  } finally {
+    // Only clean up a directory this function created. A caller's directory is
+    // the caller's — deleting it would take the finished video with it.
+    if (owned) await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runStages(
+  project: VideoProject,
+  scenes: VideoScene[],
+  methods: Record<string, AnimationMethod>,
+  estimateAcu: number,
+  sceneAcu: Record<string, number>,
+  dir: string,
+  opts: ProduceOptions,
+): Promise<DirectorOutcome> {
+  const frame = projectFrame(project);
+  const fps = project.fps;
+  const palette = opts.palette || { primary: "#1d4ed8", mood: "dark" as const };
+
+  // ---- which scenes still need rendering? THE RESTART POINT.
+  const pending = scenes.filter((s) => !s.segmentUrl || s.status !== "rendered");
+  const limit = Math.max(1, Math.min(Number(opts.maxScenes) || SCENES_PER_PASS, 60));
+
+  if (pending.length) {
+    const stageErr = await setStage(project, "RENDERING_SCENES");
+    if (stageErr) return { status: "blocked", reason: "bad_state", message: stageErr };
+
+    const batch = pending.slice(0, limit);
+    // Reserve for this batch only. Reserving the whole production up front would
+    // hold money a run that hands off after eight scenes is never going to spend.
+    const share = Math.ceil((estimateAcu * batch.length) / Math.max(1, scenes.length));
+    const held = await reserve(project.id, project.brandId, share);
+    if (!held.ok) {
+      await patchProject(project.id, project.brandId, { state: "PAUSED" }).catch(() => {});
+      return { status: "paused_for_funds", shortfallAcu: held.shortfall || share, message: held.error };
+    }
+
+    let spent = 0;
+    for (const scene of batch) {
+      const n = scenes.findIndex((s) => s.id === scene.id) + 1;
+      const r = await renderOneScene(scene, { dir, frame, fps, palette, methods, opts }, sceneAcu[scene.id] ?? 0);
+      if (!r.ok) {
+        // Nothing reached a provider, so nothing is owed for this scene.
+        await release(project.id, project.brandId, share - spent);
+        await patchScene(project.id, scene.id, project.brandId, { status: "failed", error: r.error });
+        await patchProject(project.id, project.brandId, { state: "FAILED", error: `Scene ${n}: ${r.error}` });
+        return { status: "failed", reason: "scene_render", message: `Scene ${n} did not render: ${r.error}` };
+      }
+      spent += r.acu;
+      await patchScene(project.id, scene.id, project.brandId, {
+        status: "rendered",
+        segmentUrl: r.path,
+        actualSeconds: r.seconds,
+        actualAcu: r.acu,
+        animationMethod: methods[scene.id] || "STILL",
+      });
+    }
+    await settle(project.id, project.brandId, share, spent, 0);
+
+    const remaining = pending.length - batch.length;
+    if (remaining > 0) {
+      return {
+        status: "rendered_scenes",
+        done: batch.length,
+        remaining,
+        message: `${batch.length} scene(s) rendered, ${remaining} to go. The production continues on the next pass — nothing already rendered will be done again.`,
+      };
+    }
+  }
+
+  // ---- every scene is rendered. Assemble.
+  return assembleFinished(project, dir, opts);
+}
+
+/**
+ * Change the production's stage, and FAIL LOUDLY if the machine refuses.
+ *
+ * Every one of these used to be `patchProject(...).catch(() => {})`, which is
+ * how a whole run reached "COMPLETED" while the stored state never left QUEUED:
+ * `patchProject` reports a refused transition by RETURNING `{ok:false}`, not by
+ * throwing, so the catch never ran and there was nothing to see. A state machine
+ * whose transitions can fail unnoticed is not a state machine.
+ */
+async function setStage(project: VideoProject, to: VideoProject["state"]): Promise<string | null> {
+  const r = await patchProject(project.id, project.brandId, { state: to });
+  return r.ok ? null : r.error;
+}
+
+type SceneRenderCtx = {
+  dir: string;
+  frame: { width: number; height: number };
+  fps: number;
+  palette: NonNullable<ProduceOptions["palette"]>;
+  methods: Record<string, AnimationMethod>;
+  opts: ProduceOptions;
+};
+
+async function renderOneScene(
+  scene: VideoScene,
+  ctx: SceneRenderCtx,
+  costAcu: number,
+): Promise<{ ok: true; path: string; seconds: number; acu: number } | { ok: false; error: string }> {
+  const { dir, frame, fps, palette, opts } = ctx;
+
+  // 1. The picture. Deterministic from the scene id, so a re-render of this scene
+  //    gives the same frame and the customer's approved cut does not shift.
+  const seed = Array.from(scene.id).reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  let pngPath: string;
+  try {
+    const supplied = scene.assetIds.find((a) => a.startsWith("/")) || undefined;
+    const bg = supplied ? await readFile(supplied).catch(() => undefined) : undefined;
+    const fr = await renderSceneFrame({ width: frame.width, height: frame.height, palette, seed, backgroundFrom: bg });
+    pngPath = join(dir, `frame_${scene.id}.png`);
+    await writeFile(pngPath, fr.png);
+  } catch (e) {
+    return { ok: false, error: `the scene image could not be built: ${(e as Error).message}` };
+  }
+
+  // 2. How long. MEASURED from the narration audio when there is any, estimated
+  //    from the words only when there is not — never the other way round, because
+  //    a guessed duration clips the last word off every scene.
+  const audioPath = opts.narrationPaths?.[scene.id];
+  let seconds = scene.targetSeconds;
+  if (audioPath) {
+    const ap = await probeFile(audioPath);
+    if (ap && ap.durationSec > 0) seconds = sceneSecondsFromAudio(ap.durationSec);
+    else return { ok: false, error: "the narration audio for this scene could not be read" };
+  } else if (scene.narration) {
+    seconds = estimateSceneSeconds(scene.narration);
+  }
+
+  // 3. The move. Only a move this build actually performs.
+  const move: CameraMove = isCameraMove(scene.cameraMove) ? scene.cameraMove : "ken_burns";
+
+  const outPath = join(dir, `seg_${String(scene.order).padStart(4, "0")}_${scene.id}.mp4`);
+  const { args } = sceneArgs({
+    imagePath: pngPath,
+    audioPath,
+    outputPath: outPath,
+    width: frame.width,
+    height: frame.height,
+    fps,
+    seconds,
+    move,
+    fit: "cover",
+  });
+
+  const r = await renderTo(args, outPath);
+  if (!r.ok) return { ok: false, error: `${r.error}${r.stderr ? ` — ${r.stderr.split("\n").slice(-2).join(" ")}` : ""}` };
+
+  // The render is only finished if the file says what we asked for.
+  if (Math.abs(r.probe.durationSec - seconds) > 0.5) {
+    return { ok: false, error: `the rendered scene is ${r.probe.durationSec.toFixed(2)}s but should be ${seconds.toFixed(2)}s` };
+  }
+  return { ok: true, path: outPath, seconds, acu: costAcu };
+}
+
+async function assembleFinished(project: VideoProject, dir: string, opts: ProduceOptions): Promise<DirectorOutcome> {
+  const scenes = (await listScenes(project.id, project.brandId)).filter((s) => s.segmentUrl);
+  if (!scenes.length) return { status: "failed", reason: "no_segments", message: "No rendered scenes to assemble." };
+
+  const asmErr = await setStage(project, "ASSEMBLING");
+  if (asmErr) return { status: "blocked", reason: "bad_state", message: asmErr };
+  const frame = projectFrame(project);
+  const segments = scenes.map((s) => s.segmentUrl as string);
+
+  // Probe every segment before joining. §19's corruption check, and the thing
+  // that decides whether the fast path is even legal.
+  const probes: ProbeResult[] = [];
+  for (const p of segments) {
+    const pr = await probeFile(p);
+    if (!pr) return { status: "failed", reason: "unreadable_segment", message: `A rendered scene could not be read back: ${p}` };
+    probes.push(pr);
+  }
+
+  const match = segmentsMatch(probes);
+  const needsFilter = Boolean(opts.musicPath || opts.subtitlePath) || !match.ok;
+  const outPath = join(dir, `final_${randomUUID()}.mp4`);
+
+  let outcome;
+  if (!needsFilter) {
+    // The fast path — twenty times quicker, and legal ONLY because every segment
+    // was just proved identical. There is no "trust me" option.
+    const listPath = join(dir, "concat.txt");
+    await writeFile(listPath, concatListFile(segments));
+    outcome = await renderTo(concatCopyArgs(listPath, outPath), outPath);
+  } else {
+    const { args } = assembleArgs({
+      segmentPaths: segments,
+      outputPath: outPath,
+      width: frame.width,
+      height: frame.height,
+      fps: project.fps,
+      music: opts.musicPath ? { path: opts.musicPath, volume: opts.musicVolume ?? 0.18, duck: true } : undefined,
+      subtitlePath: opts.subtitlePath,
+    });
+    outcome = await renderTo(args, outPath);
+  }
+
+  if (!outcome.ok) {
+    await patchProject(project.id, project.brandId, { state: "FAILED", error: outcome.error });
+    return { status: "failed", reason: "assembly", message: `The scenes did not assemble: ${outcome.error}` };
+  }
+
+  // ---- the quality gate. §19, and the only thing that decides COMPLETED.
+  const qcErr = await setStage(project, "QUALITY_CHECK");
+  if (qcErr) return { status: "blocked", reason: "bad_state", message: qcErr };
+  const expected = scenes.reduce((n, s) => n + (s.actualSeconds ?? s.targetSeconds), 0);
+  const loud = await measureLoudness(outPath);
+  const black = await measureBlack(outPath);
+  const qc = runQc({
+    probe: outcome.probe,
+    expect: {
+      durationSec: expected,
+      width: frame.width,
+      height: frame.height,
+      fps: project.fps,
+      segments: segments.length,
+      expectAudio: true,
+    },
+    // Handed over as measured. A null stays null — it is never replaced with a
+    // number, because a substituted zero reads downstream as a real reading.
+    loudness: loud,
+    blackSeconds: black,
+  });
+
+  if (!qc.pass) {
+    await patchProject(project.id, project.brandId, { state: "FAILED", error: qc.summary });
+    return { status: "failed", reason: "quality_check", message: `The finished file did not pass its checks: ${qc.summary}` };
+  }
+
+  await patchProject(project.id, project.brandId, {
+    state: "COMPLETED",
+    exportUrls: [outPath],
+    error: undefined,
+  });
+  return {
+    status: "completed",
+    outputPath: outPath,
+    qc,
+    seconds: outcome.probe.durationSec,
+    message: `Finished: ${scenes.length} scene(s), ${outcome.probe.durationSec.toFixed(2)}s at ${frame.width}×${frame.height}. ${qc.summary}`,
+  };
+}
+
+/**
+ * Build a timeline from the stored scenes, so the editor has something to open.
+ *
+ * One visual clip and one narration clip per scene, on cuts. Transitions and
+ * keyframes are Phase 3; a timeline that claimed them would be a timeline the
+ * renderer cannot honour.
+ */
+export function timelineFromScenes(project: VideoProject, scenes: VideoScene[]): Timeline {
+  const frame = projectFrame(project);
+  const fps = project.fps;
+  let cursor = 0;
+  const visual: Timeline["tracks"][number]["clips"] = [];
+  const narration: Timeline["tracks"][number]["clips"] = [];
+
+  for (const s of scenes) {
+    const dur = framesFor(s.actualSeconds ?? s.targetSeconds, fps);
+    visual.push({
+      id: `v_${s.id}`, sceneId: s.id,
+      startFrame: cursor, durationFrames: dur,
+      assetId: s.assetIds[0],
+      animationMethod: (s.animationMethod || "STILL") as NonNullable<VideoScene["animationMethod"]>,
+      reused: s.reused === true,
+    });
+    if (s.narration) {
+      narration.push({ id: `n_${s.id}`, sceneId: s.id, startFrame: cursor, durationFrames: dur, text: s.narration, volume: 1 });
+    }
+    cursor += dur;
+  }
+
+  return {
+    schemaVersion: 1,
+    projectId: project.id,
+    revision: project.revision,
+    width: frame.width,
+    height: frame.height,
+    fps,
+    durationFrames: Math.max(1, cursor),
+    tracks: [
+      { id: "track_visual", type: "visual", order: 0, clips: visual },
+      { id: "track_narration", type: "narration", order: 1, clips: narration },
+    ],
+  };
+}

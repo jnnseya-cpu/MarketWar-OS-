@@ -15761,3 +15761,117 @@ only kind worth adding.
 📦 Backlog: more sources than two (Stack Exchange, Lemmy and GitHub Discussions are all keyless);
 a "mark as replied" control, which needs a decision about whether this platform ever touches somebody
 else's account.
+
+---
+
+## §205 — The Native AI Video Production Studio, Phases 1 and 2 (2026-12-28)
+
+The owner supplied a ~44-section specification for a native video production
+studio and asked for it to be built onto the existing platform, not beside it.
+Its own §01 and §44 say to inspect the repository first, reuse what is there,
+and build the lowest-cost end-to-end workflow before anything else. That is what
+this is: the plan is `docs/video-studio/IMPLEMENTATION_PLAN.md`, written from a
+direct read of `src/`, `worker/` and `vercel.json`, and §10 of it records what
+the work actually produced, measured on this machine.
+
+### The discovery that shaped everything
+
+Five of the specification's seventeen modules already existed — `video-gateway`
+(1,211 lines), `video-jobs` (535), `ffmpeg-recipes` (229), `avatar-gateway`
+(1,339), `voice`/`transcribe` — along with the wallet, the auth guard, the brand
+library, the asset versioning and a render worker container. **The studio
+therefore adds no second authentication, billing, organisation, brand library or
+asset system**, which the specification forbids in its opening paragraph and
+which this repository's own rules forbid anyway. What was genuinely missing was
+the thing between a brief and a file: **a production as an entity**.
+
+### What ships
+
+Ten new modules, one route, 59 tests and a driver. `video-timeline` (the
+versioned schema and validator), `animation-router` (§11/§12), `video-compose`
+(the ffmpeg argv), `video-render-local` (running it safely), `video-qc` (§19),
+`video-scene-image` (the frame), `video-projects` (§21 entities and the §20 state
+machine), `video-budget` (§25), `video-director` (§06), and
+`/api/video/projects`.
+
+### Proven, on this machine, with a real ffmpeg 6.1.1
+
+An eight-scene 1080p production: **47.221s against a 47.200s storyboard**,
+h264/yuv420p, AAC 48 kHz stereo, produced across **three invocations** of 3 + 3 +
+2 scenes with modification times proving no finished scene was re-rendered.
+**368 ACU spent of 1,143 authorised**, nothing left reserved. With nothing
+authorised the production waited and nothing was charged. Narration of 1.0s,
+2.5s and 6.0s produced segments of 1.700s, 3.200s and 6.700s against a storyboard
+claiming 4.0s for all three.
+
+**The duration tolerance is derived, not chosen**: `segments × 1024/sampleRate +
+1/fps`. AAC encodes in 1,024-sample frames, so at 48 kHz every segment quantises
+to 21.33 ms and `apad` rounds each up. Three real 3.5s scenes measured 10.560s
+(filter concat) and 10.521s (stream copy) against a nominal 10.500s; both fit the
+0.097s this formula gives, and a missing scene — 3.5 **seconds** — does not.
+
+**Static-versus-moving was measured, not asserted.** The first instrument was
+wrong: comparing md5 hashes of the first and last frame reported `hold` and
+`cinematic_crop` as MOVING, because h264 decodes an I-frame and a P-frame of the
+same picture to slightly different pixels. Re-measured with RMSE: static ≤0.0006,
+moving ≥0.108 — three orders of magnitude apart.
+
+### Four defects found by running it rather than reading it
+
+Each is now pinned by a test that explains itself in its own comment:
+
+1. **The router refused the cheap tiers for every new production.** `STILL` and
+   `CAMERA_MOTION` required `stillImageId` to already exist, but the studio
+   generates the frame as part of the scene. Every scene fell through to
+   `PREMIUM_GENERATIVE` — the silent upgrade the router's own header forbids,
+   reached through a precondition rather than on purpose. Fixed by splitting
+   "has an image" from "can make one"; they stay separate because the difference
+   is money (an existing image is free and counts as reuse).
+2. **An unpriced paid tier was free.** `methodCostAcu` returned 0 when no price
+   was supplied, so premium passed every budget check whatever the budget, and
+   `needs_approval` — whose test was `costAcu > 0` — was unreachable. An unknown
+   price for a per-second provider now errs HIGH, and the director supplies the
+   real prices from the wallet.
+3. **A production reached COMPLETED having never left QUEUED.** The transition
+   was undeclared, `patchProject` reports a refusal by RETURNING `{ok:false}`,
+   and the director wrapped every call in `.catch(() => {})`, so nothing threw
+   and nothing was visible.
+4. **Three concurrent reservations of 40 ACU all succeeded against a 100 ACU
+   budget** — §25 asks for exactly the opposite — in code whose comment claimed
+   "one tick, no await between read and write". There were two.
+
+### Conflicts recorded rather than silently resolved
+
+- **§04's 55/25/15/5 method distribution is an assumption, not a measurement.**
+  `premiumShare` is computed from the routing that actually happened.
+- **§41's 80–95% saving is a target to validate.** Nothing publishes a savings
+  figure; `acuPerFinishedMinute` and `savedByReuseAcu` are the instrument.
+- **The spec's 21:9 means a 2,560-pixel panel; the timeline uses the true ratio**
+  (2520×1080), because a label that does not match the pixels is this
+  repository's recurring false-claim class.
+- **The spec assumes a renderer everywhere. Vercel has none** and a 60-second
+  ceiling. `renderCapability()` reports it; the production is blocked, not
+  failed. Studio work riding the existing queue needs `RenderPass` extended to
+  multiple inputs (a scene has an image AND audio) — Phase 3.
+- **The spec's twelve modes are offered as five.** `BUILDABLE_MODES` is the
+  honest set; the other seven are refused at creation with the phase they are
+  planned for, rather than becoming projects that never move. §43: do not
+  present placeholder buttons as completed features.
+
+### What is NOT claimed
+
+No live provider was exercised — there is no ElevenLabs, Veo or Sora key here,
+so narration was proved with audio files of known length and those three paths
+remain unverified. The scene frame is a composed brand backdrop, not a photoreal
+or illustrated scene. Three of ten animation methods execute. Nothing here is a
+finished Video Studio; it is Phase 1 and the Phase 2 vertical, working.
+
+✅ Code: `src/shared/video-timeline.ts`, `src/shared/animation-router.ts`,
+`src/backend/video-{compose,render-local,qc,scene-image,projects,budget,director}.ts`,
+`src/app/api/video/projects/route.ts`, `tests/video-studio.test.mjs`,
+`scripts/drive-video-studio.mjs`.
+📘 Blueprint: `docs/video-studio/IMPLEMENTATION_PLAN.md` §§0–10.
+📦 Backlog: Phases 3–7 — keyframe editing and transitions, character rigs and
+visemes, generated and premium footage, the multi-input `RenderPass` so studio
+work rides the existing worker queue, and a dashboard surface (the capability is
+reachable only by API in this change, and that is stated rather than hidden).

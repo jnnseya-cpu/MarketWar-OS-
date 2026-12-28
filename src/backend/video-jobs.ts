@@ -70,12 +70,29 @@ const RENDER_MINUTES: Record<VideoJobKind, number> = {
 };
 
 function priceRender(kind: VideoJobKind): number {
-  const providerCostGbp = RENDER_COST_PER_MIN_GBP * RENDER_MINUTES[kind];
+  return priceRenderMinutes(RENDER_MINUTES[kind]);
+}
+
+/**
+ * The same law, for an arbitrary number of processing minutes.
+ *
+ * The Video Studio renders SCENES, which are not one of the seven job kinds
+ * above and whose processing time depends on the scene's own length rather than
+ * a typical figure. It needs the identical derivation — the per-minute rate, 4×
+ * provider cost, and the net-profit floor — so it calls this rather than
+ * carrying its own copy of `RENDER_COST_PER_MIN_GBP`. One rate, two callers.
+ */
+export function priceRenderMinutes(minutes: number): number {
+  const m = Number.isFinite(minutes) && minutes > 0 ? minutes : 0;
+  const providerCostGbp = RENDER_COST_PER_MIN_GBP * m;
   return Math.max(
     requiredAcus(providerCostGbp).requiredAcus,
     minimumAcusFor({ providerCostGbp, persistsArtifact: true }).minAcus,
   );
 }
+
+/** The per-minute render rate this deployment believes it pays. */
+export function renderCostPerMinuteGbp(): number { return RENDER_COST_PER_MIN_GBP; }
 
 // What each job costs the customer, in ACUs (1 ACU = 1p).
 export const JOB_COST_ACU: Record<VideoJobKind, number> = {

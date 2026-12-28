@@ -210,6 +210,30 @@ export const ENV_TUNING: string[] = [
   "NEXT_PUBLIC_LEGAL_ENTITY_REGISTERED_ADDRESS",
   "FIRESTORE_EMULATOR_HOST",
   "FIRESTORE_EMULATOR_PROJECT",
+  // THE VIDEO STUDIO's five. None gates a feature and every one has a working
+  // default, which is why they are here rather than in ENV_CATALOGUE — an owner
+  // working through that list must not be handed five more things to set for a
+  // studio that already runs without them.
+  //
+  // FFMPEG_PATH / FFPROBE_PATH: where the binaries are, when they are not on
+  // PATH. The studio asks ONCE whether they exist and says plainly that it
+  // cannot render when they do not, rather than failing at the first scene.
+  "FFMPEG_PATH",
+  "FFPROBE_PATH",
+  // How long one ffmpeg invocation may run, default ten minutes. This is NOT a
+  // limit on effort — it is what makes effort possible, exactly as the effort
+  // law says: a render that hangs for ever consumes the whole invocation and
+  // the customer gets nothing, where a timeout hands the work to the next pass.
+  "VIDEO_RENDER_TIMEOUT_MS",
+  // How many scenes one invocation attempts before handing off, default 8. A
+  // serverless invocation dies at a fixed ceiling, so a long production is
+  // delivered by CONTINUING rather than by one heroic call.
+  "VIDEO_SCENES_PER_PASS",
+  // How much CPU a render burns as a multiple of the video's length, measured
+  // at about 0.2 on this build and defaulted conservatively to 0.35. It feeds
+  // the price, so a deployment on slower hardware can correct it rather than
+  // quietly losing margin on every render.
+  "VIDEO_RENDER_REALTIME_FACTOR",
   // How long one DNS query may take while a campaign waits on it, default 4s
   // with a single try. `backend/address-verify.ts` resolves every recipient
   // domain before a send, and the DEFAULT Node resolver retries for several
