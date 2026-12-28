@@ -5,6 +5,7 @@ import { requireAuth, cronAuthorised, rateLimit, clientKey } from "@/backend/gua
 import { renderCapability } from "@/backend/video-render-local";
 import { voiceConfigured, voiceBase, textToSpeech, MAX_TTS_CHARS } from "@/backend/voice";
 import { ffmpegCloudConfigured } from "@/backend/ffmpeg-cloud";
+import { workerActivity } from "@/backend/video-jobs";
 import { BUILDABLE_MODES, PRODUCTION_MODES } from "@/backend/video-projects";
 import { EXECUTABLE_METHODS } from "@/backend/video-director";
 import { priceCatalogue } from "@/backend/video-budget";
@@ -45,6 +46,7 @@ export async function GET(req: Request) {
   const wantsVoiceProbe = url.searchParams.get("probe") === "voice";
 
   const render = await renderCapability();
+  const worker = await workerActivity();
   const hosted = ffmpegCloudConfigured();
   const voiceKey = voiceConfigured();
 
@@ -66,6 +68,18 @@ export async function GET(req: Request) {
   // ---- rendering
   if (render.canRender) {
     working.push(`Rendering, locally: ${render.version}.`);
+  } else if (worker.configured && worker.lastCompletedAt) {
+    // CLEARED BY WORK DONE, NEVER BY CONFIGURATION PRESENT. The secret being
+    // set proves somebody typed it; a COMPLETED job proves a container claimed
+    // work, ran ffmpeg, uploaded a file and reported back. This endpoint exists
+    // because those two were being confused, so it must not confuse them here.
+    working.push(`Rendering, on a worker: one has completed a job (last at ${worker.lastCompletedAt}). Productions are queued here and finished there.`);
+  } else if (worker.configured) {
+    blockers.push(
+      worker.lastClaimAt
+        ? `A render worker is configured and has claimed work (last at ${worker.lastClaimAt}) but has never COMPLETED a job, so nothing proves it can finish one. Check the worker's logs.`
+        : "A render worker is configured but has never claimed a job, so nothing is draining the queue. Check that the container is running and that VIDEO_WORKER_SECRET matches on both sides.",
+    );
   } else {
     // THE HOSTED PIPELINE CANNOT STAND IN FOR THIS, and saying otherwise would
     // send the owner looking for a key that cannot help. Every camera move the
@@ -136,9 +150,20 @@ export async function GET(req: Request) {
       : "A production cannot be finished on this deployment. What is missing is listed in `blockers`, in the order it would stop you.",
     render: {
       localFfmpeg: render.canRender,
+      via: render.via,
       version: render.version || null,
       hostedPipelineConfigured: hosted,
       why: render.why,
+    },
+    worker: {
+      ...worker,
+      // THE DISTINCTION THIS ENDPOINT IS FOR, stated in the payload so nobody
+      // has to infer it: a secret proves somebody typed it, a claim proves a
+      // container is alive, and only a COMPLETED job proves it can finish one.
+      provenByCompletedWork: Boolean(worker.configured && worker.lastCompletedAt),
+      note: worker.configured
+        ? "Productions are queued here and rendered on the worker. `oldestQueuedAt` creeping upwards means nothing is draining the queue."
+        : "VIDEO_WORKER_SECRET is not set, so no worker can claim anything. See infra/render-node/README.md.",
     },
     narration: {
       keyPresent: voiceKey,

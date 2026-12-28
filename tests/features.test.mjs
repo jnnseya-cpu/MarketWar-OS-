@@ -602,8 +602,32 @@ test("video jobs: a permanently failed render REFUNDS the customer", async () =>
 
 test("video jobs: every job kind has a price and none is free", () => {
   for (const [kind, cost] of Object.entries(vj.JOB_COST_ACU)) {
+    // ONE EXEMPTION, AND IT IS NOT A DISCOUNT. A studio production is priced
+    // per scene by `video-budget.ts` — by length, method and quality — against
+    // a ceiling the customer authorises, and each scene settles what it spent as
+    // it renders. Charging it here as well would bill one video twice. The
+    // invariant "no render is free" still holds; the price lives in the module
+    // that knows what the render actually is. The test below proves it.
+    if (kind === "studio_production") { assert.equal(cost, 0, "a production must not be charged at the queue as well"); continue; }
     assert.ok(cost >= 1, `${kind} must cost something — rendering burns real CPU`);
   }
+});
+
+test("video jobs: a studio production is still priced — just by the scene, not the queue", async () => {
+  // THE OTHER HALF OF THE EXEMPTION ABOVE. Skipping a kind in a pricing test is
+  // only safe if something else proves that kind is paid for. Without this, the
+  // exemption would be the hole.
+  const vb = await import("../src/backend/video-budget.ts");
+  const est = vb.estimateProduction({
+    scenes: [{ sceneId: "s1", seconds: 30, method: "CAMERA_MOTION", newImages: 1, reusedImages: 0, narrationChars: 200, quality: "1080p" }],
+    planningCalls: 0,
+    quality: "1080p",
+  });
+  assert.ok(est.totalAcu > 0, "a production that renders must cost the customer something");
+  // And the render component specifically scales with the machine time it burns.
+  const cheap = vb.processingMinutes(60, "720p");
+  const dear = vb.processingMinutes(60, "2160p");
+  assert.ok(dear > cheap * 3, "4K burns over four times the CPU of 720p and must be priced for it");
 });
 
 // ---------------------------------------------------------------------------
@@ -1103,6 +1127,9 @@ test("routing: when a worker exists, a hosted failure leaves the job queued and 
 
 test("render pricing: every job kind clears the owner's 100% net profit floor", () => {
   for (const kind of Object.keys(vj.JOB_COST_ACU)) {
+    // Priced per scene by video-budget, not here — see the exemption above, and
+    // the test that proves a production is still paid for.
+    if (kind === "studio_production") continue;
     const v = ue2.verdictForPrice({
       retailAcus: vj.JOB_COST_ACU[kind],
       providerCostGbp: vj.RENDER_PROVIDER_COST_GBP[kind],
@@ -1120,6 +1147,9 @@ test("render pricing: a heavier render costs more — prices track processing ti
 
 test("render pricing: no render is free", () => {
   for (const [kind, cost] of Object.entries(vj.JOB_COST_ACU)) {
+    // See the exemption above: a studio production is billed per scene, by the
+    // module that knows its length, method and quality. Nothing is free.
+    if (kind === "studio_production") continue;
     assert.ok(cost >= 1, `${kind} must cost something — rendering burns real machine time`);
   }
 });

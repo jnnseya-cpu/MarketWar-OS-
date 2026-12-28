@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  enqueueVideoJob, getVideoJob, listVideoJobs, claimNextJob, completeVideoJob,
+  enqueueVideoJob, getVideoJob, listVideoJobs, claimNextJob, completeVideoJob, isRecipeKind, waitVideoJob,
   failVideoJob, reportProgress, JOB_COST_ACU, renderingAvailable, advanceBrandCloudJobs,
   type VideoJobKind,
 } from "@/backend/video-jobs";
@@ -44,7 +44,12 @@ export async function POST(req: NextRequest) {
   const action = s("action");
 
   // ---------------- worker actions ----------------
-  if (["claim", "progress", "complete", "fail"].includes(action)) {
+  // "wait" BELONGS IN THIS LIST. Without it the handler below is unreachable: a
+  // worker's wait falls through to the customer actions, which demand a brandId
+  // and a signed-in session, and a production short of ACUs would be left
+  // claimed until the stale lease expired. The same boundary defect that hid in
+  // KIND_SET — a value added on one side and not the other.
+  if (["claim", "progress", "complete", "fail", "wait"].includes(action)) {
     if (!workerAuthorised(req)) {
       return NextResponse.json({ error: "Worker only — set x-worker-secret." }, { status: 401 });
     }
@@ -55,6 +60,16 @@ export async function POST(req: NextRequest) {
       // The recipe is built here, from the single definition in
       // ffmpeg-recipes.ts, and handed over with the job — so a fix to the crop
       // maths or caption style ships without redeploying the container.
+      // A STUDIO PRODUCTION CARRIES NO PASSES. The worker is told so explicitly
+      // rather than being handed an empty array, which it could not tell apart
+      // from "this render has nothing to do" — it calls the director instead,
+      // which builds its own filtergraph per scene and is already restartable.
+      if (!isRecipeKind(job.kind)) {
+        return NextResponse.json({
+          job, passes: null, mode: "studio",
+          note: "Render this with the studio director: it owns the per-scene filtergraphs, bills per scene as it goes, and resumes where it stopped.",
+        });
+      }
       try {
         return NextResponse.json({ job, passes: buildRecipe(job.kind, job.params) });
       } catch (e) {
@@ -73,6 +88,14 @@ export async function POST(req: NextRequest) {
       if (!urls.length) return NextResponse.json({ error: "complete needs at least one outputUrl" }, { status: 400 });
       await completeVideoJob(jobId, urls);
       return NextResponse.json({ ok: true });
+    }
+    if (action === "wait") {
+      // NOT A FAILURE, so not the failure door. A production short of ACUs goes
+      // back on the queue with its attempt handed back, and a top-up continues
+      // it — the effort law, which says running out of money pauses work and
+      // never ends it.
+      const res = await waitVideoJob(jobId, s("reason") || "waiting for ACUs");
+      return NextResponse.json({ ok: res.ok, attempts: res.attempts });
     }
     const res = await failVideoJob(jobId, s("error") || "render failed");
     return NextResponse.json({ ok: true, ...res });
@@ -142,9 +165,12 @@ export async function GET() {
     renderVia: rendering.via,
     // Kinds that composite a second source need filter_complex, which the
     // hosted API does not support — they require the self-hosted worker.
-    hostedUnsupported: KINDS.filter((k) => hostedApiUnsupportedReason(k) !== null),
+    // Only kinds that HAVE a recipe can be asked this question. A studio
+    // production has none, so `hostedApiUnsupportedReason` would build nothing,
+    // find nothing to object to, and report the hosted API as able to run it.
+    hostedUnsupported: KINDS.filter((k) => isRecipeKind(k) && hostedApiUnsupportedReason(k) !== null),
     doctrine:
       "Vercel functions cannot run FFmpeg (60s ceiling, read-only disk, small bodies), so the app enqueues render work and a separate FFmpeg worker claims it, renders, uploads to Storage and reports back. Claiming is transactional so two workers never take one job; a job whose worker dies is re-claimed after 20 minutes; three failed attempts refunds the customer in full.",
-    deploy: "See worker/README.md — deploy the container to Cloud Run, Fly.io or Railway and set VIDEO_WORKER_SECRET on both sides.",
+    deploy: "See infra/render-node/README.md — deploy the container to Cloud Run, Fly.io or Railway and set VIDEO_WORKER_SECRET on both sides.",
   });
 }

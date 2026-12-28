@@ -949,3 +949,182 @@ test("processing minutes scale with both length and quality", () => {
   assert.equal(processingMinutes(0, "1080p"), 0, "no video is no work");
   assert.equal(processingMinutes(-5, "1080p"), 0, "negative length cannot buy credit");
 });
+
+// ---------------------------------------------------------------------------
+// THE RENDER HOST — the queue door a production goes through, and the money
+// rule that door exists to protect.
+// ---------------------------------------------------------------------------
+import {
+  enqueueStudioProduction, enqueueVideoJob, waitVideoJob, getVideoJob, isRecipeKind,
+  canRenderKind, JOB_COST_ACU, VIDEO_JOB_KINDS, jobFromStored, workerActivity,
+} from "../src/backend/video-jobs.ts";
+
+test("a studio production is never charged at the queue", () => {
+  // THE DEFECT THIS PREVENTS. `video-budget.ts` already prices a production per
+  // scene, the customer authorises a ceiling, and each scene settles what it
+  // actually spent. A second charge at enqueue would bill one video twice —
+  // once by the cost controller and once by the queue.
+  assert.equal(JOB_COST_ACU.studio_production, 0,
+    "a production is a carrier for work already paid for, not a purchase of its own");
+  for (const k of VIDEO_JOB_KINDS) {
+    if (k === "studio_production") continue;
+    assert.ok(JOB_COST_ACU[k] > 0, `${k} is a render bought on its own and must cost something`);
+  }
+});
+
+test("the paid enqueue door refuses a studio production outright", async () => {
+  // Not special-cased inside the money path — refused at it. A charge path with
+  // a branch that skips the charge is one edit from skipping it for everything.
+  const r = await enqueueVideoJob({ brandId: "b_test", kind: "studio_production", sourceUrl: "https://x/y.mp4" });
+  assert.equal(r.ok, false);
+  assert.match(String(r.error), /enqueueStudioProduction/,
+    "the refusal must name the door that IS correct, or the next caller guesses");
+});
+
+test("every job kind can be read back from a stored document", () => {
+  // NAMED EXPLICITLY, not only iterated. Checking "every kind in the list round
+  // trips" is self-referential: a kind deleted from the list stops being
+  // checked, so the test passes precisely when the defect is introduced. A
+  // mutation run proved exactly that, which is the same failure as a test
+  // matching its own prose.
+  assert.ok(VIDEO_JOB_KINDS.includes("studio_production"),
+    "the stored-kind list must contain studio_production or Firestore reads it back as null");
+  assert.equal(VIDEO_JOB_KINDS.length, 8, "a kind was added or removed — add it to this list and to the union");
+  for (const required of ["trim", "clips", "captions_burn", "brand", "broll", "bg_remove", "upscale", "studio_production"]) {
+    assert.ok(VIDEO_JOB_KINDS.includes(required), `${required} is missing from the stored-kind list`);
+  }
+
+  // THE BOUNDARY DEFECT. `jobFromStored` rejects any kind not in its set, and
+  // that set used to be a hand-written copy. A kind missing from it reads back
+  // as NULL from Firestore while passing every in-memory test.
+  for (const kind of VIDEO_JOB_KINDS) {
+    const back = jobFromStored({
+      id: "vj_x", brandId: "b", kind, status: "queued", sourceUrl: "", params: {},
+      outputUrls: [], chargedAcu: 0, attempts: 0, createdAt: "2026-01-01T00:00:00Z",
+    });
+    assert.ok(back, `${kind} must survive a round trip through storage`);
+    assert.equal(back.kind, kind);
+  }
+});
+
+test("a studio production needs a worker, and is never offered to the hosted API", () => {
+  const before = process.env.VIDEO_WORKER_SECRET;
+  const beforeCloud = process.env.FFMPEG_CLOUD_API_KEY;
+  try {
+    // With the hosted renderer configured and NO worker, the answer must still
+    // be no. `hostedApiUnsupportedReason` decides by inspecting a recipe's
+    // passes; a production has no recipe, so the pass list is empty and
+    // `[].every(...)` is vacuously TRUE — the hosted API would be reported as
+    // able to run the one thing it certainly cannot.
+    process.env.FFMPEG_CLOUD_API_KEY = "test-hosted-key";
+    delete process.env.VIDEO_WORKER_SECRET;
+    const no = canRenderKind("studio_production");
+    assert.equal(no.ok, false, "a hosted renderer must not be mistaken for a studio renderer");
+    assert.equal(no.via, null);
+    assert.match(no.reason, /filter_complex/, "the reason must say WHY the hosted service cannot do it");
+    assert.match(no.reason, /render-node/, "and must name where the worker comes from");
+
+    process.env.VIDEO_WORKER_SECRET = "test-worker-secret";
+    const yes = canRenderKind("studio_production");
+    assert.equal(yes.ok, true);
+    assert.equal(yes.via, "worker");
+  } finally {
+    if (before === undefined) delete process.env.VIDEO_WORKER_SECRET; else process.env.VIDEO_WORKER_SECRET = before;
+    if (beforeCloud === undefined) delete process.env.FFMPEG_CLOUD_API_KEY; else process.env.FFMPEG_CLOUD_API_KEY = beforeCloud;
+  }
+});
+
+test("queueing one production twice returns the same job, not a second one", async () => {
+  const before = process.env.VIDEO_WORKER_SECRET;
+  process.env.VIDEO_WORKER_SECRET = "test-worker-secret";
+  try {
+    const a = await enqueueStudioProduction({ brandId: "b_idem", projectId: "proj_idem" });
+    assert.equal(a.ok, true, a.error);
+    assert.equal(a.existing, undefined);
+
+    const b = await enqueueStudioProduction({ brandId: "b_idem", projectId: "proj_idem" });
+    assert.equal(b.ok, true);
+    // TWO WORKERS RENDERING ONE PRODUCTION WOULD BOTH BILL IT. The second call
+    // must hand back the first job, not mint another.
+    assert.equal(b.existing, true, "a production already queued is the same job");
+    assert.equal(b.job.id, a.job.id);
+
+    // A DIFFERENT production is a different job.
+    const c = await enqueueStudioProduction({ brandId: "b_idem", projectId: "proj_other" });
+    assert.notEqual(c.job.id, a.job.id);
+    // And so is the same project under a different brand — tenant isolation.
+    const d = await enqueueStudioProduction({ brandId: "b_other", projectId: "proj_idem" });
+    assert.notEqual(d.job.id, a.job.id, "one brand's production must never satisfy another's");
+  } finally {
+    if (before === undefined) delete process.env.VIDEO_WORKER_SECRET; else process.env.VIDEO_WORKER_SECRET = before;
+  }
+});
+
+test("with no worker, queueing a production is refused rather than parked", async () => {
+  const before = process.env.VIDEO_WORKER_SECRET;
+  delete process.env.VIDEO_WORKER_SECRET;
+  try {
+    const r = await enqueueStudioProduction({ brandId: "b_nw", projectId: "proj_nw" });
+    assert.equal(r.ok, false, "a queue nothing reads is where paid work goes to die");
+    assert.match(String(r.error), /worker/i);
+  } finally {
+    if (before === undefined) delete process.env.VIDEO_WORKER_SECRET; else process.env.VIDEO_WORKER_SECRET = before;
+  }
+});
+
+test("waiting for ACUs hands the attempt back instead of spending it", async () => {
+  const before = process.env.VIDEO_WORKER_SECRET;
+  process.env.VIDEO_WORKER_SECRET = "test-worker-secret";
+  try {
+    const q = await enqueueStudioProduction({ brandId: "b_wait", projectId: "proj_wait" });
+    assert.equal(q.ok, true, q.error);
+    const { claimNextJob } = await import("../src/backend/video-jobs.ts");
+
+    const claimed = await claimNextJob("test-worker");
+    assert.ok(claimed, "a queued job must be claimable");
+    assert.ok(claimed.attempts >= 1, "claiming spends an attempt");
+    const spent = claimed.attempts;
+
+    const w = await waitVideoJob(claimed.id, "waiting for 40 ACUs");
+    assert.equal(w.ok, true);
+    // THE EFFORT LAW. Three top-up waits must not exhaust MAX_ATTEMPTS and
+    // abandon a customer's production for a reason that was never a failure.
+    assert.equal(w.attempts, spent - 1, "a claim that waited is a claim that did not happen");
+
+    const back = await getVideoJob(claimed.id);
+    assert.equal(back.status, "queued", "the production waits on the queue, it does not fail");
+    assert.equal(back.claimedAt, null, "and it is claimable again at once");
+    assert.match(String(back.waitingFor), /ACU/);
+    // Telling a customer their video FAILED when it is waiting for them is a
+    // false statement about their video.
+    assert.ok(!back.error, "waiting is not an error and must not be recorded as one");
+  } finally {
+    if (before === undefined) delete process.env.VIDEO_WORKER_SECRET; else process.env.VIDEO_WORKER_SECRET = before;
+  }
+});
+
+test("worker activity distinguishes configured from actually working", async () => {
+  const before = process.env.VIDEO_WORKER_SECRET;
+  try {
+    delete process.env.VIDEO_WORKER_SECRET;
+    const off = await workerActivity();
+    assert.equal(off.configured, false);
+
+    process.env.VIDEO_WORKER_SECRET = "test-worker-secret";
+    const on = await workerActivity();
+    assert.equal(on.configured, true);
+    // A SECRET PROVES SOMEBODY TYPED IT. The health endpoint clears its blocker
+    // on `lastCompletedAt`, so these must be separate facts and not one.
+    assert.ok("lastCompletedAt" in on && "lastClaimAt" in on,
+      "configured, claimed and completed are three different claims about a worker");
+    assert.equal(typeof on.queued, "number");
+  } finally {
+    if (before === undefined) delete process.env.VIDEO_WORKER_SECRET; else process.env.VIDEO_WORKER_SECRET = before;
+  }
+});
+
+test("only the studio kind is exempt from having an FFmpeg recipe", () => {
+  for (const k of VIDEO_JOB_KINDS) {
+    assert.equal(isRecipeKind(k), k !== "studio_production", `${k} is on the wrong side of the recipe boundary`);
+  }
+});
