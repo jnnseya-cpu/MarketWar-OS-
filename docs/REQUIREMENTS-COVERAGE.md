@@ -15962,3 +15962,86 @@ transitions and drag-to-trim are Phase 3, and a drag handle that moved a clip th
 renderer then ignored would be worse than no handle.
 
 📦 Backlog: unchanged from §205, less the dashboard surface, which is now built.
+
+---
+
+## §207 — Ask the deployment, and do not sell what it cannot do
+
+**Requirement:** the owner's instruction — *"make sure it will [work] when we test
+in the actual platform"* — plus *"update all public information, marketing and
+other details on the public website."*
+
+### The problem this starts from
+
+The studio was proved on a container with ffmpeg and no provider keys. The live
+platform is the exact inverse: it has the keys and no ffmpeg. **Neither
+environment can answer "will it work for real" on its own**, and the answer is
+not something to reason out from two half-answers.
+
+### `GET /api/health/video-studio`
+
+So the deployment is asked. It returns `ready`, what is `working`, and an ordered
+list of `blockers` — and `?probe=voice` makes ONE real speech request, because
+`keyPresent: true` says a string is set in the environment, which is a different
+claim from *the provider accepts it*. A key that is revoked, out of credit or for
+the wrong account looks identical to a working one until something asks it to
+speak.
+
+It also catches the misconfiguration that would quietly invalidate every other
+answer: if `ELEVENLABS_BASE_URL` has been left pointing at a stand-in, "narration
+works" is true of the stand-in and false of the product. The endpoint reports the
+host and refuses to call it a pass.
+
+### Three defects, all mine, all found by driving
+
+| # | Defect | How it was caught |
+|---|---|---|
+| 1 | `requireAuth` returns `{ ok: true, enforced: false }` without Firebase Admin, so a gate reading `ok` alone is no gate on exactly the deployments mid-setup | Driving the built server signed out |
+| 2 | `cronAuthorised` returns `{ ok, reason }` — an **object**, always truthy — so `cronAuthorised(req) \|\| …` is `if (true)` | Counting the PROVIDER'S requests instead of believing the response |
+| 3 | The test guarding #2 scanned the whole file, so it matched the source comment *explaining* the bug and failed for the wrong reason | Reading the assertion message |
+
+`/api/health/email` carries a long comment about having been found open for
+exactly reason #1. I made the same mistake in the same directory, and the only
+reason it did not ship is that the provider's own request count was read rather
+than the reassuring JSON. **Three anonymous probes now reach the provider zero
+times; one authorised probe reaches it exactly once.**
+
+### The remedy that named nothing
+
+`renderCapability()` told customers rendering "runs on the worker container
+(infra: worker/)". **There is no `infra/worker/` and there never was.** A remedy
+naming something that does not exist is worse than no remedy: it sends somebody
+looking for a thing they will not find, and reads as though the capability is one
+deployment away. It now names the real constraint.
+
+And a correction to my own first draft of the new endpoint, which told an owner
+that `FFMPEG_CLOUD_API_KEY` would help: **it would not.** The hosted service
+cannot run `filter_complex` (`hostedApiUnsupportedReason` has said so all along)
+and every camera move the studio makes is one. Finishing productions needs a host
+with ffmpeg installed. Saying otherwise would have sent the owner shopping for a
+key that cannot work.
+
+### Public information
+
+- **`ENGINE_REGISTRY`** gains the Video Studio, so the developers page, the
+  engine count and the public catalogue all update from one edit rather than
+  three hand-written copies. 58 → 59 engines; 200 → 201 routes; 69 → 70
+  dashboard surfaces. All three are COUNTED by the test, never typed.
+- **A new feature page**, `why-your-marketing-video-takes-a-week`, written from
+  the measured numbers: the 1.0/2.5/6.0s narration producing 1.70/3.20/6.70s
+  against a storyboard that said 4.00s, and the second run costing zero.
+- **It is the first page ever to use `requiresCapability`.** That field was built
+  so "the first page that DOES need one cannot quietly be mailed to somebody who
+  cannot use it" — the weekly newsletter will not sell this to a reader whose
+  deployment has video dark. Every previous page left it unset, correctly.
+- **No savings figure**, per §41. The page sells the timing argument and the
+  price-before-you-authorise, both of which are measured.
+- **The limit is on the page, not buried**: the backdrop is composed brand
+  artwork, not photoreal footage, and finishing a video needs a host with ffmpeg.
+
+### The honest gate on promoting this
+
+Until the platform runs somewhere with ffmpeg, a customer who clicks Produce on
+the live site gets the blocker message rather than a video. The product says so
+plainly and the feature page states the limit — but **this is a launch gate on
+marketing the Video Studio, not a detail**, and it is recorded here as one.
