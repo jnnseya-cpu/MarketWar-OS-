@@ -663,3 +663,122 @@ test("the composition varies with the seed but is always a declared one", () => 
     assert.ok(["wide", "close", "horizon", "vignette", "radial", "diagonal", "layered", "spotlight"].includes(c), c);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NARRATION — the pass that turns a scene's words into audio.
+//
+// No voice key exists in CI, so what is tested here is everything that happens
+// AROUND the provider call: what is charged, what is never charged twice, how a
+// script too long to say at once is divided, and whether the identity of a piece
+// of narration includes the voice it is spoken in.
+// ---------------------------------------------------------------------------
+import {
+  narrationCacheKey, splitForSpeech, narrateScene, narrateScenes,
+} from "../src/backend/video-narration.ts";
+import { MAX_TTS_CHARS, billableUnits } from "../src/backend/voice.ts";
+
+test("the same words in the same voice are the same audio, and a voice change is not", () => {
+  const text = "MarketWar finds the conversation and drafts the reply.";
+  assert.equal(narrationCacheKey(text), narrationCacheKey(text), "the cache must hit on identical input");
+  assert.equal(narrationCacheKey(text), narrationCacheKey(`  ${text}  `), "whitespace is not a different script");
+
+  // THE DEFECT THIS PINS: keying on the text alone serves yesterday's voice for
+  // today's production the moment the customer changes voice, and it looks like
+  // the cache working rather than like a bug.
+  assert.notEqual(
+    narrationCacheKey(text, { voiceId: "alice" }),
+    narrationCacheKey(text, { voiceId: "bob" }),
+    "a different voice is different audio",
+  );
+  assert.notEqual(
+    narrationCacheKey(text, { voiceId: "alice", speed: 1 }),
+    narrationCacheKey(text, { voiceId: "alice", speed: 1.1 }),
+    "a different speed is different audio",
+  );
+  assert.notEqual(narrationCacheKey(text), narrationCacheKey(`${text} And it sends nothing.`));
+});
+
+test("a script too long to say at once is split, never truncated", () => {
+  const sentence = "This is one sentence of roughly sixty characters in length. ";
+  const long = sentence.repeat(200); // ~12,000 chars — well past the provider limit
+  const parts = splitForSpeech(long);
+
+  assert.ok(parts.length > 1, "a 12,000-character script must not be one request");
+  for (const p of parts) assert.ok(p.length <= MAX_TTS_CHARS, `piece of ${p.length} exceeds the provider limit`);
+
+  // THE EFFORT LAW: "a truncated completion is not a result". Every word must
+  // survive the split — this compares the content, not just the length.
+  const rejoined = parts.join(" ").replace(/\s+/g, " ").trim();
+  const original = long.replace(/\s+/g, " ").trim();
+  assert.equal(rejoined, original, "splitting must lose nothing");
+});
+
+test("a single sentence longer than the limit is still said", () => {
+  // No full stop to break on anywhere — the sentence-boundary path cannot help.
+  const monster = "word ".repeat(Math.ceil((MAX_TTS_CHARS * 2.5) / 5));
+  const parts = splitForSpeech(monster);
+  assert.ok(parts.length >= 3, "it must be divided rather than refused");
+  for (const p of parts) assert.ok(p.length <= MAX_TTS_CHARS);
+  assert.ok(!parts.some((p) => /\bwor$|^ord\b/.test(p)), "a split must not land inside a word");
+});
+
+test("a short script is one request, and an empty one is none", () => {
+  assert.deepEqual(splitForSpeech("Hello."), ["Hello."]);
+  assert.deepEqual(splitForSpeech(""), []);
+  assert.deepEqual(splitForSpeech("   "), []);
+});
+
+test("the quoted price and the charged price come from one arithmetic", () => {
+  // The estimate quotes `per1000(chars) * ACTION_COST_ACU.voice`; the charge is
+  // `billableUnits(text) * ACTION_COST_ACU.voice`. If these two ever disagree the
+  // customer is quoted one number and billed another, which is the single worst
+  // thing a cost controller can do.
+  for (const len of [1, 999, 1000, 1001, 2500, 5000]) {
+    const text = "x".repeat(len);
+    assert.equal(billableUnits(text), Math.max(1, Math.ceil(len / 1000)), `units for ${len} chars`);
+  }
+});
+
+test("with no voice connected a scene is reported silent, not failed, and costs nothing", async () => {
+  // There is no ELEVENLABS_API_KEY in CI, which is exactly the case under test.
+  const r = await narrateScene({
+    spender: null, brandId: "brand_test",
+    text: "This scene has words but there is no voice to say them.",
+    outDir: "/tmp",
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "no_key", "a missing key is not a provider failure");
+  assert.equal(r.acu, 0, "nothing may be charged for a call that never happened");
+  assert.match(r.error, /silent/i, "the customer must be told what they are not getting");
+});
+
+test("a scene with no narration asks for nothing", async () => {
+  const r = await narrateScene({ spender: null, brandId: "brand_test", text: "   ", outDir: "/tmp" });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, "no_text");
+  assert.equal(r.acu, 0);
+});
+
+test("the narration pass stops asking once the answer cannot change", async () => {
+  // Twelve scenes, no key. A loop that asks the provider twelve times to be told
+  // the same thing twelve times is twelve wasted round trips that tell the
+  // customer nothing new — and on the insufficient-funds path, twelve chances to
+  // charge for a pass that cannot run.
+  const scenes = Array.from({ length: 12 }, (_, i) => ({ id: `s${i}`, narration: `Scene ${i} speaks.` }));
+  const out = await narrateScenes({ spender: null, brandId: "brand_test", scenes, outDir: "/tmp" });
+  assert.equal(out.acu, 0);
+  assert.equal(out.spokenCount, 0);
+  assert.equal(out.notes.length, 1, "it must give up after the first unchangeable answer");
+  assert.equal(out.notes[0].reason, "no_key");
+  assert.equal(Object.keys(out.paths).length, 0);
+});
+
+test("scenes without narration are skipped rather than reported as problems", async () => {
+  const out = await narrateScenes({
+    spender: null, brandId: "brand_test",
+    scenes: [{ id: "a", narration: "" }, { id: "b", narration: "   " }],
+    outDir: "/tmp",
+  });
+  assert.equal(out.notes.length, 0, "a scene with nothing to say is not a fault");
+  assert.equal(out.waitingForFunds, false);
+});

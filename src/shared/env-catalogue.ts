@@ -229,6 +229,19 @@ export const ENV_TUNING: string[] = [
   // serverless invocation dies at a fixed ceiling, so a long production is
   // delivered by CONTINUING rather than by one heroic call.
   "VIDEO_SCENES_PER_PASS",
+  // WHICH VOICE A PRODUCTION SPEAKS IN, and on which model. Unset falls back to
+  // the voice engine's own defaults, which every ElevenLabs account has, so a
+  // deployment that never sets these still narrates.
+  "MW_NARRATION_VOICE_ID",
+  "MW_NARRATION_MODEL_ID",
+  // WHERE SPEECH REQUESTS GO. This exists so the narration path can be DRIVEN
+  // against a stand-in that speaks the provider's contract rather than only
+  // reasoned about — `drive:video-studio` §17 uses it on loopback. It carries
+  // the same two rules as ANTHROPIC_BASE_URL and for the same reason: it is
+  // read from the environment only, never from a request, and a non-HTTPS value
+  // anywhere but 127.0.0.1 is REFUSED rather than honoured, because the API key
+  // rides in a header on every call.
+  "ELEVENLABS_BASE_URL",
   // How much CPU a render burns as a multiple of the video's length, measured
   // at about 0.2 on this build and defaulted conservatively to 0.35. It feeds
   // the price, so a deployment on slower hardware can correct it rather than

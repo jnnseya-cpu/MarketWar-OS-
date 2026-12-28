@@ -15875,3 +15875,90 @@ finished Video Studio; it is Phase 1 and the Phase 2 vertical, working.
 visemes, generated and premium footage, the multi-input `RenderPass` so studio
 work rides the existing worker queue, and a dashboard surface (the capability is
 reachable only by API in this change, and that is stated rather than hidden).
+
+---
+
+## §206 — The Video Studio gets a screen, and learns to speak
+
+**Requirement:** §01's "do not create a disconnected application", §43's "do not
+present placeholder buttons as completed features", and rule 7 of the engineering
+directive — *build vertically; one finished vertical beats ten half-built ones.*
+§205 left the vertical one segment short: the studio was reachable only by API,
+which is the same condition Market Listening was in for months.
+
+### What shipped
+
+| Piece | Where | Note |
+|---|---|---|
+| The screen | `src/app/dashboard/video-studio/page.tsx` | Brief → storyboard → price → authorisation → production → QC, on ONE page |
+| Navigation | `src/components/Sidebar.tsx`, `src/shared/i18n-fr.ts` | French included, per the premier-translation directive |
+| Narration | `src/backend/video-narration.ts` | Content-addressed cache, sentence-boundary splitting, refund on failure |
+| The seam | `src/backend/voice.ts` → `voiceBase()` | Same two rules as `anthropicBase()`: environment only, HTTPS except loopback |
+| Capability | `/api/video/projects` `capability` | Now answers whether this deployment can SPEAK as well as render |
+
+### The three decisions worth recording
+
+**1. The page asks before it offers.** `capability` is the first call the screen
+makes, and its answer decides what the screen is allowed to show. Where rendering
+is impossible — no ffmpeg on Vercel, a 60-second ceiling — there is no disabled
+button with a tooltip; the reason IS the control. Likewise narration: with a
+voice connected, scene length is *measured* from the audio, and without one it is
+*estimated* from the word count. Those are different products and the page says
+which one the customer is getting.
+
+**2. Narration goes through `spendAcus`, not a new path.** The wallet already
+documents this repository's oldest defect — a value that exists on one side of a
+boundary and never crosses it — in the specific form of four engines that debited
+directly and so did not know staff are exempt. Adding a fifth would have been
+writing that bug again, deliberately, with the comment explaining it directly
+above. The charge is `billableUnits × ACTION_COST_ACU.voice`: the identical
+arithmetic `estimateScene` quotes, so the price shown and the price taken cannot
+drift. The refund is what `spendAcus` *reported* charging, never the price
+recomputed — a staff caller is charged 0, and refunding the computed cost would
+mint ACUs into a wallet that paid nothing.
+
+**3. The voice is part of the cache key.** Keying narration on its text alone
+would serve yesterday's voice for today's production the moment a customer
+changes voice — and it would look like the cache working rather than like a bug.
+
+### Proven, not asserted
+
+Driven against a stand-in on loopback that speaks the provider's contract and
+returns real MP3 bytes made by ffmpeg — a real socket, a real request with the
+key in its header, real audio read back (`drive:video-studio` §17, plus a
+24-check driver kept in scratch):
+
+- A 3-scene production narrated itself: **3 provider calls, 102 ACU**. The same
+  storyboard again: **0 calls, 0 ACU, 3 lines reused.**
+- Each scene followed its **narration** (4.75s) rather than its storyboard
+  (4.00s), and the finished film was the measured sum of its segments —
+  14.321s against 14.300s, inside a derived tolerance of 0.097s.
+- A 12,000-character script became 3 provider calls and one joined file of the
+  right total length; **every character was sent**.
+- With the provider dead: reported as a provider failure, **0 ACU owed**.
+- With no key at all: reported as *silent*, not failed, and nothing charged.
+
+### Two defects this exposed, both mine
+
+**`speaks` is not "this scene has narration".** It means a character's mouth
+moves on screen, which needs a viseme library and a lip-sync method. Setting it
+on an ordinary voice-over made the router refuse every scene — and the router
+was right. The field is now documented where it is declared, because the next
+caller would have made the same mistake.
+
+**My instrument was wrong again, in the familiar direction.** The driver derived
+the expected film length from the tone length the stand-in was *asked* for, and
+failed by 0.221s — because an MP3 encoder adds its own delay and padding, so the
+file is ~0.05s longer than the sine it encoded. The video was right. The check
+now measures the segments on disk rather than re-deriving a number.
+
+### Still not true
+
+No live ElevenLabs, Veo or Sora call has ever been made from this container —
+the owner's keys are on the deployment, not here — so the narration path is
+proved against the provider's *contract* and not against the provider. There is
+still no timeline editor: the timeline is real and shown, but keyframes,
+transitions and drag-to-trim are Phase 3, and a drag handle that moved a clip the
+renderer then ignored would be worse than no handle.
+
+📦 Backlog: unchanged from §205, less the dashboard surface, which is now built.

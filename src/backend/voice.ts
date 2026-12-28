@@ -17,7 +17,33 @@ if (typeof window !== "undefined") {
 // Money: speech is billed per character and dubbing per minute, so callers meter
 // with the unit count (ceil(chars/1000), ceil(minutes)) rather than a flat 1.
 
-const API = "https://api.elevenlabs.io/v1";
+const DEFAULT_API = "https://api.elevenlabs.io/v1";
+
+/**
+ * Where speech requests are delivered.
+ *
+ * This exists so the narration path can be DRIVEN — against a stand-in that
+ * speaks the provider's contract and returns real audio bytes — rather than
+ * only reasoned about. It is the same seam, with the same two rules, that
+ * `anthropicBase()` in `gateway.ts` already carries, and they are not
+ * negotiable here either:
+ *
+ *   • ENVIRONMENT ONLY. Never read from a request, body, header or stored
+ *     document. Redirecting provider traffic is a deployment decision.
+ *   • HTTPS, EXCEPT ON LOOPBACK. The API key travels in the `xi-api-key`
+ *     header on every call, so a plain-http override anywhere but
+ *     127.0.0.1/localhost would put a live credential on the wire in clear.
+ *     A bad value is REFUSED and the default used — never silently honoured.
+ */
+export function voiceBase(): string {
+  const raw = (process.env.ELEVENLABS_BASE_URL || "").trim();
+  if (!raw) return DEFAULT_API;
+  let url: URL;
+  try { url = new URL(raw); } catch { return DEFAULT_API; }
+  const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return DEFAULT_API;
+  return url.origin + url.pathname.replace(/\/+$/, "");
+}
 
 // Flash is ~half the credit cost of the multilingual model at broadcast quality
 // for narration, which is what almost every marketing voiceover is.
@@ -40,7 +66,7 @@ export function billableUnits(text: string): number {
 }
 
 async function call(path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`${API}${path}`, {
+  return fetch(`${voiceBase()}${path}`, {
     ...init,
     headers: { "xi-api-key": key(), ...(init.headers || {}) },
   });

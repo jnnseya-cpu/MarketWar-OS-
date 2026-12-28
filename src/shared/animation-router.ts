@@ -62,6 +62,15 @@ export type SceneRequirement = {
   /** How many characters must appear and be animated. 0 for a product or graphic. */
   characters: number;
   /** The scene has spoken dialogue that must be lip-synchronised to a face. */
+  /**
+   * A character's MOUTH MOVES ON SCREEN in this scene.
+   *
+   * NOT "this scene has narration". Voice-over is narration laid over pictures
+   * and needs no lip-sync at all; this field means visible dialogue, which
+   * requires a viseme library and one of the lip-sync methods. Confusing the two
+   * makes the router refuse every scene of an ordinary narrated video — which it
+   * is right to do, because nothing here can animate a mouth.
+   */
   speaks: boolean;
   /** The camera moves (push, pan, tilt, dolly). Independent of subject motion. */
   cameraMove: boolean;

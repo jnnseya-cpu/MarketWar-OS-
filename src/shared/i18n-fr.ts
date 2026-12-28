@@ -81,6 +81,7 @@ export const FR: Readonly<Record<string, string>> = {
   "SEO Blog Studio": "Studio de blog SEO",
   "VisualStrike AI": "VisualStrike AI",
   "Video War Room": "Salle de guerre vidéo",
+  "Video Studio (brief to MP4)": "Studio vidéo (du brief au MP4)",
   "Landing Pages": "Pages de destination",
   "Conversion Architect": "Architecte de conversion",
   "Publish Center": "Centre de publication",
