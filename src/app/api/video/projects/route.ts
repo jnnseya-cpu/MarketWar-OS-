@@ -13,6 +13,8 @@ import { routeProduction } from "@/shared/animation-router";
 import { renderCapability } from "@/backend/video-render-local";
 import { resolveBrandAccess } from "@/backend/brand-access";
 import { rateLimit, clientKey } from "@/backend/guard";
+import { voiceConfigured } from "@/backend/voice";
+import { ACTION_COST_ACU } from "@/backend/wallet";
 
 // THE VIDEO STUDIO — the customer-facing contract.
 //
@@ -74,6 +76,17 @@ export async function POST(req: NextRequest) {
       buildableModes: BUILDABLE_MODES,
       executableMethods: EXECUTABLE_METHODS,
       prices: priceCatalogue(),
+      // WHETHER A PRODUCTION CAN SPEAK. Without this the page cannot tell the
+      // customer the truth about narration: scene length is MEASURED from the
+      // audio when there is a voice and ESTIMATED from the word count when
+      // there is not, and those are different products.
+      narration: {
+        available: voiceConfigured(),
+        why: voiceConfigured()
+          ? "Scenes are narrated for real and their length is measured from the audio."
+          : "No voice is connected, so scenes are rendered silent and their length is estimated from the word count.",
+        acuPer1000Chars: ACTION_COST_ACU.voice,
+      },
     });
   }
 
@@ -214,7 +227,16 @@ export async function POST(req: NextRequest) {
     case "produce": {
       const p = await getProject(s("projectId"), brandId);
       if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
-      const out = await produce({ brandId, projectId: p.id, maxScenes: n("maxScenes") });
+      const out = await produce({
+        brandId, projectId: p.id, maxScenes: n("maxScenes"),
+        // NARRATION IS ON for a real customer request, and the caller is carried
+        // across so the staff-exemption rule is the platform's one rule rather
+        // than a fifth answer invented here. `narrate` is explicit rather than
+        // implied by having a caller: a paid provider call should be something a
+        // door asked for, not something it got because it happened to be signed in.
+        narrate: true,
+        spender: access,
+      });
       // A hand-off is a SUCCESS. 202 says "more to do", not "something broke".
       const status = out.status === "completed" ? 200
         : out.status === "rendered_scenes" ? 202

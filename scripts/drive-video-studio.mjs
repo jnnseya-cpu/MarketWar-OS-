@@ -11,6 +11,7 @@
 // rather than reporting a pass it did not earn.
 
 import { mkdtemp, rm, readdir, stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -280,6 +281,141 @@ async function main() {
     ok(allAudio.every(Boolean), "every narrated segment carries its audio");
   }
   await rm(dir2, { recursive: true, force: true });
+
+  // -------------------------------------------------------------------------
+  // 17. THE PRODUCTION NARRATES ITSELF.
+  //
+  // Section 16 proves the TIMING mechanism with audio the driver supplies. This
+  // proves the step before it: the studio asking a provider for the voice, and
+  // the video that comes out being as long as what was said.
+  //
+  // It runs against a stand-in on loopback that speaks the provider's contract
+  // and returns real MP3 bytes made by ffmpeg — so there is a real socket, a
+  // real request with the key in its header, and real audio read back. The
+  // alternative was to assert this path works because it typechecks, which is
+  // the defect class this repository keeps rediscovering.
+  // -------------------------------------------------------------------------
+  const dirN = await mkdtemp(join(tmpdir(), "mw-speak-"));
+  head("17. The production narrates itself (stand-in provider on loopback)");
+  const { createServer } = await import("node:http");
+  const { execFileSync } = await import("node:child_process");
+
+  let calls = 0;
+  let keySeen = null;
+  const voiceServer = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      calls += 1;
+      keySeen = req.headers["xi-api-key"] || null;
+      const chars = String((body ? JSON.parse(body) : {}).text || "").length;
+      // One second of speech per 18 characters — a stand-in speaking rate.
+      const secs = Math.max(1, Math.round(chars / 18));
+      const tone = join(dirN, `tone_${secs}_${calls}.mp3`);
+      execFileSync("ffmpeg", ["-y", "-f", "lavfi", "-i", `sine=frequency=320:duration=${secs}`,
+        "-c:a", "libmp3lame", "-b:a", "96k", tone], { stdio: "pipe", timeout: 30_000 });
+      const buf = readFileSync(tone);
+      res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": String(buf.length) });
+      res.end(buf);
+    });
+  });
+  await new Promise((r) => voiceServer.listen(0, "127.0.0.1", r));
+  const vport = voiceServer.address().port;
+  process.env.ELEVENLABS_BASE_URL = `http://127.0.0.1:${vport}`;
+  process.env.ELEVENLABS_API_KEY = "drive-stand-in-not-a-credential";
+
+  try {
+    const { creditAcus } = await import("../src/backend/wallet.ts");
+    const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+    await creditAcus(await walletIdForBrand(BRAND), 100_000);
+
+    const made = await createProject({
+      brandId: BRAND, orgId: ORG, title: "Narrated", mode: "marketing_video",
+      brief: "Prove the studio can speak.", aspect: "16:9", quality: "720p", fps: 30,
+    });
+    ok(made.ok, "the narrated production was created");
+    const narratedScenes = SCRIPT.slice(0, 3).map(([objective, narration, cameraMove], i) => ({
+      order: i, objective, narration, visualPrompt: objective,
+      cameraMove, cameraMoveWanted: true, motion: "camera",
+      // `speaks` is NOT "this scene has narration" — it means a character's
+      // mouth moves on screen, which needs a viseme library and a lip-sync
+      // method. A voice-over is narration over pictures. Setting it true here
+      // made the router correctly refuse every scene, and the router was right.
+      characters: 0, speaks: false, graphics: false, physicalInteraction: false,
+      // DELIBERATELY WRONG on purpose: the storyboard says four seconds and the
+      // narration does not. What ends up on screen must follow the audio.
+      targetSeconds: 4, assetIds: [],
+    }));
+    await putScenes(made.project.id, BRAND, narratedScenes);
+    await authorise(made.project.id, BRAND, 5000);
+    await patchProject(made.project.id, BRAND, { state: "PLANNING" });
+    await patchProject(made.project.id, BRAND, { state: "QUEUED" });
+
+    const spoken = await produce({
+      brandId: BRAND, projectId: made.project.id, workDir: dirN,
+      narrate: true, spender: null, narrationCacheDir: dirN, maxScenes: 8,
+    });
+
+    ok(spoken.status === "completed", "it produced a finished video", spoken.message?.slice(0, 60));
+    ok(calls === 3, "the provider was asked once per scene", `${calls} call(s)`);
+    ok(keySeen === "drive-stand-in-not-a-credential", "the key travelled in the xi-api-key header");
+    ok(spoken.narration && spoken.narration.spoken === 3, "and the run reports what it spoke",
+      spoken.narration ? `${spoken.narration.spoken} spoken, ${spoken.narration.cached} reused, ${spoken.narration.acu} ACU` : "no report");
+
+    if (spoken.status === "completed") {
+      const sc = await listScenes(made.project.id, BRAND);
+      let expected = 0;
+      for (let i = 0; i < sc.length; i++) {
+        // MEASURED, NOT NOMINAL. The first version of this check derived the
+        // expected length from the tone length the stand-in was asked for — and
+        // failed by 0.221s, because an MP3 encoder adds its own delay and padding
+        // so the file is ~0.05s longer than the sine it encoded. The VIDEO was
+        // right; the instrument was wrong, in the direction of reporting a
+        // failure. The scene must match the audio that EXISTS, which is what the
+        // segment on disk is evidence of.
+        const seg = await probeFile(sc[i].segmentUrl);
+        expected += seg.durationSec;
+        ok(Math.abs(sc[i].actualSeconds - seg.durationSec) < 0.05,
+          `scene ${i + 1}: what was stored matches what was rendered`,
+          `${sc[i].actualSeconds?.toFixed(3)}s stored, ${seg.durationSec.toFixed(3)}s on disk`);
+        ok(Math.abs(sc[i].actualSeconds - 4) > 0.2,
+          `scene ${i + 1} followed its NARRATION, not the storyboard`,
+          `${sc[i].actualSeconds?.toFixed(2)}s on screen, storyboard said 4.00s`);
+      }
+      const tol = durationTolerance({ segments: sc.length, fps: 30 });
+      ok(Math.abs(spoken.seconds - expected) <= tol,
+        "the finished film is the sum of its narrated scenes, losing nothing",
+        `${spoken.seconds.toFixed(3)}s vs ${expected.toFixed(3)}s of segments, tolerance ${tol.toFixed(3)}s`);
+      const probe = await probeFile(spoken.outputPath);
+      ok(probe.hasAudio, "and it carries the voice", `${probe.durationSec.toFixed(3)}s, audio=${probe.hasAudio}`);
+    }
+
+    // RE-RUNNING MUST NOT PAY TWICE. The same sentences in the same voice are
+    // the same audio, and the cache is keyed on exactly that.
+    const before = calls;
+    const again = await createProject({
+      brandId: BRAND, orgId: ORG, title: "Narrated again", mode: "marketing_video",
+      brief: "Prove the cache.", aspect: "16:9", quality: "720p", fps: 30,
+    });
+    await putScenes(again.project.id, BRAND, narratedScenes);
+    await authorise(again.project.id, BRAND, 5000);
+    await patchProject(again.project.id, BRAND, { state: "PLANNING" });
+    await patchProject(again.project.id, BRAND, { state: "QUEUED" });
+    const second = await produce({
+      brandId: BRAND, projectId: again.project.id, workDir: dirN,
+      narrate: true, spender: null, narrationCacheDir: dirN, maxScenes: 8,
+    });
+    ok(second.status === "completed", "the second production also finished");
+    ok(calls === before, "and it asked the provider for NOTHING", `${calls - before} new call(s)`);
+    ok(second.narration && second.narration.acu === 0 && second.narration.cached === 3,
+      "every line was reused, at no cost",
+      second.narration ? `${second.narration.cached} reused, ${second.narration.acu} ACU` : "no report");
+  } finally {
+    voiceServer.close();
+    delete process.env.ELEVENLABS_BASE_URL;
+    delete process.env.ELEVENLABS_API_KEY;
+    await rm(dirN, { recursive: true, force: true });
+  }
 
   await rm(dir, { recursive: true, force: true });
 

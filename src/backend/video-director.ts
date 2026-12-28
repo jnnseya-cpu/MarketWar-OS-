@@ -57,6 +57,8 @@ import {
 } from "@/backend/video-compose";
 import { renderTo, probeFile, measureLoudness, measureBlack, renderCapability } from "@/backend/video-render-local";
 import { runQc, type QcReport } from "@/backend/video-qc";
+import { narrateScenes, type NarrationSettings } from "@/backend/video-narration";
+import type { Spender } from "@/backend/wallet";
 import { renderSceneFrame } from "@/backend/video-scene-image";
 import { framesFor, type Timeline } from "@/shared/video-timeline";
 
@@ -76,9 +78,18 @@ export const SCENES_PER_PASS = Number(process.env.VIDEO_SCENES_PER_PASS || 8);
  */
 export const EXECUTABLE_METHODS: AnimationMethod[] = ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION"];
 
+/** What the narration pass did, reported whatever the production's outcome. */
+export type NarrationReport = {
+  spoken: number;
+  cached: number;
+  acu: number;
+  /** Scenes that got no audio, and why. A silent scene is reported, never hidden. */
+  notes: { sceneId: string; reason: string; error: string }[];
+};
+
 export type DirectorOutcome =
-  | { status: "rendered_scenes"; done: number; remaining: number; message: string }
-  | { status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string }
+  | { status: "rendered_scenes"; done: number; remaining: number; message: string; narration?: NarrationReport }
+  | { status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string; narration?: NarrationReport }
   | { status: "paused_for_funds"; shortfallAcu: number; message: string }
   | { status: "blocked"; reason: string; message: string }
   | { status: "failed"; reason: string; message: string };
@@ -90,8 +101,28 @@ export type ProduceOptions = {
   workDir?: string;
   /** Brand colours for the procedural scene frames. */
   palette?: { primary: string; secondary?: string; accent?: string; mood?: "dark" | "light" };
-  /** Narration audio per scene, if it has been synthesised. sceneId → file path. */
+  /**
+   * Narration audio per scene, if the CALLER already has it. sceneId → path.
+   *
+   * Supplying this skips synthesis entirely, which is what the driver does to
+   * prove the timing mechanism without a voice key.
+   */
   narrationPaths?: Record<string, string>;
+  /**
+   * Who is asking, for the staff-exemption rule. The brand's wallet pays either
+   * way; this only decides whether it is charged.
+   */
+  spender?: Spender | null;
+  /**
+   * Synthesise narration for scenes that have none. Off by default, so no caller
+   * reaches a paid provider by accident — the driver proves the timing mechanism
+   * with supplied audio and never spends anything.
+   */
+  narrate?: boolean;
+  /** The voice this production speaks in. */
+  narration?: NarrationSettings;
+  /** Where synthesised audio is kept BETWEEN runs, so a re-run says nothing twice. */
+  narrationCacheDir?: string;
   /** A music bed, already on disk. */
   musicPath?: string;
   musicVolume?: number;
@@ -254,6 +285,8 @@ async function runStages(
   const pending = scenes.filter((s) => !s.segmentUrl || s.status !== "rendered");
   const limit = Math.max(1, Math.min(Number(opts.maxScenes) || SCENES_PER_PASS, 60));
 
+  let narrationReport: NarrationReport | undefined;
+
   if (pending.length) {
     const stageErr = await setStage(project, "RENDERING_SCENES");
     if (stageErr) return { status: "blocked", reason: "bad_state", message: stageErr };
@@ -268,13 +301,63 @@ async function runStages(
       return { status: "paused_for_funds", shortfallAcu: held.shortfall || share, message: held.error };
     }
 
+    // ---- NARRATION BEFORE PICTURES.
+    //
+    // The scene's length is MEASURED from its audio (`sceneSecondsFromAudio`),
+    // so the voice has to exist before the frame is animated. Doing it the other
+    // way round renders to an estimated length and then has audio that does not
+    // fit it, which is the "value that exists on one side of a boundary and
+    // never crosses it" defect in its most expensive form: you pay for both.
+    //
+    // The batch's reservation already covers this — `estimateScene` prices the
+    // narration per scene — so nothing extra is held here. What IS added is the
+    // actual narration spend to this batch's settlement, so the production's
+    // ledger shows what was really paid rather than only the render cost.
+    let narrationAcu = 0;
+    const voicePaths: Record<string, string> = { ...(opts.narrationPaths || {}) };
+
+    if (opts.narrate) {
+      const toSay = batch.filter((sc) => sc.narration?.trim() && !voicePaths[sc.id]);
+      if (toSay.length) {
+        const said = await narrateScenes({
+          spender: opts.spender ?? null,
+          brandId: project.brandId,
+          scenes: toSay.map((sc) => ({ id: sc.id, narration: sc.narration })),
+          outDir: dir,
+          cacheDir: opts.narrationCacheDir,
+          settings: opts.narration,
+        });
+        Object.assign(voicePaths, said.paths);
+        narrationAcu = said.acu;
+        narrationReport = { spoken: said.spokenCount, cached: said.cachedCount, acu: said.acu, notes: said.notes };
+
+        if (said.waitingForFunds) {
+          // The wallet, not the production's ceiling. What was already said is
+          // KEPT — it is cached under its content key, so the top-up continues
+          // from here rather than paying for those sentences twice.
+          await release(project.id, project.brandId, share);
+          if (narrationAcu > 0) await settle(project.id, project.brandId, 0, narrationAcu, 0);
+          await setStage(project, "PAUSED");
+          return {
+            status: "paused_for_funds",
+            shortfallAcu: 0,
+            message: `Narration stopped for want of ACUs. ${said.cachedCount + said.spokenCount} scene(s) already have their voice and will not be charged again — top up and the production continues from there.`,
+          };
+        }
+      }
+    }
+
+    const sceneOpts: ProduceOptions = { ...opts, narrationPaths: voicePaths };
+
     let spent = 0;
     for (const scene of batch) {
       const n = scenes.findIndex((s) => s.id === scene.id) + 1;
-      const r = await renderOneScene(scene, { dir, frame, fps, palette, methods, opts }, sceneAcu[scene.id] ?? 0);
+      const r = await renderOneScene(scene, { dir, frame, fps, palette, methods, opts: sceneOpts }, sceneAcu[scene.id] ?? 0);
       if (!r.ok) {
         // Nothing reached a provider, so nothing is owed for this scene.
         await release(project.id, project.brandId, share - spent);
+        // Narration that WAS produced is still owed for, whatever the picture did.
+        if (narrationAcu > 0) await settle(project.id, project.brandId, 0, narrationAcu, 0);
         await patchScene(project.id, scene.id, project.brandId, { status: "failed", error: r.error });
         await patchProject(project.id, project.brandId, { state: "FAILED", error: `Scene ${n}: ${r.error}` });
         return { status: "failed", reason: "scene_render", message: `Scene ${n} did not render: ${r.error}` };
@@ -288,7 +371,7 @@ async function runStages(
         animationMethod: methods[scene.id] || "STILL",
       });
     }
-    await settle(project.id, project.brandId, share, spent, 0);
+    await settle(project.id, project.brandId, share, spent + narrationAcu, 0);
 
     const remaining = pending.length - batch.length;
     if (remaining > 0) {
@@ -297,12 +380,14 @@ async function runStages(
         done: batch.length,
         remaining,
         message: `${batch.length} scene(s) rendered, ${remaining} to go. The production continues on the next pass — nothing already rendered will be done again.`,
+        narration: narrationReport,
       };
     }
   }
 
   // ---- every scene is rendered. Assemble.
-  return assembleFinished(project, dir, opts);
+  const finished = await assembleFinished(project, dir, opts);
+  return finished.status === "completed" ? { ...finished, narration: narrationReport } : finished;
 }
 
 /**

@@ -31,6 +31,7 @@ import {
   Crosshair,
   Factory,
   FileText,
+  Film,
   Flame,
   Gauge,
   Globe,
@@ -123,6 +124,7 @@ export const NAV = [
       { href: "/dashboard/blog", label: "SEO Blog Studio", icon: ScrollText, adminOnly: true },
       { href: "/dashboard/product-engine", label: "VisualStrike AI", icon: Cpu },
       { href: "/dashboard/video", label: "Video War Room", icon: Clapperboard },
+      { href: "/dashboard/video-studio", label: "Video Studio (brief to MP4)", icon: Film },
       // Landing & publish.
       { href: "/dashboard/landing-pages", label: "Landing Pages", icon: Flame },
       { href: "/dashboard/landing-builder", label: "Conversion Architect", icon: LayoutTemplate },
