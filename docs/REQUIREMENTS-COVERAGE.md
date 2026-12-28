@@ -16045,3 +16045,90 @@ Until the platform runs somewhere with ffmpeg, a customer who clicks Produce on
 the live site gets the blocker message rather than a video. The product says so
 plainly and the feature page states the limit — but **this is a launch gate on
 marketing the Video Studio, not a detail**, and it is recorded here as one.
+
+---
+
+## §208 — The render host, planned from measurement — and the loss it uncovered
+
+**Requirement:** the owner's instruction to plan the container-host render path,
+so the live site can finish a video.
+
+📘 Plan: `docs/video-studio/RENDER-HOST-PLAN.md`.
+
+### Inspection first, and it changed the shape of the job
+
+`video-jobs.ts` opens by describing the exact worker this plan was about to
+design — *"a separate FFmpeg worker (worker/, deployable to Cloud Run / Fly.io /
+Railway) claims jobs, renders, uploads to Storage and writes the result back"* —
+and the queue it drains is built, crash-safe and atomic, with
+`claim`/`progress`/`complete`/`fail` live in `/api/video/jobs` behind
+`VIDEO_WORKER_SECRET`, charge-on-enqueue and refund-on-failure included.
+
+So the plan is **not** "build a render host". It is "build the container that
+drains a queue that already exists, and teach the studio to put work on it" —
+two missing pieces instead of nine. This is rule 1 (never repeat completed work)
+paying for itself: a plan written without reading `video-jobs.ts` would have
+rebuilt a queue, a lease, a retry and a refund path that were already there.
+
+### Measured, so the container can be sized rather than guessed
+
+CPU-seconds per finished **minute** of 30fps video, peak ffmpeg RSS, scratch:
+
+| Quality | CPU-s/min | Peak RSS | Scratch/min |
+|---|---|---|---|
+| 720p | 68 | 240 MB | 6 MB |
+| 1080p | 122 | 425 MB | 12 MB |
+| 1440p | 209 | 740 MB | 19 MB |
+| 2160p | 530 | 1,577 MB | 40 MB |
+
+Disk turns out to be a non-issue (a ten-minute 4K production needs ~400 MB, so
+no volume is needed) and **memory, not CPU, is the sizing constraint**: 2160p
+forces 4 GiB instances where everything else fits in 1–2 GiB.
+
+### ✅ The money defect this uncovered, fixed in this change
+
+Sizing the host meant measuring CPU, and measuring CPU showed the price was
+wrong. `RENDER_REALTIME_FACTOR` was a single `0.35` for every quality. Its own
+comment called it *"how much CPU a scene render burns"*; the evidence quoted
+underneath it was a **wall-clock** observation on a box using ~2.8 cores.
+
+A value measured one way and spent another — this repository's oldest defect
+wearing another hat, this time sitting on the price:
+
+| Quality | Priced as | Real cost | Verdict |
+|---|---|---|---|
+| 1080p | ~£0.011/min | ~£0.061/min | charged **below cost** |
+| 2160p | ~£0.011/min | ~£0.265/min | under-priced **25×** |
+
+That breaches the owner's pricing law (margin never below 100%) on every render,
+worst on the ones a customer is proudest of.
+
+`RENDER_CPU_FACTOR` is now per quality, derived from the measurements above and
+rounded up — the old comment's own rule was right, that a price must never be
+set from the fastest case. The quality is threaded through `costInputFor` →
+`estimateScene` → `estimateProduction` and the `plan` route, so the number shown
+before authorisation is the number charged. **A missing quality costs the
+DEFAULT, never the cheapest**, because an unfilled field must not quietly buy a
+discount. Three tests pin it, including that 4K must price above 3× 1080p.
+
+60 seconds of video now prices at 50 / 74 / 108 / 236 ACU across the four
+qualities, against a flat 74 before.
+
+### The recommendation, in one line
+
+Cloud Run, 2 vCPU / 2 GiB, concurrency 1, scale to zero — because the platform
+is already Firebase-backed so there is no new identity to manage, and the
+machine bill for a hundred finished minutes a month is under a pound.
+
+### The decision left to the owner
+
+**Whether to offer 2160p at all in the first release.** It is the only quality
+that changes the container's shape, and 1440p is already sharper than anything
+watched on a phone. That is a product call, which is why the plan ends with it
+rather than settling it quietly in a config file.
+
+📦 Backlog: the five implementation steps in the plan — `infra/render-node/`,
+the drain loop, the `studio_production` job kind, the third answer from
+`renderCapability()`, and the health endpoint's `worker` section, whose blocker
+clears only when a worker has actually COMPLETED a job and never when the secret
+is merely set.

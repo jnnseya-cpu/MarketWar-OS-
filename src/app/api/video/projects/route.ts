@@ -195,7 +195,13 @@ export async function POST(req: NextRequest) {
       });
       const methods: Record<string, never> = {};
       for (const d of routing.decisions) if (d.outcome === "routed" && d.sceneId) (methods as Record<string, unknown>)[d.sceneId] = d.method;
-      const estimate = estimateProduction({ scenes: costInputFor(scenes, methods), planningCalls: 0 });
+      // The quality travels with the plan, or the number the customer is shown
+      // before authorising is not the number they would be charged.
+      const estimate = estimateProduction({
+        scenes: costInputFor(scenes, methods, p.quality),
+        planningCalls: 0,
+        quality: p.quality,
+      });
       return NextResponse.json({
         routing: {
           byMethod: routing.byMethod,

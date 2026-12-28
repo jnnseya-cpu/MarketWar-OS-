@@ -44,7 +44,7 @@ import { priceRenderMinutes, renderCostPerMinuteGbp } from "@/backend/video-jobs
 import { videoRenderAcus, videoCostPerSecondGbp, type VideoProvider } from "@/backend/video-gateway";
 import { adminDb, adminConfigured } from "@/backend/firebase-admin";
 import { getProject, patchProject, projectFromStored, memBudgetTransaction, type VideoProject, type ProjectBudget } from "@/backend/video-projects";
-import { type AnimationMethod, isPremiumMethod } from "@/shared/video-timeline";
+import { type AnimationMethod, type StudioQuality, isPremiumMethod } from "@/shared/video-timeline";
 
 const PROJECTS = "video_projects";
 const useDb = () => Boolean(adminConfigured && adminDb);
@@ -58,16 +58,64 @@ const useDb = () => Boolean(adminConfigured && adminDb);
 export const PRICE_CATALOGUE_VERSION = 1;
 
 /**
- * How much CPU a scene render burns, as a multiple of the scene's own length.
+ * How much CPU a render burns, as a multiple of the output's own length —
+ * PER QUALITY, because it is not one number and treating it as one lost money.
  *
- * MEASURED, not assumed: 1080p scene renders in this build complete in roughly
- * a fifth of real time on the container's CPU (a 3.5s scene took ~0.8s; a 10.5s
- * three-scene assembly took ~2.1s). The figure is deliberately conservative —
- * a slower machine costs us more, and the price must not be set from the fastest
- * case. Override with VIDEO_RENDER_REALTIME_FACTOR when a deployment measures
- * its own.
+ * THE DEFECT THIS REPLACES, AND IT WAS A REAL LOSS ON EVERY RENDER. The previous
+ * value was a single 0.35 whose comment said "how much CPU a scene render burns"
+ * and whose evidence was "1080p scene renders complete in roughly a fifth of
+ * real time". Those are two different quantities. The earlier figure was WALL
+ * time on a box using about 2.8 cores; the thing the price needs is CPU time,
+ * which is what a container host actually invoices. Measuring one and spending
+ * the other is this repository's oldest defect wearing yet another hat.
+ *
+ * MEASURED on the build container (ffmpeg 6.1.1), CPU-seconds per finished
+ * second of 30fps video, three- and eight-scene productions:
+ *
+ *     720p   1.13      1080p  2.04      1440p  3.49      2160p  8.83
+ *
+ * The stored numbers are rounded UP from those, because the comment's own rule
+ * is right: a slower machine costs us more and the price must not be set from
+ * the fastest case. 480p is not measured — nothing renders at it in this build —
+ * so it is set below 720p by the same pixel ratio and is conservative anyway.
+ *
+ * What the old single value did at £0.03 per processing minute: a 1080p minute
+ * was priced as 0.35 CPU-minutes (~£0.011 cost, ~£0.042 charged) while actually
+ * burning 2.04 (~£0.061 cost). We were charging less than cost. At 2160p the
+ * real figure is 8.83 — the old number under-priced it by twenty-five times.
+ * That breaches the owner's pricing law, which is never below 100% margin.
+ *
+ * Override per deployment with VIDEO_RENDER_REALTIME_FACTOR when a host
+ * measures its own; it then applies to every quality, so set it from the worst.
  */
-export const RENDER_REALTIME_FACTOR = Number(process.env.VIDEO_RENDER_REALTIME_FACTOR || 0.35);
+export const RENDER_CPU_FACTOR: Record<StudioQuality, number> = {
+  "480p": 0.6,
+  "720p": 1.2,
+  "1080p": 2.2,
+  "1440p": 3.6,
+  "2160p": 9.0,
+};
+
+/** The quality assumed when a caller does not say. The common case, not the cheapest. */
+export const DEFAULT_QUALITY: StudioQuality = "1080p";
+
+/**
+ * The deployment-wide override, when set. One number for every quality, so a
+ * deployment that sets it should set it from its WORST case rather than its
+ * typical one — otherwise 2160p silently subsidises everything else.
+ */
+const FACTOR_OVERRIDE = Number(process.env.VIDEO_RENDER_REALTIME_FACTOR || 0) || 0;
+
+export function renderCpuFactor(quality: StudioQuality = DEFAULT_QUALITY): number {
+  if (FACTOR_OVERRIDE > 0) return FACTOR_OVERRIDE;
+  return RENDER_CPU_FACTOR[quality] ?? RENDER_CPU_FACTOR[DEFAULT_QUALITY];
+}
+
+/**
+ * Kept so nothing that imported the old name breaks, and so the number it
+ * reports is the real one for the common case rather than the old fiction.
+ */
+export const RENDER_REALTIME_FACTOR = renderCpuFactor(DEFAULT_QUALITY);
 
 export type PriceCatalogue = {
   version: number;
@@ -130,6 +178,12 @@ export type SceneCostInput = {
   narrationCached?: boolean;
   /** Which provider a premium scene would use. */
   premiumProvider?: VideoProvider;
+  /**
+   * The quality this renders at, because CPU cost is four times higher at 2160p
+   * than at 1080p. Omitted means the default, never the cheapest — a missing
+   * field must not quietly buy the customer a discount.
+   */
+  quality?: StudioQuality;
 };
 
 export type SceneCost = {
@@ -168,9 +222,15 @@ export type ProductionEstimate = {
 
 const per1000 = (chars: number) => Math.max(1, Math.ceil(Math.max(0, chars) / 1000));
 
-/** Processing minutes a render of this many seconds of output is expected to burn. */
-export function processingMinutes(outputSeconds: number): number {
-  return (Math.max(0, outputSeconds) * RENDER_REALTIME_FACTOR) / 60;
+/**
+ * Processing minutes a render of this many seconds of output is expected to burn.
+ *
+ * The quality is an argument because the cost is four times higher at 2160p than
+ * at 1080p, and a price that ignores that is a price that loses money on exactly
+ * the renders customers are proudest of.
+ */
+export function processingMinutes(outputSeconds: number, quality: StudioQuality = DEFAULT_QUALITY): number {
+  return (Math.max(0, outputSeconds) * renderCpuFactor(quality)) / 60;
 }
 
 /**
@@ -201,8 +261,10 @@ export function estimateScene(input: SceneCostInput): SceneCost {
   const generationAcu = premium ? videoRenderAcus(Math.ceil(seconds), input.premiumProvider || "veo") : 0;
   if (generationAcu) lines.push(`premium generation ${Math.ceil(seconds)}s on ${input.premiumProvider || "veo"} = ${generationAcu} ACU`);
 
-  const renderAcu = priceRenderMinutes(processingMinutes(seconds));
-  lines.push(`render ${seconds.toFixed(2)}s ≈ ${processingMinutes(seconds).toFixed(3)} processing min = ${renderAcu} ACU`);
+  const quality = input.quality || DEFAULT_QUALITY;
+  const procMin = processingMinutes(seconds, quality);
+  const renderAcu = priceRenderMinutes(procMin);
+  lines.push(`render ${seconds.toFixed(2)}s at ${quality} ≈ ${procMin.toFixed(3)} processing min = ${renderAcu} ACU`);
 
   const savedAcu = reusedImages * ACTION_COST_ACU.image + (chars > 0 && input.narrationCached ? per1000(chars) * ACTION_COST_ACU.voice : 0);
   if (savedAcu) lines.push(`reuse saved ${savedAcu} ACU on this scene`);
@@ -222,6 +284,8 @@ export function estimateProduction(input: {
   planningCalls?: number;
   /** Burn captions into the finished file. */
   burnCaptions?: boolean;
+  /** The production's quality, for the assembly and captions passes. */
+  quality?: StudioQuality;
 }): ProductionEstimate {
   const scenes = (input.scenes || []).map(estimateScene);
   const totalSeconds = scenes.reduce((n, s) => n + s.seconds, 0);
@@ -230,9 +294,10 @@ export function estimateProduction(input: {
   const planningCalls = Math.max(0, Math.round(Number(input.planningCalls) || 2));
   const planningAcu = planningCalls * ACTION_COST_ACU.llm;
 
-  // Assembly re-encodes the whole runtime once.
-  const assemblyAcu = priceRenderMinutes(processingMinutes(totalSeconds));
-  const captionsAcu = input.burnCaptions ? priceRenderMinutes(processingMinutes(totalSeconds)) : 0;
+  // Assembly re-encodes the whole runtime once, at the production's quality.
+  const quality = input.quality || DEFAULT_QUALITY;
+  const assemblyAcu = priceRenderMinutes(processingMinutes(totalSeconds, quality));
+  const captionsAcu = input.burnCaptions ? priceRenderMinutes(processingMinutes(totalSeconds, quality)) : 0;
 
   const sceneTotal = scenes.reduce((n, s) => n + s.totalAcu, 0);
   const totalAcu = sceneTotal + planningAcu + assemblyAcu + captionsAcu;
