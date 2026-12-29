@@ -28,14 +28,21 @@ const ci = readFileSync(new URL(".github/workflows/ci.yml", ROOT), "utf8");
 
 const gates = Object.keys(pkg.scripts).filter((k) => k.startsWith("check:")).sort();
 
-test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE TWELVE THAT WERE BUILT", () => {
-  assert.ok(gates.length >= 12, `only ${gates.length} gates — one has been removed: ${gates.join(", ")}`);
-  // Named individually, because "there are twelve" stays true when one is
+test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE THIRTEEN THAT WERE BUILT", () => {
+  assert.ok(gates.length >= 13, `only ${gates.length} gates — one has been removed: ${gates.join(", ")}`);
+  // Named individually, because "there are thirteen" stays true when one is
   // swapped for another.
   for (const required of [
     "check:advisories", "check:casts", "check:contrast", "check:controls",
     "check:exposure", "check:indexes", "check:key-reads", "check:layers",
     "check:lock", "check:orphans", "check:palette", "check:register",
+    // THE DEPLOYMENT GATE. The render-node image copies only src/backend,
+    // src/shared and infra/render-node, and installs with --omit=dev. Nothing
+    // else in this repository would notice an import that breaks either rule:
+    // typecheck, the gates, the tests and the drivers all run against the full
+    // checkout with every dependency installed, so the failure would first
+    // appear inside a container, on a customer's paid production.
+    "check:render-node",
   ]) {
     assert.ok(gates.includes(required), `${required} has gone from package.json`);
   }

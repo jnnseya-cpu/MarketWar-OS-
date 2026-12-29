@@ -16269,3 +16269,105 @@ Four steps, in `infra/render-node/SETUP-CHECKLIST.md`. The last one is the only
 one that proves anything: produce one short video and check that
 `worker.provenByCompletedWork` turns true. Everything before it proves
 configuration.
+
+---
+
+## §210 — Close the one unverified step, and gate the image against itself
+
+**Requirement:** the owner's instruction to keep building and to deploy.
+
+### On deploying: what was possible here, and what was not
+
+Said plainly rather than implied. This container has `gcloud` but **no
+credentialed account**, and a docker **client** but **no daemon** — so neither
+`gcloud run jobs create` nor `docker build` can run from here, and the cloud
+deploy stays the owner's one command with the owner's own credentials. No
+credential was requested, and none should be pasted into a conversation.
+
+What *was* possible was to make the deployment artefact provable rather than
+merely written, which is the part that fails on a first deploy. Two things came
+out of that.
+
+### ✅ 1. `check:render-node` — the thirteenth gate
+
+The image copies only `src/backend`, `src/shared` and `infra/render-node`, and
+installs with `npm ci --omit=dev`. Both are correct and both are fragile the
+same way: **nothing in this repository stopped somebody adding an import the
+image does not contain.** Such a defect would pass typecheck, the gates, the
+tests and every driver — all of which run against the full checkout with every
+dependency installed — and would first appear as a module-not-found **inside a
+running container, on a customer's already-paid production.**
+
+The gate walks the worker's real transitive import graph and asserts:
+
+1. every `src/` file it reaches is under a path the Dockerfile `COPY`s;
+2. every bare package it reaches is a runtime `dependency`, not a
+   `devDependency` that `--omit=dev` strips;
+3. the prefixes this check assumes are the ones the Dockerfile actually copies —
+   because a check whose expectations live only in the checker passes happily
+   while the thing it describes changes underneath it.
+
+Today: **50 `src/` files and 2 packages, all present.** Wired into
+`npm run verify`, the CI workflow and `tests/gate-wall.test.mjs` (now asserting
+thirteen, named individually). Three mutations all bite: an import of
+`src/components/ui.tsx`, `firebase-admin` demoted to a devDependency, and the
+Dockerfile dropping its `COPY src/shared` line.
+
+**And the gate's own first version was broken in the way it exists to prevent.**
+Its import regex used `[\s\S]*?` between `import` and `from`, which crosses line
+boundaries — so prose inside a string that happened to contain `from "…"` was
+extracted as a package name. It failed loudly reporting that `"is the secret
+set"` and `"that model does not exist"` were missing dependencies. A check that
+reads its own surroundings as data is worse than no check: it fails on nothing
+and trains you to ignore it. Fixed by forbidding quotes and semicolons inside the
+import clause, so each match stays within one statement.
+
+### ✅ 2. The upload is no longer unverified
+
+§209 recorded, honestly, that `uploadPublicMedia` could not be exercised here
+because there is no Firebase service account — and that storing a finished file
+therefore remained unproven. **That gap is now closed.**
+
+`scripts/drive-render-node.mjs` §8 drives **the whole vertical — claim → fetch →
+ffmpeg → upload → complete** — against a stand-in Google Cloud Storage that
+validates an upload exactly as the real one does: the multipart envelope, md5,
+and **crc32c over the bytes received**. That last one is what makes it a real
+test rather than a rubber stamp: the GCS client computes crc32c over what it
+sent and compares it with what the server reports, and on a mismatch it
+**DELETEs the object and rolls back** — which is precisely what happened on the
+first three attempts here, with `uploadPublicMedia` returning null.
+
+What it proves, measured: **1 upload, 45,979 bytes stored** under
+`video-render/`, the job **COMPLETED (not failed)** with exactly one output URL,
+that URL a Firebase download-token URL carrying `alt=media` and a token, pointing
+at the object actually stored, and **no log line containing the worker secret or
+the service-account key.** Mutation-proven: deleting `alt=media` from
+`storage.ts` makes the section fail — verified by doing it. (The first attempt at
+that mutation edited the wrong one of the two occurrences and the section passed,
+which is its own small lesson about mutating by line rather than by function.)
+
+The throwaway TLS certificate and RSA key the stand-in needs are generated into a
+temp directory at run time, never written to the repository, and authorise
+nothing anywhere. `NODE_EXTRA_CA_CERTS` trusts that one local certificate — which
+is adding a trusted CA, not disabling verification; TLS verification was never
+switched off.
+
+### 📦 What is STILL unverified, and it is now a small thing
+
+**A real Google bucket and its IAM**, and whether the returned URL is publicly
+readable in the wild. A stand-in proves our side of the contract — the right
+bytes, to the right path, a correctly formed URL — never Google's. Step 4 of
+`infra/render-node/SETUP-CHECKLIST.md` is what proves that, and it is also the
+only step that proves the worker can finish a customer's video at all.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| **13** structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:render-node` | **ALL CHECKS PASSED — 40 checks, 8 sections** |
+| `tests/gate-wall.test.mjs` | 8 pass, 0 fail (thirteen gates, in verify and in CI) |
+| Four mutations (3 of the gate, 1 of the upload URL) | **all four bite** |
+| Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |

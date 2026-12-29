@@ -224,7 +224,11 @@ but a worker is connected"**, shown when `VIDEO_WORKER_SECRET` is set and a
 worker has claimed a job recently. The Produce button then enqueues and the page
 polls, exactly as the existing Render Farm does.
 
-**Step 5 — ✅ prove it, then delete the blocker.**
+**Step 5 — ✅ prove it, then delete the blocker.** Proven to the end: `npm run
+drive:render-node` now renders, **uploads** and completes a job against a
+stand-in Storage that validates crc32c exactly as Google's does, and
+`check:render-node` is a CI gate that fails if the worker ever imports something
+the image does not contain.
 `GET /api/health/video-studio` (built in §207) gains a `worker` section: last
 claim time, jobs in queue, oldest queued age. The `blockers` array loses its
 ffmpeg entry only when a worker has actually completed a job — **not** when the
