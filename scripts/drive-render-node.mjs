@@ -28,14 +28,16 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 const SECRET = "drive-secret-" + Math.random().toString(36).slice(2, 10);
 let failures = 0;
+let proven = 0;
 
 function check(label, cond, detail = "") {
-  if (cond) console.log(`  ok   ${label}${detail ? ` — ${detail}` : ""}`);
+  if (cond) { proven++; console.log(`  ok   ${label}${detail ? ` — ${detail}` : ""}`); }
   else { failures++; console.log(`  FAIL ${label}${detail ? ` — ${detail}` : ""}`); }
 }
 
@@ -552,7 +554,97 @@ try {
     }
   }
 
-  console.log(failures === 0 ? "\nALL CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);
+  // -------------------------------------------------------------------------
+  section(10, "The customer's own path: Produce on a node with no ffmpeg");
+  // -------------------------------------------------------------------------
+  {
+    // THE SHAPE A VERCEL NODE ACTUALLY HAS, which no test had ever used: no
+    // ffmpeg, a worker secret set. The route must return 202 QUEUED — not a
+    // refusal, and not a charge. This runs in a child process because
+    // `FFMPEG_PATH` is read when video-render-local is first imported, and
+    // `renderCapability()` caches its probe.
+    const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const probePath = join(dir, "route-probe.mjs");
+    await writeFile(probePath, `
+import { createProject, putScenes, patchProject, getProject } from ${JSON.stringify(`${root}/src/backend/video-projects.ts`)};
+import { authorise } from ${JSON.stringify(`${root}/src/backend/video-budget.ts`)};
+import { creditAcus } from ${JSON.stringify(`${root}/src/backend/wallet.ts`)};
+import { walletIdForBrand } from ${JSON.stringify(`${root}/src/backend/brand-access.ts`)};
+import { renderCapability } from ${JSON.stringify(`${root}/src/backend/video-render-local.ts`)};
+const { POST } = await import(${JSON.stringify(`${root}/src/app/api/video/projects/route.ts`)});
+
+const BRAND = "brand_route_probe";
+const out = { cap: await renderCapability() };
+await creditAcus(await walletIdForBrand(BRAND), 20000);
+const created = await createProject({
+  brandId: BRAND, orgId: "org_route_probe", title: "Route", mode: "marketing_video",
+  brief: "Queued, not refused.", aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+});
+const pid = created.project.id;
+await putScenes(pid, BRAND, [0, 1].map((i) => ({
+  order: i, objective: "P" + i, description: "P" + i, narration: "Scene " + (i + 1) + ".",
+  visualPrompt: "card " + i, cameraMove: "hold", cameraMoveWanted: false, motion: "none",
+  characters: 0, speaks: false, graphics: false, physicalInteraction: false,
+  targetSeconds: 3, estimatedAcu: 0, assetIds: [], transition: "cut",
+})));
+await authorise(pid, BRAND, 5000);
+await patchProject(pid, BRAND, { state: "PLANNING" });
+await patchProject(pid, BRAND, { state: "QUEUED" });
+
+const call = async () => {
+  const res = await POST(new Request("https://local/api/video/projects", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "produce", brandId: BRAND, projectId: pid }),
+  }));
+  return { status: res.status, body: await res.json() };
+};
+out.first = await call();
+out.second = await call();
+out.budget = (await getProject(pid, BRAND)).budget;
+console.log("PROBE_RESULT " + JSON.stringify(out));
+`, "utf8");
+
+    const probe = (env) => new Promise((res) => {
+      const c = spawn(process.execPath, ["--import", "tsx", probePath], {
+        cwd: root, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"],
+      });
+      let o = "";
+      c.stdout.on("data", (d) => { o += d; });
+      c.stderr.on("data", (d) => { o += d; });
+      c.on("close", () => {
+        const m = /PROBE_RESULT (\{.*\})/.exec(o);
+        res(m ? JSON.parse(m[1]) : { error: o.slice(-400) });
+      });
+    });
+
+    const withWorker = await probe({ FFMPEG_PATH: "/nonexistent/ffmpeg", VIDEO_WORKER_SECRET: "probe-secret" });
+    check("with no ffmpeg, the capability says 'worker', not 'impossible'",
+      withWorker.cap?.canRender === false && withWorker.cap?.via === "worker", JSON.stringify(withWorker.cap || withWorker.error).slice(0, 160));
+    check("Produce returns 202 QUEUED, not a refusal", withWorker.first?.status === 202, String(withWorker.first?.status));
+    check("and hands back a job id", /^vj_/.test(String(withWorker.first?.body?.jobId || "")), String(withWorker.first?.body?.jobId));
+    check("the customer is told nothing has been charged", /charged/i.test(String(withWorker.first?.body?.message || "")), String(withWorker.first?.body?.message || "").slice(0, 90));
+    check("NOTHING WAS ACTUALLY CHARGED", withWorker.budget?.actualAcu === 0 && withWorker.budget?.reservedAcu === 0,
+      `actual=${withWorker.budget?.actualAcu} reserved=${withWorker.budget?.reservedAcu}`);
+    // Pressing Produce twice must not make two jobs: two workers rendering one
+    // production would both bill it.
+    check("pressing Produce twice returns the SAME job", withWorker.second?.body?.existing === true, JSON.stringify(withWorker.second?.body?.existing));
+    check("and it is the same id", withWorker.second?.body?.jobId === withWorker.first?.body?.jobId,
+      `${withWorker.first?.body?.jobId} vs ${withWorker.second?.body?.jobId}`);
+
+    const noWorker = await probe({ FFMPEG_PATH: "/nonexistent/ffmpeg", VIDEO_WORKER_SECRET: "" });
+    check("with no ffmpeg AND no worker, the capability says 'none'",
+      noWorker.cap?.via === "none", JSON.stringify(noWorker.cap || noWorker.error).slice(0, 160));
+    check("Produce is refused with 409, not silently queued", noWorker.first?.status === 409, String(noWorker.first?.status));
+    check("and the refusal explains itself", String(noWorker.first?.body?.message || "").length > 30, String(noWorker.first?.body?.message || "").slice(0, 120));
+    check("still nothing charged when refused", noWorker.budget?.actualAcu === 0, String(noWorker.budget?.actualAcu));
+  }
+
+  // The tally in the shape `verify-drivers.mjs` reads, so these checks are
+  // COUNTED in the sweep's total rather than reported as "no tally printed" —
+  // which reads as a pass while contributing nothing, the exact failure the
+  // sweep was fixed for once already.
+  console.log(`\n${proven} proven, ${failures} broken`);
+  console.log(failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 } finally {
   await rm(dir, { recursive: true, force: true }).catch(() => {});

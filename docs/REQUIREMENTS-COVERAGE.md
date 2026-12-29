@@ -16481,3 +16481,62 @@ commit as a stability fix.
 | `npm run drive:video-studio` | ALL CHECKS PASSED |
 | Mutation of the new gate rule | bites |
 | Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |
+
+---
+
+## §212 — Prove the customer's own path, and make the sweep count it
+
+Two small, finishing pieces of the render host.
+
+### ✅ The shape the live site actually has, driven for the first time
+
+Everything up to here tested the worker, the queue and the director. **Nothing
+had ever exercised the route in the shape a Vercel node actually has: no ffmpeg,
+a worker secret set.** That is the only shape a paying customer will ever meet,
+and it is where the §211 class of defect lives — a path that works in every
+configuration except the one that ships.
+
+`drive:render-node` §10 now runs it in a child process (`FFMPEG_PATH` is read at
+module load and `renderCapability()` caches its probe, so a fresh process is the
+only honest way), and proves, measured:
+
+| With a worker | Result |
+|---|---|
+| Capability | `canRender: false`, **`via: "worker"`** — not "impossible" |
+| `POST action=produce` | **202 QUEUED**, with a `vj_…` job id |
+| What the customer is told | that nothing has been charged |
+| What was actually charged | **`actualAcu: 0`, `reservedAcu: 0`** |
+| Pressing Produce twice | **the same job id**, `existing: true` |
+
+| With no worker | Result |
+|---|---|
+| Capability | `via: "none"` |
+| `POST action=produce` | **409**, refused rather than silently queued |
+| The refusal | explains itself |
+| Charged | **0** |
+
+The "pressing Produce twice" check matters more than it looks: two workers
+rendering one production would both bill it.
+
+### ✅ The sweep was not counting any of it
+
+`npm run verify:drivers` reported `drive:render-node` as **"exit 0, no tally
+printed"** — which reads as a pass while contributing nothing to the total. That
+is the same failure the sweep itself was fixed for in §179, where eight drivers
+showed as "no tally" and one printing "3 BROKEN" while exiting 0 would have read
+as a pass. The driver now prints the tally in the shape the sweep parses.
+
+**The sweep's own number went from 423 to 481 behaviours** — not because
+anything new was proven, but because 58 already-passing checks had been invisible
+to it.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:render-node` | **58 proven, 0 broken** — 10 sections |
+| `npm run verify:drivers` | **481 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |
