@@ -468,6 +468,90 @@ try {
     }
   }
 
+  // -------------------------------------------------------------------------
+  section(9, "A multi-pass production completes — the worker's ACTUAL call shape");
+  // -------------------------------------------------------------------------
+  {
+    // THE DEFECT THIS EXISTS TO CATCH, found by running it rather than reading
+    // it. `produce()` renders in passes and hands off; its restart point decides
+    // what is left from the PROJECT RECORD, not from the filesystem. Called with
+    // no `workDir` it makes a temp directory and DELETES IT in a `finally` — so
+    // pass 1 rendered two scenes, deleted them, and pass 3 died at the assembly
+    // with "A rendered scene could not be read back". Every multi-scene
+    // production on the worker failed that way, after charging for the scenes
+    // that did render.
+    //
+    // The studio driver never saw it because every call there passes a workDir:
+    // the hand-off was proven, but only in the configuration the worker does not
+    // use. This section renders a real production the way the worker actually
+    // does — small passes, a worker-owned directory — and requires it to finish.
+    const { createProject, putScenes, patchProject, getProject } = await import("../src/backend/video-projects.ts");
+    const { authorise } = await import("../src/backend/video-budget.ts");
+    const { produce } = await import("../src/backend/video-director.ts");
+    const { creditAcus } = await import("../src/backend/wallet.ts");
+    const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+    const { mkdir } = await import("node:fs/promises");
+
+    const BRAND = "brand_render_node_drive";
+    await creditAcus(await walletIdForBrand(BRAND), 20_000);
+    const created = await createProject({
+      brandId: BRAND, orgId: "org_render_node_drive", title: "Multi-pass",
+      mode: "marketing_video", brief: "Five scenes, rendered two at a time, exactly as the worker does it.",
+      aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 10, qualityMode: "economy",
+    });
+    check("a five-scene production was created", Boolean(created.ok && created.project), created.error || "");
+
+    if (created.ok && created.project) {
+      const pid = created.project.id;
+      await putScenes(pid, BRAND, [0, 1, 2, 3, 4].map((i) => ({
+        order: i, objective: `Point ${i + 1}`, description: `Point ${i + 1}`,
+        narration: `This is scene number ${i + 1}.`, visualPrompt: `plain card ${i + 1}`,
+        cameraMove: "hold", cameraMoveWanted: false, motion: "none", characters: 0,
+        speaks: false, graphics: false, physicalInteraction: false,
+        targetSeconds: 2, estimatedAcu: 0, assetIds: [], transition: "cut",
+      })));
+      await authorise(pid, BRAND, 8000);
+      await patchProject(pid, BRAND, { state: "PLANNING" });
+      await patchProject(pid, BRAND, { state: "QUEUED" });
+
+      // EXACTLY what the worker does: one directory it owns, reused every pass.
+      const workDir = join(tmpdir(), `mw-studio-${pid.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+      await mkdir(workDir, { recursive: true });
+
+      let outcome = null;
+      let passes = 0;
+      for (let i = 0; i < 20; i++) {
+        passes++;
+        outcome = await produce({ brandId: BRAND, projectId: pid, workDir, maxScenes: 2 });
+        if (outcome.status !== "rendered_scenes") break;
+      }
+
+      check("it took more than one pass, so the hand-off was really exercised", passes >= 3, `${passes} passes`);
+      check("THE PRODUCTION COMPLETED", outcome?.status === "completed",
+        outcome ? `${outcome.status}: ${String(outcome.message || "").slice(0, 150)}` : "no outcome");
+      if (outcome?.status === "completed") {
+        // MEASURED AGAINST THE SCENES, not against a window I guessed. A scene's
+        // length comes from its NARRATION — read aloud when a voice is connected,
+        // estimated from the word count when one is not — never from
+        // `targetSeconds`, which is a hint. The first version of this check
+        // asserted 8–13s because 5 × 2s "should" be 10, and failed on a correct
+        // 13.52s video. The video was right and the instrument was wrong, which
+        // is the same mistake as timing an MP3 against the sine it encoded.
+        const { listScenes } = await import("../src/backend/video-projects.ts");
+        const finalScenes = await listScenes(pid, BRAND);
+        const expected = finalScenes.reduce((n, sc) => n + (sc.actualSeconds ?? sc.targetSeconds), 0);
+        const probed = await ffprobeSeconds(outcome.outputPath);
+        check("the finished file matches the length of the scenes in it",
+          Math.abs(probed - expected) < 0.5, `${probed.toFixed(2)}s against ${expected.toFixed(2)}s of scenes`);
+        check("and it is a real video, not an empty container", probed > 1, `${probed.toFixed(2)}s`);
+        check("quality control ran on it", Boolean(outcome.qc), outcome.qc ? `pass=${outcome.qc.pass}` : "");
+      }
+      const finished = await getProject(pid, BRAND);
+      check("and the project record says COMPLETED", finished?.state === "COMPLETED", String(finished?.state));
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   console.log(failures === 0 ? "\nALL CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 } finally {

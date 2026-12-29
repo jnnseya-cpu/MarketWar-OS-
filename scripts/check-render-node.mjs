@@ -126,7 +126,37 @@ if (!existsSync(ENTRY)) {
 
   for (const u of unresolved) problems.push(`unresolved import: ${u}`);
 
-  // ---- 3. The list above must match the Dockerfile. -----------------------
+  // ---- 3. The worker must own the production's work directory. ------------
+  //
+  // THE DEFECT THIS PINS, which shipped and had to be fixed. `produce()`
+  // renders in passes and hands off, and its restart point decides what is left
+  // from the PROJECT RECORD, not from the filesystem. Called without a
+  // `workDir` it creates a temp directory and DELETES IT in a `finally` — so
+  // pass 1 renders scenes, deletes them, and the assembly later fails with "A
+  // rendered scene could not be read back". Every multi-scene production on the
+  // worker failed that way, after charging for the scenes that did render.
+  //
+  // §9 of the driver proves a multi-pass production completes WITH a stable
+  // directory. This asserts the worker is the thing that passes one, which is
+  // where the regression would actually be. Comments are stripped first,
+  // because the last time this repository wrote a source assertion it matched
+  // the comment explaining the very bug it was checking for.
+  {
+    const worker = readFileSync(ENTRY, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+    const call = /produce\(\{[^}]*\}/.exec(worker);
+    if (!call) {
+      problems.push("The worker no longer calls produce({...}) — this check can no longer see what it passes.");
+    } else if (!/\bworkDir\b/.test(call[0])) {
+      problems.push("The worker calls produce() without a workDir. The director would make its own temp directory and DELETE it between passes, so a multi-scene production fails at the assembly after the customer has paid for the scenes that rendered.");
+    }
+    if (!/mkdir\(/.test(worker)) {
+      problems.push("The worker passes a workDir but never creates it — the first render would fail on a missing directory.");
+    }
+  }
+
+  // ---- 4. The list above must match the Dockerfile. -----------------------
   // A check whose expectations are written only in the checker is a check that
   // passes while the thing it describes has changed underneath it.
   const dockerfile = readFileSync(resolve(ROOT, "infra/render-node/Dockerfile"), "utf8");
