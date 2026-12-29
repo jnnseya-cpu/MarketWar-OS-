@@ -36,7 +36,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,11 +127,38 @@ async function renderStudioProduction(job) {
   const projectId = String(job.params?.projectId || "");
   if (!projectId) throw new Error("A studio job carries no projectId — it cannot be rendered.");
 
+  // ONE STABLE DIRECTORY FOR THE WHOLE PRODUCTION, AND THIS IS NOT A DETAIL.
+  //
+  // `produce()` renders in passes and hands off; the director's restart point
+  // decides what is left from the PROJECT RECORD (`segmentUrl`, `status`), not
+  // from the filesystem. Called without a `workDir` it makes its own temp
+  // directory AND DELETES IT in a `finally` — so pass 1 would render two scenes,
+  // delete them, and pass 3 would fail at the assembly with "A rendered scene
+  // could not be read back". Every multi-scene production on this worker would
+  // have failed that way, after charging the customer for the scenes that did
+  // render.
+  //
+  // It was not caught by the studio driver because every call there passes a
+  // `workDir` — the hand-off was proven, but only in the configuration this
+  // worker does not use. §9 of scripts/drive-render-node.mjs now pins the
+  // worker's actual call shape so it cannot come back.
+  //
+  // Named after the project rather than random, so a job re-claimed by the SAME
+  // container finds the scenes it already rendered instead of starting again.
+  const workDir = join(tmpdir(), `mw-studio-${projectId.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+  await mkdir(workDir, { recursive: true });
+
+  // NOTE on failure: this function does NOT clean the work directory up on the
+  // way out. A thrown pass, an upload failure or a funds pause all leave the
+  // rendered scenes on disk, because they are paid for and a retry that
+  // re-rendered them would charge the customer twice. Only a stored, completed
+  // production deletes them — see the end of this function.
   let last = null;
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     // `narrate: true` because a customer's production is narrated; the director
     // bills each scene as it renders and never beyond the authorised ceiling.
-    last = await produce({ brandId: job.brandId, projectId, narrate: true });
+    // `workDir` is OURS, so the director will not delete it between passes.
+    last = await produce({ brandId: job.brandId, projectId, narrate: true, workDir });
 
     if (last.status === "rendered_scenes") {
       // A HAND-OFF, NOT A FAILURE. Report how far along we are and go again.
@@ -146,7 +173,9 @@ async function renderStudioProduction(job) {
     if (last.status === "paused_for_funds") {
       // THE EFFORT LAW. Not a failure and not this worker's problem to retry:
       // the job goes back on the queue with its attempt handed back, and a
-      // top-up continues it.
+      // top-up continues it. THE WORK DIRECTORY IS LEFT IN PLACE: the scenes
+      // already rendered are paid for, and deleting them would make the customer
+      // pay to render them twice when they top up.
       await api("wait", { jobId: job.id, reason: `waiting for ${last.shortfallAcu} ACUs` });
       log(`${job.id}: waiting for ${last.shortfallAcu} ACUs — requeued, no attempt spent`);
       return { waited: true };
@@ -172,8 +201,14 @@ async function renderStudioProduction(job) {
     nameSeed: `${job.brandId}:${projectId}:${info.size}`,
   });
   if (!url) {
+    // The scenes stay on disk: the upload is the only thing that failed, and a
+    // retry should not re-render and re-charge a finished production.
     throw new Error("Rendered, but FIREBASE_STORAGE_BUCKET is not configured on this worker, so the file could not be stored.");
   }
+
+  // STORED — now, and only now, the scratch files are safe to remove. Anything
+  // earlier would delete work the customer has already paid for.
+  await rm(workDir, { recursive: true, force: true }).catch(() => {});
   return { url, qc: last.qc };
 }
 

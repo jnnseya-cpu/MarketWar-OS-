@@ -16371,3 +16371,113 @@ only step that proves the worker can finish a customer's video at all.
 | `tests/gate-wall.test.mjs` | 8 pass, 0 fail (thirteen gates, in verify and in CI) |
 | Four mutations (3 of the gate, 1 of the upload URL) | **all four bite** |
 | Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |
+
+---
+
+## §211 — The worker could not actually finish a multi-scene production
+
+**A critical defect in what §209 shipped, found by running the worker's call
+pattern rather than reading it.** Recorded in full because it is the clearest
+example yet of the defect class this repository keeps hitting.
+
+### What was wrong
+
+`produce()` renders a production in passes and hands off. Its restart point —
+`scenes.filter((s) => !s.segmentUrl || s.status !== "rendered")` — decides what
+is left **from the project record, not from the filesystem.** And called without
+a `workDir` it creates its own temp directory and **deletes it in a `finally`**:
+
+```ts
+const owned = !opts.workDir;
+const dir = opts.workDir || (await mkdtemp(join(tmpdir(), "mw-studio-")));
+try { return await runStages(...); }
+finally { if (owned) await rm(dir, { recursive: true, force: true }); }
+```
+
+The worker called it exactly that way, in a loop. So pass 1 rendered two scenes
+and then deleted them; pass 2 rendered two more and deleted those; pass 3 found
+every scene marked `rendered` in the record, went to assemble, and died:
+
+```
+pass 1: rendered_scenes done=2 remaining=3
+pass 2: rendered_scenes done=2 remaining=1
+pass 3: failed
+        A rendered scene could not be read back: /tmp/mw-studio-xiNmzj/seg_0000_….mp4
+```
+
+**Every multi-scene production on the render worker would have failed at the
+assembly — after charging the customer for the scenes that did render.** The
+only mercy is that the director refuses to assemble from missing files rather
+than producing a broken video, and the queue refunds after three attempts.
+
+### Why nothing caught it
+
+`scripts/drive-video-studio.mjs` proves the hand-off and restart thoroughly — it
+renders eight scenes in three passes and checks the restart point does not redo
+work. **Every one of those calls passes `workDir: dir`.** The hand-off was
+genuinely proven, but only in the configuration the worker does not use. A check
+that passes for a reason unrelated to what it tests: the second defect class,
+and this time it hid a real bug for a whole commit.
+
+### ✅ The fix
+
+The worker owns one directory for the whole production:
+
+```js
+const workDir = join(tmpdir(), `mw-studio-${projectId.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+await mkdir(workDir, { recursive: true });
+```
+
+Named after the project rather than random, so a job re-claimed by the **same**
+container finds the scenes it already rendered instead of starting again. And it
+is deleted in exactly one place — **after the finished file is stored**, never
+before. A funds pause, a thrown pass and a failed upload all deliberately leave
+the rendered scenes on disk, because they are paid for and a retry that
+re-rendered them would charge the customer twice.
+
+### ✅ Pinned twice, so it cannot come back
+
+- **Behaviour** — `drive:render-node` §9 renders a real five-scene production
+  the way the worker does: small passes, a worker-owned directory, and it must
+  **complete**. Measured: 3 passes, **13.52s against 13.50s of scenes**, QC
+  passed, project state `COMPLETED`.
+- **Structure** — `check:render-node` (the gate, in CI) fails if the worker ever
+  calls `produce()` without a `workDir`, or passes one it never creates.
+  Comments are stripped before scanning, because the last source assertion this
+  repository wrote matched the comment explaining the bug it was checking for.
+  Mutation-proven: removing `workDir` from the worker fails the gate by name.
+
+### One more instrument of mine that was wrong
+
+§9's first length check asserted the finished video would be 8–13 seconds,
+because five scenes at `targetSeconds: 2` "should" be ten. It failed on a
+perfectly correct **13.52s** video. Scene length comes from the **narration** —
+read aloud when a voice is connected, estimated from the word count when one is
+not — and `targetSeconds` is only a hint. The video was right and the instrument
+was wrong, the same mistake as timing an MP3 against the sine wave it encoded.
+It now measures against the sum of the scenes' own durations.
+
+### 📦 Known limitation, recorded rather than silently accepted
+
+If a worker **dies mid-production** and the job is re-claimed by a *different*
+container, the scenes marked `rendered` point at files that no longer exist, and
+the production fails the same way until the queue refunds it. The customer is
+made whole, but the work is wasted.
+
+**Recommended resolution, not implemented here:** make the restart point check
+that each segment is readable and re-render the ones that are not — which needs
+a way to re-render a scene *without charging for it again*, since that scene was
+already settled. That is a money change, and it is not being made in the same
+commit as a stability fix.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:render-node` | **ALL CHECKS PASSED** — 9 sections |
+| `npm run drive:video-studio` | ALL CHECKS PASSED |
+| Mutation of the new gate rule | bites |
+| Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |
