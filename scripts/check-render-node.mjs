@@ -1,0 +1,150 @@
+#!/usr/bin/env node
+/**
+ * Can the render node's IMAGE actually run the render node?
+ *
+ * THE DEPLOY-BREAKING DEFECT THIS CATCHES. `infra/render-node/Dockerfile` copies
+ * only `src/backend`, `src/shared` and `infra/render-node` — not the whole tree,
+ * because a container whose only job is to render has no use for the dashboard,
+ * the pages or the public assets. And it installs with `npm ci --omit=dev`,
+ * because a production image should not carry the test runner.
+ *
+ * Both of those are correct and both are fragile in the same way: nothing in the
+ * repository stops somebody adding an import that the image does not contain.
+ * The failure would not appear in typecheck, in the gates, in the tests or in
+ * the driver — all of which run against the full checkout with every dependency
+ * installed. It would appear the first time a customer's video was queued, as a
+ * module-not-found inside a container, with the production already paid for.
+ *
+ * So this walks the worker's REAL transitive import graph and asserts two things:
+ *
+ *   1. Every `src/` file it reaches is under a path the Dockerfile COPYs.
+ *   2. Every bare package it reaches is a runtime `dependency`, not a
+ *      `devDependency` that `--omit=dev` would strip out.
+ *
+ * Run by `npm run check:render-node`, and by the gate sweep.
+ */
+
+import { builtinModules } from "node:module";
+import { readFileSync, existsSync } from "node:fs";
+import { dirname, resolve, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const ENTRY = resolve(ROOT, "infra/render-node/worker.mjs");
+
+/**
+ * The paths the Dockerfile copies out of the repository. Kept here as the
+ * single statement of what the image contains, and checked against the
+ * Dockerfile itself below so the two cannot drift.
+ */
+const COPIED_PREFIXES = ["src/backend/", "src/shared/", "infra/render-node/"];
+
+const BUILTINS = new Set(builtinModules);
+
+const seen = new Set();
+const srcFiles = new Set();
+const packages = new Set();
+const unresolved = [];
+
+function resolveSpec(spec, fromFile) {
+  let p;
+  if (spec.startsWith("@/")) p = resolve(ROOT, "src", spec.slice(2));
+  else if (spec.startsWith(".")) p = resolve(dirname(fromFile), spec);
+  else {
+    // A bare specifier: node builtins are always present, everything else has
+    // to be an installed package.
+    // Node's own modules are in every image, written either way.
+    const bare = spec.replace(/^node:/, "").split("/")[0];
+    if (!BUILTINS.has(bare)) {
+      // "@scope/name" keeps two segments; "name/sub/path" keeps one.
+      const parts = spec.split("/");
+      packages.add(spec.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]);
+    }
+    return null;
+  }
+  for (const cand of [p, `${p}.ts`, `${p}.tsx`, `${p}.mjs`, `${p}.js`, resolve(p, "index.ts")]) {
+    if (existsSync(cand)) return cand;
+  }
+  unresolved.push(`${spec} (from ${relative(ROOT, fromFile)})`);
+  return null;
+}
+
+function walk(file) {
+  if (seen.has(file)) return;
+  seen.add(file);
+  if (file.startsWith(resolve(ROOT, "src"))) srcFiles.add(relative(ROOT, file));
+
+  const src = readFileSync(file, "utf8");
+  // THE SCANNER'S OWN DEFECT, FIXED. The first version used `[\s\S]*?` between
+  // `import` and `from`, which crosses line boundaries — so a module whose prose
+  // happened to contain `from "…"` inside a string had that English phrase
+  // extracted as a package name. It reported "is the secret set" and "that model
+  // does not exist" as missing dependencies. A check that reads its own
+  // surroundings as data is worse than no check, because it fails loudly on
+  // nothing and trains you to ignore it.
+  //
+  // The import clause now may not contain a quote or a semicolon, which keeps
+  // each match inside one statement.
+  const specs = [
+    ...src.matchAll(/^[ \t]*import\s+(?:type\s+)?[^"';]*?from\s*["']([^"']+)["']/gm),
+    ...src.matchAll(/^[ \t]*import\s*["']([^"']+)["']/gm),
+    ...src.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g),
+    ...src.matchAll(/^[ \t]*export\s+(?:type\s+)?[^"';]*?from\s*["']([^"']+)["']/gm),
+  ].map((m) => m[1]);
+
+  for (const spec of specs) {
+    const r = resolveSpec(spec, file);
+    if (r) walk(r);
+  }
+}
+
+const problems = [];
+
+if (!existsSync(ENTRY)) {
+  problems.push("infra/render-node/worker.mjs is missing — there is no render node to check.");
+} else {
+  walk(ENTRY);
+
+  // ---- 1. Everything it needs must be in the image. -----------------------
+  const outside = [...srcFiles].filter((f) => !COPIED_PREFIXES.some((c) => f.startsWith(c))).sort();
+  for (const f of outside) {
+    problems.push(`${f} is imported by the worker but the image does not copy it — the container would crash on first use.`);
+  }
+
+  // ---- 2. Every package must survive `npm ci --omit=dev`. -----------------
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8"));
+  const deps = new Set(Object.keys(pkg.dependencies || {}));
+  const devDeps = new Set(Object.keys(pkg.devDependencies || {}));
+  for (const p of [...packages].sort()) {
+    if (deps.has(p)) continue;
+    if (devDeps.has(p)) {
+      problems.push(`${p} is a devDependency but the worker imports it — \`npm ci --omit=dev\` strips it out of the image.`);
+    } else {
+      problems.push(`${p} is imported by the worker but is in neither dependencies nor devDependencies.`);
+    }
+  }
+
+  for (const u of unresolved) problems.push(`unresolved import: ${u}`);
+
+  // ---- 3. The list above must match the Dockerfile. -----------------------
+  // A check whose expectations are written only in the checker is a check that
+  // passes while the thing it describes has changed underneath it.
+  const dockerfile = readFileSync(resolve(ROOT, "infra/render-node/Dockerfile"), "utf8");
+  for (const prefix of COPIED_PREFIXES) {
+    const dir = prefix.replace(/\/$/, "");
+    if (!dockerfile.includes(`COPY ${dir} `)) {
+      problems.push(`This check assumes the image copies ${dir}, but the Dockerfile has no "COPY ${dir}" line.`);
+    }
+  }
+}
+
+if (problems.length) {
+  console.error("check:render-node FAILED\n");
+  for (const p of problems) console.error(`  • ${p}`);
+  console.error(`\n${problems.length} problem(s). The render-node image could not run the worker.`);
+  process.exit(1);
+}
+
+console.log(
+  `check:render-node passed — the worker reaches ${srcFiles.size} src/ files and ${packages.size} package(s), all present in the image.`,
+);

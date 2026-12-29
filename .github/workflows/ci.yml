@@ -102,6 +102,9 @@ jobs:
       - name: Data register completeness
         run: npm run check:register
 
+      - name: Render-node image can run the worker
+        run: npm run check:render-node
+
       - name: Credential reads at module level
         run: npm run check:key-reads
 

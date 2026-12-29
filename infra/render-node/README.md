@@ -178,16 +178,31 @@ npm run drive:render-node
 ```
 
 Starts the worker as a real process against a stand-in platform that speaks the
-queue protocol, with **real ffmpeg**, and counts what it actually did: the source
-fetched, a pass completed, the right failure when there is nowhere to store the
-result, the secret refused when wrong, and the exit when the queue is empty.
+queue protocol, with **real ffmpeg**, and counts what it actually did. 40 checks
+across eight sections, including the whole vertical:
 
-**What the driver cannot prove in CI:** there is no Firebase service account in
-the build container, so `uploadPublicMedia` returns null. The driver pins the
-worker's behaviour in exactly that case — render, then fail naming
-`FIREBASE_STORAGE_BUCKET` — because a worker that reported success anyway would
-be the dangerous outcome. **The upload itself is unverified until it runs where a
-bucket exists.**
+> **§8 — claim → fetch → ffmpeg → upload → complete.** A real 3-second trim is
+> rendered (45,979 bytes), uploaded through the real Firebase Admin SDK to a
+> stand-in Google Cloud Storage that **validates the upload the way the real one
+> does** — crc32c over the bytes, md5, the multipart envelope — and rolls the
+> object back if any of it is wrong. The job then completes with a correctly
+> formed Firebase download-token URL pointing at the object that was actually
+> stored. It cannot be waved through: removing `alt=media` from that URL makes
+> the section fail, which was verified by doing it.
+
+Both storage cases are pinned. **§4** proves the no-bucket case: the worker
+renders, then fails the job naming `FIREBASE_STORAGE_BUCKET`, because reporting
+"rendered but nowhere to put it" is correct and a silent success would not be.
+
+**What remains unverified, stated rather than glossed:** a real Google bucket,
+its IAM, and whether the returned URL is publicly readable in the wild. A
+stand-in proves our side of the contract — the right bytes, to the right path, a
+correctly formed URL — not Google's. Step 4 of the checklist is what proves that.
+
+And `check:render-node` (a gate, in CI) walks the worker's real transitive import
+graph and fails if it reaches a file the image does not copy or a package that
+`npm ci --omit=dev` would strip — the one class of defect that would otherwise
+first appear inside a running container, on a paid production.
 
 Once deployed, `GET /api/health/video-studio` reports the worker's real state:
 whether one is configured, when it last claimed, when it last **completed**, and

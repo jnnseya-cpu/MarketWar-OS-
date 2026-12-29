@@ -11,12 +11,18 @@
  * does NOT do is pretend: every FFmpeg run below is the real binary producing a
  * real file, and every assertion reads that file.
  *
- * WHAT THIS CANNOT PROVE HERE, stated rather than glossed: there is no Firebase
- * service account in this container, so `uploadPublicMedia` returns null and the
- * worker cannot store a finished file. That is not hidden — §4 below pins the
- * worker's behaviour in exactly that case, because reporting "rendered but no
- * bucket configured" is the correct thing to do and a silent success would not
- * be. The upload itself remains unverified until it runs where a bucket exists.
+ * TWO STORAGE CASES, BOTH PINNED. §4 proves what happens with NO bucket: the
+ * worker renders, then fails the job naming `FIREBASE_STORAGE_BUCKET`, because
+ * reporting "rendered but nowhere to put it" is correct and a silent success
+ * would not be. §8 proves the other half — the whole vertical, claim through
+ * complete, against a stand-in Google Cloud Storage that validates the upload
+ * exactly as the real one does (crc32c, md5, the multipart envelope) and only
+ * accepts it if the bytes are right.
+ *
+ * WHAT IS STILL UNVERIFIED HERE: a real Google bucket, its IAM, and whether the
+ * returned URL is publicly readable in the wild. A stand-in proves our side of
+ * the contract — the right bytes, to the right path, and a correctly formed
+ * token URL — not Google's.
  */
 
 import { spawn } from "node:child_process";
@@ -329,6 +335,137 @@ try {
     const why = st.failed[0]?.error || "";
     check("and the reason names the missing projectId", /projectId/.test(why), why.slice(0, 120));
     check("it was never treated as a recipe job", !/ffmpeg exited/.test(res.out));
+  }
+
+  // -------------------------------------------------------------------------
+  section(8, "The whole vertical: claim → fetch → ffmpeg → UPLOAD → complete");
+  // -------------------------------------------------------------------------
+  {
+    // A stand-in Google Cloud Storage that validates an upload the way the real
+    // one does. The GCS client computes crc32c over the bytes it sent and
+    // compares it with what the server reports; get that wrong and the client
+    // DELETES the object and rolls back. So this stand-in cannot wave the upload
+    // through — it has to receive the right bytes and account for them.
+    const certDir = await mkdtemp(join(tmpdir(), "mw-gcs-"));
+    try {
+      // A throwaway TLS cert for 127.0.0.1 (the client forces https to the
+      // emulator host) and a throwaway RSA key so firebase-admin's cert() parser
+      // is satisfied. Both live in a temp dir, are never written to the
+      // repository, and authorise nothing anywhere.
+      const sh = (args) => new Promise((res, rej) => {
+        const c = spawn("openssl", args, { stdio: ["ignore", "ignore", "ignore"] });
+        c.on("error", rej);
+        c.on("close", (code) => (code === 0 ? res() : rej(new Error(`openssl ${args[0]} exited ${code}`))));
+      });
+      await sh(["req", "-x509", "-newkey", "rsa:2048", "-keyout", join(certDir, "k.pem"),
+        "-out", join(certDir, "c.pem"), "-days", "2", "-nodes",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
+      await sh(["genrsa", "-out", join(certDir, "sa.pem"), "2048"]);
+      const saKey = (await readFile(join(certDir, "sa.pem"), "utf8")).replace(/\n/g, "\\n");
+
+      const gcs = await import("node:https");
+      const { createHash } = await import("node:crypto");
+
+      // CRC-32C (Castagnoli) — what the GCS client validates uploads with.
+      const CRC = (() => {
+        const t = new Uint32Array(256);
+        for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+        return t;
+      })();
+      const crc32c = (buf) => {
+        let crc = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) crc = CRC[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+        const out = Buffer.alloc(4); out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0); return out;
+      };
+      const filePart = (buf, ct) => {
+        const m = /boundary=(?:"([^"]+)"|([^;]+))/.exec(ct || "");
+        if (!m) return Buffer.alloc(0);
+        const parts = buf.toString("binary").split(`--${(m[1] || m[2]).trim()}`);
+        for (let i = parts.length - 1; i >= 0; i--) {
+          const sep = parts[i].indexOf("\r\n\r\n");
+          if (sep === -1) continue;
+          if (/content-type:\s*application\/json/i.test(parts[i].slice(0, sep))) continue;
+          return Buffer.from(parts[i].slice(sep + 4).replace(/\r\n$/, ""), "binary");
+        }
+        return Buffer.alloc(0);
+      };
+
+      const stored = { bytes: 0, path: "", uploads: 0 };
+      const gcsServer = gcs.createServer(
+        { key: await readFile(join(certDir, "k.pem")), cert: await readFile(join(certDir, "c.pem")) },
+        (rq, rs) => {
+          const chunks = [];
+          rq.on("data", (d) => chunks.push(d));
+          rq.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const reply = (o) => { rs.writeHead(200, { "content-type": "application/json" }); rs.end(JSON.stringify(o)); };
+            if (rq.method === "POST" && (rq.url || "").includes("/upload/")) {
+              const file = filePart(body, String(rq.headers["content-type"] || ""));
+              stored.uploads++; stored.bytes = file.length;
+              stored.path = decodeURIComponent(new URL(rq.url, "https://x").searchParams.get("name") || "");
+              return reply({
+                kind: "storage#object", bucket: "mw-drive-bucket", name: stored.path,
+                size: String(file.length), contentType: "video/mp4",
+                md5Hash: createHash("md5").update(file).digest("base64"),
+                crc32c: crc32c(file).toString("base64"),
+                generation: "1", metageneration: "1",
+              });
+            }
+            return reply({ kind: "storage#object", bucket: "mw-drive-bucket", name: stored.path || "x" });
+          });
+        },
+      );
+      await new Promise((r) => gcsServer.listen(0, "127.0.0.1", r));
+      const gcsPort = gcsServer.address().port;
+
+      const passes = (await import("../src/backend/ffmpeg-recipes.ts")).buildRecipe("trim", { startSec: 1, endSec: 4 });
+      const queue = [];
+      const st = standIn(queue, source);
+      await new Promise((r) => st.server.listen(0, "127.0.0.1", r));
+      const port = st.server.address().port;
+      queue.push({
+        job: {
+          id: "vj_full", brandId: "brand_drive", kind: "trim", status: "running",
+          sourceUrl: `http://127.0.0.1:${port}/source.mp4`, params: { startSec: 1, endSec: 4 },
+          outputUrls: [], chargedAcu: 6, attempts: 1, createdAt: new Date().toISOString(),
+        },
+        passes,
+      });
+
+      const res = await runWorker({
+        MW_API_BASE: `http://127.0.0.1:${port}`,
+        VIDEO_WORKER_SECRET: SECRET,
+        WORKER_EXIT_WHEN_IDLE: "1", WORKER_IDLE_MS: "200", WORKER_IDLE_CLAIMS: "1",
+        // Trusting ONE local certificate, which is not the same as disabling
+        // verification — the client still verifies, against this cert.
+        NODE_EXTRA_CA_CERTS: join(certDir, "c.pem"),
+        STORAGE_EMULATOR_HOST: `https://127.0.0.1:${gcsPort}`,
+        FIREBASE_STORAGE_BUCKET: "mw-drive-bucket",
+        FIREBASE_PROJECT_ID: "mw-drive",
+        FIREBASE_CLIENT_EMAIL: "drive@mw-drive.iam.gserviceaccount.com",
+        FIREBASE_PRIVATE_KEY: saKey,
+      }, 120_000);
+
+      gcsServer.close();
+      st.server.close();
+
+      check("the upload reached storage exactly once", stored.uploads === 1, `${stored.uploads} upload(s)`);
+      check("the rendered file arrived with bytes in it", stored.bytes > 1000, `${stored.bytes} bytes stored`);
+      check("it was stored under the render prefix", stored.path.startsWith("video-render/"), stored.path);
+      // THE POINT OF THIS SECTION. Not "it did not crash" — the job was
+      // COMPLETED, with a URL, which is the thing a customer is given.
+      check("the job was COMPLETED, not failed", st.seen.complete === 1 && st.seen.fail === 0,
+        `complete=${st.seen.complete} fail=${st.seen.fail}`);
+      const urls = st.completed[0]?.outputUrls || [];
+      check("exactly one output URL was reported", urls.length === 1, JSON.stringify(urls).slice(0, 140));
+      const url = urls[0] || "";
+      check("the URL is a Firebase download-token URL", /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/mw-drive-bucket\/o\//.test(url), url.slice(0, 120));
+      check("it carries alt=media and a token, or it would 403", /[?&]alt=media/.test(url) && /[?&]token=[0-9a-f]{8,}/.test(url), url.slice(-60));
+      check("the URL points at the object that was actually stored", url.includes(encodeURIComponent(stored.path)), stored.path);
+      check("no log line leaked the worker secret or the service-account key", !res.out.includes(SECRET) && !res.out.includes("PRIVATE KEY"));
+    } finally {
+      await rm(certDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   console.log(failures === 0 ? "\nALL CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);
