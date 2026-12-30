@@ -16540,3 +16540,105 @@ to it.
 | `npm run drive:render-node` | **58 proven, 0 broken** — 10 sections |
 | `npm run verify:drivers` | **481 behaviours across 19 drivers, 0 broken** |
 | Full `npm test` | 2,691 tests, 12 fail — IDENTICAL to the DNS baseline |
+
+---
+
+## §213 — Closing §211's limitation: a dead container no longer wastes the work
+
+§211 recorded a limitation and recommended a resolution rather than rushing it
+into a stability commit. This is that resolution, and finding it cost one real
+money defect of my own along the way — recorded here because it is the whole
+reason the driver section exists.
+
+### The case
+
+A render container dies mid-production and a **different** one re-claims the
+job. Every scene is still marked `rendered` in the project record, but the
+scratch disk their segments lived on belonged to the dead container. The restart
+point trusted the record, skipped every scene, went to assemble, and failed —
+three times, until the queue refunded the whole production. The customer was
+made whole and **all the work was thrown away.**
+
+### ✅ The fix
+
+`recoverLostSegments()` runs before the restart point. For each scene marked
+`rendered` whose segment file cannot be read, it reverses that scene's charge,
+resets the scene, and lets it render again through the ordinary, already-tested
+charge path. Deliberately **not** a "render this one for free" flag: a flag like
+that is one bug away from applying to everything, whereas a refund followed by a
+normal charge is two ordinary movements any audit can follow.
+
+Only local paths are checked — a hosted segment is not missing because this
+process cannot `stat` a URL, and treating it as missing would re-render work
+that is safely stored. `actualSeconds` is kept, because it came from the
+narration, which did not vanish with the video file.
+
+New primitive, `refundSpend(projectId, brandId, acu)` in `video-budget.ts`:
+symmetric with `settle`, transactional, tenant-checked, and **clamped to what the
+production was actually charged** so it cannot mint.
+
+### ❌ AND THE FIRST VERSION OF IT MINTED ACUs
+
+The recovery originally also credited the wallet by the lost scene's cost. That
+is wrong, and §11 of the driver caught it on the first run:
+
+```
+FAIL  THE RECOVERY MINTED NOTHING — balance 20192 against 20000 paid in
+```
+
+`reserve()`'s own contract says why: *"the reservation is a promise about a
+budget, not a movement of money; `wallet.debitAcus` is still what takes it,
+once, when a provider call actually happens."* A scene rendered by local ffmpeg
+calls no provider, so **nothing left the wallet for it**, and giving something
+back created ACUs from nothing.
+
+Reversing the ledger is what is needed and all that is needed: it un-commits the
+authorisation so the scene renders again inside the ceiling the customer
+approved. The provider work is not repeated at all — generated images and
+narration live on the project's assets, not on the dead container's disk — so
+the re-render reuses them and there is no second debit.
+
+### ✅ Proven, and measured against a control rather than arithmetic
+
+`drive:render-node` §11 kills a container for real: it renders two of four
+scenes, **deletes the segment files**, and runs the rest in a different
+directory. Measured:
+
+| | |
+|---|---|
+| Container A | rendered 2 scenes, charged **92 ACU** |
+| After deletion | the record still claims 2 scenes rendered |
+| Container B | **noticed and re-rendered them** — 2 scenes, 92 ACU reversed |
+| Outcome | **COMPLETED** — "Finished: 4 scene(s), 10.82s at 854×480" |
+| Cost to the customer | **116 ACU against a 184 ACU control** |
+| The wallet | **identical to the control's**, to the ACU |
+
+**My first money check here was wrong too**, in the §211 way. It asserted four
+scenes cost 4 × what the first two cost each — 184 — and failed on correct code
+at 116. A re-rendered scene reuses its narration and images from cache, so it
+genuinely costs less the second time; the economy engine is doing its job.
+Multiplying one scene's price by four measures my arithmetic, not the platform.
+So it now renders an identical **control** production that loses nothing and
+requires the recovered one to cost no more. Likewise the minting check: "20,000
+paid in" read 100 ACU high because every wallet carries `FREE_SIGNUP_ACUS`, so
+it compares the two wallets with each other instead.
+
+### ✅ Mutation-proven
+
+| Mutation | Result |
+|---|---|
+| The recovery never runs (pre-fix behaviour) | **4 checks fail**, reproducing the original verbatim: *"A rendered scene could not be read back: …seg_0000_…"* |
+| `refundSpend` reverses nothing | the cost check fails — **208 ACU against the 184 control**, the double charge |
+| The wallet credit is restored | the ledger-only test fails by name |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:render-node` | **69 proven, 0 broken** — 11 sections |
+| `npm run drive:video-studio` | ALL CHECKS PASSED |
+| `tests/video-studio.test.mjs` | **90 pass, 0 fail** (85 → 90) |
+| Full `npm test` | **2,696 tests, 12 fail — IDENTICAL to the DNS baseline** |

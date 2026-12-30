@@ -1128,3 +1128,96 @@ test("only the studio kind is exempt from having an FFmpeg recipe", () => {
     assert.equal(isRecipeKind(k), k !== "studio_production", `${k} is on the wrong side of the recipe boundary`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// §212 — reversing spend that bought nothing, because WE lost the work.
+//
+// A render container dies, a different one re-claims the job, and the segments
+// the first one rendered are gone with its disk. The scenes have to be rendered
+// again, and the customer must not pay twice. These pin the primitive that
+// reverses the first charge.
+// ---------------------------------------------------------------------------
+
+test("refundSpend: reverses a production's own ledger", async () => {
+  const { createProject, getProject } = await import("../src/backend/video-projects.ts");
+  const { authorise, settle, refundSpend } = await import("../src/backend/video-budget.ts");
+  const made = await createProject({
+    brandId: "b_refund", orgId: "o_refund", title: "Refund", mode: "marketing_video",
+    brief: "Reversing spend.", aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+  });
+  assert.ok(made.ok && made.project);
+  const id = made.project.id;
+  await authorise(id, "b_refund", 1000);
+  await settle(id, "b_refund", 0, 300, 0);
+  assert.equal((await getProject(id, "b_refund")).budget.actualAcu, 300);
+
+  const back = await refundSpend(id, "b_refund", 120);
+  assert.equal(back.ok, true);
+  assert.equal(back.refunded, 120);
+  assert.equal((await getProject(id, "b_refund")).budget.actualAcu, 180);
+});
+
+test("refundSpend: CANNOT MINT — it is clamped to what was actually charged", async () => {
+  // The failure mode every refund path in this repository has had to be fixed
+  // for at least once: giving back more than was ever taken.
+  const { createProject, getProject } = await import("../src/backend/video-projects.ts");
+  const { authorise, settle, refundSpend } = await import("../src/backend/video-budget.ts");
+  const made = await createProject({
+    brandId: "b_refund_clamp", orgId: "o_refund_clamp", title: "Clamp", mode: "marketing_video",
+    brief: "No minting.", aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+  });
+  assert.ok(made.ok && made.project);
+  const id = made.project.id;
+  await authorise(id, "b_refund_clamp", 1000);
+  await settle(id, "b_refund_clamp", 0, 50, 0);
+
+  const back = await refundSpend(id, "b_refund_clamp", 999_999);
+  assert.equal(back.refunded, 50, "it must give back only the 50 that was charged");
+  const b = (await getProject(id, "b_refund_clamp")).budget;
+  assert.equal(b.actualAcu, 0, "and never take the ledger below zero");
+  assert.ok(b.actualAcu >= 0);
+});
+
+test("refundSpend: another tenant's brand cannot reverse this production's spend", async () => {
+  const { createProject, getProject } = await import("../src/backend/video-projects.ts");
+  const { authorise, settle, refundSpend } = await import("../src/backend/video-budget.ts");
+  const made = await createProject({
+    brandId: "b_refund_mine", orgId: "o_refund_mine", title: "Isolation", mode: "marketing_video",
+    brief: "Tenant isolation.", aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+  });
+  assert.ok(made.ok && made.project);
+  const id = made.project.id;
+  await authorise(id, "b_refund_mine", 1000);
+  await settle(id, "b_refund_mine", 0, 200, 0);
+
+  const theirs = await refundSpend(id, "b_someone_else", 200);
+  assert.equal(theirs.ok, false, "a foreign brand must be refused");
+  assert.equal(theirs.refunded, 0);
+  assert.equal((await getProject(id, "b_refund_mine")).budget.actualAcu, 200, "the ledger must be untouched");
+});
+
+test("refundSpend: zero and nonsense are no-ops, not errors", async () => {
+  const { refundSpend } = await import("../src/backend/video-budget.ts");
+  for (const bad of [0, -5, Number.NaN, undefined]) {
+    const r = await refundSpend("vp_does_not_exist", "b_nobody", bad);
+    assert.equal(r.refunded, 0, `${String(bad)} must refund nothing`);
+    assert.equal(r.ok, true, `${String(bad)} must not be an error — there is nothing to do`);
+  }
+});
+
+test("the recovery reverses the LEDGER ONLY — crediting the wallet would mint ACUs", () => {
+  // THE DEFECT THIS PINS, which was written, run, and caught by §11 of
+  // drive-render-node: the first version of the recovery credited the wallet by
+  // the lost scene's cost, and the balance ended 192 ACU ABOVE what had been
+  // paid in. `settle()` moves no money — the wallet is debited by `debitAcus`,
+  // once per provider call — so a scene rendered by local ffmpeg takes nothing
+  // from the wallet, and giving something back for it creates ACUs from nothing.
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("async function recoverLostSegments"));
+  const body = fn.slice(0, fn.indexOf("\nasync function runStages"))
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+  assert.ok(/refundSpend\(/.test(body), "the recovery must reverse the production's ledger");
+  assert.ok(!/creditAcus\(/.test(body), "the recovery must NOT credit the wallet — that mints ACUs");
+  assert.ok(!/debitAcus\(/.test(body), "and it must not debit it either");
+});

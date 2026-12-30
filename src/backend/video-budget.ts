@@ -447,6 +447,66 @@ export async function settle(projectId: string, brandId: string, reservedAcu: nu
 }
 
 /**
+ * Reverse spend that bought nothing, because WE lost the work.
+ *
+ * WHEN THIS IS RIGHT, AND IT IS A NARROW CASE. A scene renders, is charged, and
+ * its segment file is then lost — the render container died and a different one
+ * re-claimed the job, so the scratch disk the segment lived on is gone. The
+ * scene has to be rendered again. The customer must not pay twice for one
+ * scene: the loss was ours.
+ *
+ * So the scene's charge is reversed HERE (the production's own ledger) and in
+ * the wallet (the actual ACUs), the scene is reset, and it re-renders through
+ * the ordinary, already-tested charge path. That is deliberately not a
+ * "render this one for free" flag: a flag like that is one bug away from
+ * applying to everything, whereas a refund followed by a normal charge is two
+ * ordinary movements that any audit can follow.
+ *
+ * CLAMPED TO WHAT WAS ACTUALLY RECORDED. Refunding more than the production was
+ * charged would mint ACUs, which is the failure mode every refund path in this
+ * repository has had to be fixed for at least once.
+ */
+export async function refundSpend(
+  projectId: string,
+  brandId: string,
+  acu: number,
+): Promise<{ ok: boolean; refunded: number; budget?: ProjectBudget; error?: string }> {
+  const asked = Math.max(0, Math.round(Number(acu) || 0));
+  if (asked === 0) return { ok: true, refunded: 0 };
+
+  // Never below zero, and never more than this production has on its ledger.
+  const apply = (b: ProjectBudget): { next: ProjectBudget; refunded: number } => {
+    const refunded = Math.min(asked, Math.max(0, b.actualAcu));
+    return { next: { ...b, actualAcu: b.actualAcu - refunded }, refunded };
+  };
+
+  if (useDb()) {
+    try {
+      const ref = adminDb!.collection(PROJECTS).doc(projectId);
+      return await adminDb!.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return { ok: false, refunded: 0, error: "No such production." };
+        const p = projectFromStored(snap.data());
+        if (!p || p.brandId !== brandId) return { ok: false, refunded: 0, error: "No such production." };
+        const { next, refunded } = apply(p.budget);
+        tx.update(ref, { budget: next, updatedAt: new Date().toISOString() });
+        return { ok: true, refunded, budget: next };
+      });
+    } catch (e) {
+      return { ok: false, refunded: 0, error: `The budget could not be updated: ${(e as Error).message}` };
+    }
+  }
+
+  let refundedOut = 0;
+  const out = memBudgetTransaction<{ ok: boolean; refunded: number; budget?: ProjectBudget }>(projectId, brandId, (b) => {
+    const { next, refunded } = apply(b);
+    refundedOut = refunded;
+    return { budget: next, result: { ok: true, refunded, budget: next } };
+  });
+  return out ?? { ok: false, refunded: refundedOut, error: "No such production." };
+}
+
+/**
  * Give a reservation back, unspent.
  *
  * §20: "reservation release" on a failure. A render that reached no provider
