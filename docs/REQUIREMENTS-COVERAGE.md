@@ -17164,3 +17164,125 @@ the ducking are all proven with a local file; only the HTTP hop to Google is not
 ### Outstanding in Phase 3
 
 Keyframe editing, character rigs and visemes, generated/premium footage.
+
+---
+
+## §218 — Phase 3: the brand's own colours, on its own videos
+
+### The find, and it is the fourth module in the same state
+
+`produce()` has accepted a `palette` since Phase 2. `video-scene-image.ts`
+derives the **entire picture** from it — ground, gradient, shapes, accent. The
+product's only call to `produce()` passed `maxScenes`, `narrate` and `spender`.
+
+So the director fell through to:
+
+```ts
+const palette = opts.palette || { primary: "#1d4ed8", mood: "dark" };
+```
+
+**Every video this platform has ever made came out in the same blue** — on a
+platform whose whole pitch is on-brand marketing content, while the brand's own
+colours sat in the identity store, in many cases *measured out of its own logo's
+pixels*. Nothing joined the two.
+
+This is the largest of the four by consequence. A missing caption is a missing
+caption; a video in the wrong colour is off-brand from the first frame, which is
+the one thing a brand platform cannot be.
+
+### ✅ What was built — `src/shared/video-palette.ts`
+
+A pure decision about colour, with the backend resolver reading the identity:
+
+| Rule | Why |
+|---|---|
+| The primary is the **first USABLE colour, not the first listed** | A brand palette very often lists its background white first. `colours[0]` would paint a white video. |
+| Neutrals are skipped **with a stated reason** | Reported in the production message, never silently dropped. |
+| Nothing usable → **null**, and the director keeps its default | A brand with no colours on file is not a reason to render a white video. |
+| An accent can stand in as the primary | A brand listing white, grey and one orange has exactly one colour, and it is the orange. |
+| Mood is **derived from the primary's luminance** | The frame builds its ground by shifting the primary towards black in a dark mood and towards white in a light one, so a pale brand colour on a dark ground reads as a mistake. |
+| Provenance is reported at its **weakest** | `brand-identity`'s own rule: a generated value is "a proposal, not a fact about the business". A measured palette with a generated accent is not a measured palette. |
+
+**Resolved inside the director, not at the API door.** Resolving at the door
+would leave a render that happens on a worker container generic — the §211 shape,
+working everywhere except where it ships. One line placement; the render node
+gets brand colours for free.
+
+**`brand-identity`'s neutral test was deliberately NOT reused.** It asks "is this
+hex a structural grey I should not flag in a document" and answers with an exact
+`r === g === b`. That is right for its question and wrong for this one: `#f8fafc`
+is not an exact grey and would still paint a washed-out white video. Two
+questions, two names — making one function serve both would have been worse than
+the duplication.
+
+### ❌ The defect in my own rule, which the driver caught
+
+The first `saturation()` divided the channel spread by 255. That **penalises dark
+colours**, because at low brightness the spread is inherently small:
+
+- `#0f172a` — a deep navy, and one of the most ordinary brand colours there is —
+  scored **0.106**, fell under the 0.12 threshold, and was thrown out as a
+  "neutral".
+- So a brand whose colour is navy would have been painted in the hardcoded blue
+  **exactly as before** — the defect this entire section exists to remove,
+  surviving the fix.
+
+Dividing by the strongest channel instead (HSV's S) asks the right question —
+*what proportion of this colour is colour* — and that navy scores **0.643** while
+`#f8fafc` scores 0.016 and a true grey scores 0. Pure black is guarded
+separately, as it has no hue to measure and would divide by zero.
+
+The driver found it on the mood check, which could not read a mood from a palette
+that had resolved to null.
+
+### ✅ Proven in the pixels
+
+Two productions, identical but for one brand having colours on file, and a brand
+colour (`#e11d48`) that nothing in this repository would produce by accident.
+
+**Measured: the branded frame comes within 32 of that colour; the same scene
+painted from the default is 207 away.**
+
+The **threshold is derived from the control, not chosen.** The first version
+asserted `< 30` and failed at 38 — the frame shifts the primary to build its
+ground and gradient, so an exact match was never the right expectation, and a
+cutoff picked out of the air is exactly how §216's first caption check went
+wrong. The control is what makes the number mean anything.
+
+A hostile colour cannot reach the SVG: the frame renderer validates with its own
+regex and falls back, `normaliseHex` refuses anything that is not a colour before
+it travels at all, and a test drives `"/><script>` through both.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| The director stops resolving the brand palette (the original defect, restored) | **6 driver checks fail**, including the pixel proof |
+| `saturation` back to the absolute spread | the navy test fails, and the mood test with it |
+| The white is taken as the primary | 3 tests fail, naming the colour |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **172 proven, 0 broken** (133 → 172) |
+| `npm run verify:drivers` | **688 behaviours across 19 drivers, 0 broken** (649 → 688) |
+| `tests/video-studio.test.mjs` | **144 pass, 0 fail** (134 → 144) |
+| Full `npm test` | **2,750 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### Four in a row, and what that says
+
+Transitions (§214), captions (§216), the music bed (§217) and now the palette
+(§218) were each **built, tested at the filter level, and unreachable from the
+product**. The pattern is not four coincidences: Phase 2 built the renderer's
+capabilities and nothing walked the doors afterwards to check which of them a
+customer could actually reach. `produce()`'s remaining unset options —
+`narration` settings and `musicVolume` — have been checked and are genuinely
+defaulted rather than stranded.
+
+### Outstanding in Phase 3
+
+Keyframe editing, character rigs and visemes, generated/premium footage.

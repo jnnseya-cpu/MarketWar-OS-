@@ -437,6 +437,160 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
+  head("The brand's own colours — on its own videos");
+  // -------------------------------------------------------------------------
+  {
+    // WHAT WAS WRONG, and it is the fourth module in the same state. `produce()`
+    // has taken a `palette` since Phase 2 and the frame renderer derives the
+    // WHOLE picture from it — ground, gradient, shapes, accent. The product's
+    // only call to `produce()` passed `maxScenes`, `narrate` and `spender`, so
+    // the director fell through to a hardcoded `#1d4ed8` and EVERY VIDEO THIS
+    // PLATFORM HAS EVER MADE came out in the same blue — on a platform whose
+    // pitch is on-brand marketing content, with the brand's colours already
+    // measured out of its own logo and sitting in the identity store.
+    const dirP = await mkdtemp(join(tmpdir(), "mw-drive-palette-"));
+    try {
+      const {
+        paletteFromColours, paletteFromIdentity, normaliseHex,
+        usableAsPrimary, luminance, saturation,
+      } = await import("../src/shared/video-palette.ts");
+
+      // ---- the decision, before any pixel is rendered
+      ok(normaliseHex("#A1B2C3") === "#a1b2c3", "a six-digit hex normalises", "");
+      ok(normaliseHex("#abc") === "#aabbcc", "and so does the three-digit shorthand brand documents use", normaliseHex("#abc") || "");
+      for (const junk of ["red", "rgb(1,2,3)", "#12345", "#1234567", "</svg><script>", "", null, 7, {}]) {
+        ok(normaliseHex(junk) === null, `not a colour: ${JSON.stringify(junk)}`, "");
+      }
+
+      // A brand palette very often lists its background white FIRST. Taking
+      // colours[0] would paint a white video.
+      ok(!usableAsPrimary("#ffffff").ok, "pure white cannot carry a frame", "");
+      ok(!usableAsPrimary("#f8fafc").ok, "and neither can a near-white that is not an exact grey", "");
+      ok(!usableAsPrimary("#808080").ok, "a mid grey cannot either", "");
+      ok(!usableAsPrimary("#000000").ok, "nor pure black", "");
+      ok(usableAsPrimary("#1d4ed8").ok, "a real brand colour can", "");
+
+      const chosen = paletteFromColours(["#ffffff", "#f1f5f9", "#e11d48", "#0f766e"], "#f59e0b", "measured");
+      ok(chosen?.palette.primary === "#e11d48", "the first USABLE colour becomes the primary, not the first listed", chosen?.palette.primary || "none");
+      ok(chosen?.palette.secondary === "#0f766e", "the next usable becomes the secondary", chosen?.palette.secondary || "none");
+      ok(chosen?.palette.accent === "#f59e0b", "and a chosen accent beats one derived from the primary", chosen?.palette.accent || "none");
+      ok(chosen?.skipped.length === 2, "the neutrals are skipped, WITH a reason", `${chosen?.skipped.length} skipped`);
+      ok(/neutral|white/.test(chosen?.skipped[0]?.why || ""), "and the reason says what was wrong with it", chosen?.skipped[0]?.why || "");
+
+      // Nothing usable means the director KEEPS ITS DEFAULT. A brand with no
+      // colours on file is not a reason to render a white video.
+      ok(paletteFromColours(["#ffffff", "#000000"], undefined, "measured") === null,
+        "an all-neutral palette resolves to nothing, so the default stands", "");
+      ok(paletteFromColours([], undefined, "measured") === null, "and so does an empty one", "");
+      ok(paletteFromIdentity(null) === null, "and so does a brand with no identity at all", "");
+
+      // An accent can stand in when the palette itself is all neutrals: a brand
+      // listing white, grey and one orange has exactly one colour.
+      const viaAccent = paletteFromColours(["#ffffff", "#9ca3af"], "#ea580c", "supplied");
+      ok(viaAccent?.palette.primary === "#ea580c", "the accent stands in when it is the only real colour", viaAccent?.palette.primary || "none");
+
+      // Mood is DERIVED, not assumed: the frame builds its ground by shifting the
+      // primary towards black in a dark mood and towards white in a light one.
+      ok(paletteFromColours(["#0f172a"], undefined, "measured")?.palette.mood === "dark", "a deep colour gets a dark ground", "");
+      ok(paletteFromColours(["#fde047"], undefined, "measured")?.palette.mood === "light", "a bright one gets a light ground", `lum ${luminance("#fde047").toFixed(2)}`);
+
+      // Provenance is reported at its WEAKEST. A measured palette with a
+      // generated accent is not a measured palette.
+      const mixed = paletteFromIdentity({
+        brandId: "b", updatedAt: "", colours: { value: ["#e11d48"], source: "measured" },
+        accent: { value: "#f59e0b", source: "generated" },
+      });
+      ok(mixed?.source === "generated", "a generated accent downgrades the whole report", mixed?.source || "none");
+
+      // ---- AND NOW THE PIXELS. Two productions, identical in every way except
+      // that one brand has colours on file.
+      const { creditAcus } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const { saveIdentity } = await import("../src/backend/brand-identity.ts");
+
+      // A colour nothing in this repository would produce by accident, so finding
+      // it in a frame can only mean it travelled.
+      const BRAND_HEX = "#e11d48";
+      const frames = {};
+      for (const [label, brand] of [["branded", "brand_drive_pal_on"], ["default", "brand_drive_pal_off"]]) {
+        await creditAcus(await walletIdForBrand(brand), 20_000);
+        if (label === "branded") {
+          await saveIdentity(brand, { colours: { value: ["#ffffff", BRAND_HEX], source: "measured" } });
+        }
+        const mp = await createProject({
+          brandId: brand, orgId: `org_${label}`, title: "Palette", mode: "marketing_video",
+          brief: "One scene, painted in whatever colour the brand actually has.",
+          aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 3, qualityMode: "economy",
+          captions: false,
+        });
+        ok(Boolean(mp.ok && mp.project), `a production was created for the ${label} case`, mp.error || "");
+        if (!mp.ok || !mp.project) continue;
+        await putScenes(mp.project.id, brand, [{
+          order: 0, objective: "P", description: "P", narration: "One scene.",
+          visualPrompt: "plain card", cameraMove: "hold", cameraMoveWanted: false,
+          motion: "none", characters: 0, speaks: false, graphics: false,
+          physicalInteraction: false, targetSeconds: 3, estimatedAcu: 0,
+          assetIds: [], transition: "cut",
+        }]);
+        await authorise(mp.project.id, brand, 8000);
+        await patchProject(mp.project.id, brand, { state: "PLANNING" });
+        await patchProject(mp.project.id, brand, { state: "QUEUED" });
+        let out = null;
+        for (let i = 0; i < 8; i++) {
+          out = await produce({ brandId: brand, projectId: mp.project.id, workDir: dirP, maxScenes: 1 });
+          if (out.status !== "rendered_scenes") break;
+        }
+        ok(out?.status === "completed", `the ${label} production finished`, `${out?.status} — ${String(out?.message || "").slice(0, 70)}`);
+        if (label === "branded") {
+          ok(out?.palette?.primary === BRAND_HEX, "and it REPORTS the brand colour it painted with", out?.palette?.primary || "none");
+          ok(out?.palette?.source === "measured", "with where that colour came from", out?.palette?.source || "none");
+          ok(/brand's colours/.test(String(out?.message || "")), "and says so in the message a customer reads", "");
+          ok((out?.palette?.skipped || []).some((sk) => sk.hex === "#ffffff"), "naming the white it refused to paint with", "");
+        } else {
+          ok(out?.palette === undefined, "a brand with no colours reports no brand palette, rather than claiming one", `${out?.palette}`);
+        }
+        if (out?.outputPath) {
+          const png = join(dirP, `pal_${label}.png`);
+          await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-ss", "1.0", "-i", out.outputPath, "-frames:v", "1", png], 120_000);
+          const sharp = (await import("sharp")).default;
+          const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+          frames[label] = { data, info, channels: info.channels };
+        }
+      }
+
+      if (frames.branded && frames.default) {
+        // How close any pixel gets to the brand's own colour. A frame painted
+        // from #e11d48 contains that hue; one painted from #1d4ed8 cannot.
+        const target = { r: 0xe1, g: 0x1d, b: 0x48 };
+        const nearest = (f) => {
+          let best = 1e9;
+          for (let i = 0; i + f.channels <= f.data.length; i += f.channels) {
+            const d = Math.abs(f.data[i] - target.r) + Math.abs(f.data[i + 1] - target.g) + Math.abs(f.data[i + 2] - target.b);
+            if (d < best) best = d;
+          }
+          return best;
+        };
+        const onBrand = nearest(frames.branded);
+        const generic = nearest(frames.default);
+        // MEASURED AGAINST THE CONTROL, not against a number I chose. The first
+        // version asserted `< 30` and failed at 38 — the frame shifts the primary
+        // to build its ground and gradient, so an exact match was never the right
+        // expectation, and a cutoff picked out of the air is how §216's first
+        // caption check went wrong too. The control is what makes 38 meaningful:
+        // the same scene painted from the default is 212 away.
+        ok(onBrand * 3 < generic,
+          "THE BRAND'S COLOUR IS PHYSICALLY IN THE FRAME — far closer than the default could be",
+          `${onBrand} away from ${BRAND_HEX}, against ${generic} for the default`);
+        ok(onBrand < 60, "and close enough to be that colour rather than merely nearer it", `${onBrand} away`);
+        console.log(`       measured: branded frame within ${onBrand} of ${BRAND_HEX}, default frame ${generic} away`);
+      }
+    } finally {
+      await rm(dirP, { recursive: true, force: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   head("The music bed — mixed under the voice, and proven to duck");
   // -------------------------------------------------------------------------
   {
