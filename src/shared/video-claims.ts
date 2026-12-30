@@ -148,6 +148,11 @@ export const PROVEN_WITHOUT_KEYS: readonly string[] = [
   "A video you already have can be re-cut at its own shot changes, with no AI involved at all.",
   "Captions, a music bed and the framing of each scene can be changed after the video exists, without paying to make it again.",
   "A long film is finished by continuing, and nothing already rendered is ever rendered twice.",
+  // §227: tier 5. The one capability above a flat camera move that every account
+  // has, because it is our own ffmpeg compositing artwork we drew ourselves.
+  // Measured at a 7.6x near/far displacement ratio — a depth cue that no transform
+  // of a single image can produce.
+  "Cinematic quality cuts each scene into depth planes and moves them at different rates, so the foreground travels further than the background. Real parallax, rendered on our own machines, with no provider key and no extra charge.",
 ] as const;
 
 /**

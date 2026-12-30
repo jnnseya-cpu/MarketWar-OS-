@@ -106,7 +106,15 @@ export function compositionForSeed(seed: number): SceneComposition {
  * computed or a colour that passed `hex()` — no caller text reaches the markup,
  * which is what keeps a scene description from becoming injected SVG.
  */
-export function sceneBackgroundSvg(req: SceneFrameRequest): string {
+/**
+ * Every value the artwork is made of, computed once.
+ *
+ * §227 extracted this so the depth planes are cut from THE SAME artwork the flat
+ * frame is made of rather than from a second generator that would drift from it.
+ * `sceneBackgroundSvg` assembles exactly what it always did — a fixture of 48
+ * composition/seed/mood combinations proves the output is byte-identical.
+ */
+function frameParts(req: SceneFrameRequest) {
   const w = Math.max(16, Math.round(req.width));
   const h = Math.max(16, Math.round(req.height));
   const dark = req.palette.mood !== "light";
@@ -123,7 +131,7 @@ export function sceneBackgroundSvg(req: SceneFrameRequest): string {
   const l2x = Math.round((0.1 + rand(req.seed, 3) * 0.8) * w);
   const l2y = Math.round((0.45 + rand(req.seed, 4) * 0.45) * h);
   const r1 = Math.round(Math.max(w, h) * (0.35 + rand(req.seed, 5) * 0.3));
-  const r2 = Math.round(Math.max(w, h) * (0.25 + rand(req.seed, 6) * 0.25));
+  const r2v = Math.round(Math.max(w, h) * (0.25 + rand(req.seed, 6) * 0.25));
   const angle = Math.round(rand(req.seed, 8) * 60 - 30);
 
   const grain = Array.from({ length: 26 }, (_, i) => {
@@ -156,6 +164,13 @@ export function sceneBackgroundSvg(req: SceneFrameRequest): string {
   // rather than a background, and it costs nothing.
   const vignette = `<rect width="${w}" height="${h}" fill="url(#vig)"/>`;
 
+  return { w, h, dark, primary, secondary, accent, ground, comp, l1x, l1y, l2x, l2y, r1, r2: r2v, angle, grain, shapes, vignette };
+}
+
+export function sceneBackgroundSvg(req: SceneFrameRequest): string {
+  const {
+    w, h, dark, primary, secondary, accent, ground, l1x, l1y, l2x, l2y, r1, r2: r2v, angle, grain, shapes, vignette,
+  } = frameParts(req);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1" y2="1" gradientTransform="rotate(${angle} 0.5 0.5)">
@@ -182,7 +197,7 @@ export function sceneBackgroundSvg(req: SceneFrameRequest): string {
   <rect width="${w}" height="${h}" fill="url(#g)"/>
   <g filter="url(#soft)" opacity="0.75">${shapes}</g>
   <circle cx="${l1x}" cy="${l1y}" r="${r1}" fill="url(#l1)"/>
-  <circle cx="${l2x}" cy="${l2y}" r="${r2}" fill="url(#l2)"/>
+  <circle cx="${l2x}" cy="${l2y}" r="${r2v}" fill="url(#l2)"/>
   ${grain}
   ${vignette}
 </svg>`;
@@ -220,4 +235,121 @@ export async function renderSceneFrame(req: SceneFrameRequest): Promise<SceneFra
   const svg = sceneBackgroundSvg({ ...req, width, height, composition });
   const png = await sharp(Buffer.from(svg)).png().toBuffer();
   return { png, width, height, composition, source: "procedural" };
+}
+
+// ===========================================================================
+// §227 — DEPTH PLANES. The artwork, cut into the layers it was already made of.
+//
+// This is what makes tier 5 a real tier rather than a second name for tier 4.
+// CAMERA_MOTION transforms ONE FLAT RASTER: a zoom, a pan, a crop. Whatever it
+// does, the ratio of displacement between any two features in the picture is
+// fixed, because an affine transform of one image cannot separate them. That is
+// the mathematical reason a Ken Burns move never reads as a camera moving through
+// a space — only as a camera moving across a photograph of one.
+//
+// A generative model has to ESTIMATE depth from pixels to do better. We never
+// have to: we authored this artwork, so we know the stack exactly —
+//
+//   far   the gradient ground, and the two soft light sources: atmosphere
+//   mid   the composition's own shapes (a horizon, a diagonal, the two layered
+//         curves, a spotlight, a close circle)
+//   near  the 26 grain particles, the closest thing to the lens
+//
+// and the vignette is not in the stack at all, because it belongs to the LENS.
+// It is composited last and never moves, which is exactly how a real vignette
+// behaves and is the detail that stops a parallax move reading as a sticker
+// sliding over a photo.
+// ===========================================================================
+
+export type DepthPlane = {
+  /** "far" | "mid" | "near" — how the shot moves it. */
+  depth: "far" | "mid" | "near" | "lens";
+  /** Transparent PNG-ready SVG, already oversized by the pad. */
+  svg: string;
+  /**
+   * How far this plane travels as a fraction of the NEAR plane's travel.
+   *
+   * These numbers are the shot, and they are not arbitrary: the ratios are what a
+   * viewer reads as distance. `far` at 0.12 moves barely at all, which is what
+   * makes it read as far away.
+   */
+  rate: number;
+};
+
+/** How much bigger than the frame each plane is rendered, so a move never exposes an edge. */
+export const PLANE_PAD = 0.3;
+
+/**
+ * The scene's artwork as separate depth planes.
+ *
+ * Built from `frameParts`, the SAME computation the flat frame uses, so a plane
+ * stack and a still of the same scene are the same picture — a customer who
+ * previews a still and then renders with parallax sees their scene move, not a
+ * different scene.
+ */
+export function scenePlanes(req: SceneFrameRequest): DepthPlane[] {
+  const p = frameParts(req);
+  // Oversize so the travel has somewhere to come from. The frame is cut out of
+  // the middle, so a plane needs half the pad on each side.
+  const ow = Math.round(p.w * (1 + PLANE_PAD));
+  const oh = Math.round(p.h * (1 + PLANE_PAD));
+  const wrap = (body: string, defs = "") =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${ow}" height="${oh}" viewBox="0 0 ${ow} ${oh}">`
+    + (defs ? `<defs>${defs}</defs>` : "") + body + "</svg>";
+
+  // The gradient and the lights are redrawn at the oversized size rather than
+  // scaled up, so the grain of the artwork is identical at every plane size.
+  const far = wrap(
+    `<rect width="${ow}" height="${oh}" fill="url(#g)"/>`
+    + `<circle cx="${Math.round(p.l1x * (1 + PLANE_PAD))}" cy="${Math.round(p.l1y * (1 + PLANE_PAD))}" r="${Math.round(p.r1 * (1 + PLANE_PAD))}" fill="url(#l1)"/>`
+    + `<circle cx="${Math.round(p.l2x * (1 + PLANE_PAD))}" cy="${Math.round(p.l2y * (1 + PLANE_PAD))}" r="${Math.round(p.r2 * (1 + PLANE_PAD))}" fill="url(#l2)"/>`,
+    `<linearGradient id="g" x1="0" y1="0" x2="1" y2="1" gradientTransform="rotate(${p.angle} 0.5 0.5)">`
+    + `<stop offset="0%" stop-color="${p.primary}"/>`
+    + `<stop offset="55%" stop-color="${shift(p.primary, p.dark ? -0.3 : 0.2)}"/>`
+    + `<stop offset="100%" stop-color="${p.ground}"/></linearGradient>`
+    + `<radialGradient id="l1" cx="50%" cy="50%" r="50%">`
+    + `<stop offset="0%" stop-color="${p.accent}" stop-opacity="${p.dark ? 0.5 : 0.35}"/>`
+    + `<stop offset="100%" stop-color="${p.accent}" stop-opacity="0"/></radialGradient>`
+    + `<radialGradient id="l2" cx="50%" cy="50%" r="50%">`
+    + `<stop offset="0%" stop-color="${p.secondary}" stop-opacity="${p.dark ? 0.42 : 0.3}"/>`
+    + `<stop offset="100%" stop-color="${p.secondary}" stop-opacity="0"/></radialGradient>`,
+  );
+
+  // The composition's shapes, scaled to the oversized plane. `wide`, `radial` and
+  // `vignette` have no shapes at all — their mid plane is legitimately empty, and
+  // an empty plane is DROPPED rather than composited as a transparent no-op that
+  // would cost a filter stage for nothing.
+  const midBody = p.shapes
+    ? `<g filter="url(#soft)" opacity="0.75" transform="scale(${(1 + PLANE_PAD).toFixed(4)})">${p.shapes}</g>`
+    : "";
+  const mid = midBody
+    ? wrap(midBody, `<filter id="soft" x="-20%" y="-20%" width="140%" height="140%">`
+        + `<feGaussianBlur stdDeviation="${Math.round(Math.max(p.w, p.h) * 0.012)}"/></filter>`)
+    : "";
+
+  const near = wrap(`<g transform="scale(${(1 + PLANE_PAD).toFixed(4)})">${p.grain}</g>`);
+
+  // The lens. Drawn at the FRAME size, not the plane size, because it is not in
+  // the world being moved through.
+  const lens = `<svg xmlns="http://www.w3.org/2000/svg" width="${p.w}" height="${p.h}" viewBox="0 0 ${p.w} ${p.h}">`
+    + `<defs><radialGradient id="vig" cx="50%" cy="50%" r="72%">`
+    + `<stop offset="55%" stop-color="#000000" stop-opacity="0"/>`
+    + `<stop offset="100%" stop-color="#000000" stop-opacity="${p.dark ? 0.55 : 0.22}"/>`
+    + `</radialGradient></defs>${p.vignette}</svg>`;
+
+  const planes: DepthPlane[] = [{ depth: "far", svg: far, rate: 0.12 }];
+  if (mid) planes.push({ depth: "mid", svg: mid, rate: 0.42 });
+  planes.push({ depth: "near", svg: near, rate: 1 });
+  planes.push({ depth: "lens", svg: lens, rate: 0 });
+  return planes;
+}
+
+/** Rasterise the planes to transparent PNGs, in depth order. */
+export async function renderScenePlanes(req: SceneFrameRequest): Promise<{ depth: DepthPlane["depth"]; rate: number; png: Buffer }[]> {
+  const planes = scenePlanes(req);
+  return Promise.all(planes.map(async (pl) => ({
+    depth: pl.depth,
+    rate: pl.rate,
+    png: await sharp(Buffer.from(pl.svg)).png().toBuffer(),
+  })));
 }

@@ -277,7 +277,14 @@ export function methodMeets(method: AnimationMethod, req: SceneRequirement, asse
  * Tiers below this cost CPU and nothing else, so zero is the right price for
  * them. At and above it, somebody sends an invoice.
  */
-export const PAID_TIER_FLOOR = 5;
+// §227: SIX, NOT FIVE, and the comment above is why. Tier 5 is LOCAL_generative —
+// self-hosted, by its own name — and nobody sends us an invoice for our own CPU.
+// `video-budget.ts` has always priced it as machine time (`priceRenderMinutes`),
+// so the two modules disagreed for as long as the tier was unimplemented and the
+// disagreement cost nothing. Now that it renders, the floor at 5 would have made
+// an unpriced tier-5 scene fall through to UNKNOWN_PAID_ACU_PER_SECOND — 40 ACU a
+// second for a render that costs the same CPU as a camera move.
+export const PAID_TIER_FLOOR = 6;
 
 export function isPaidMethod(method: AnimationMethod): boolean {
   return ANIMATION_TIER[method] >= PAID_TIER_FLOOR;
@@ -317,17 +324,13 @@ export function methodCostAcu(method: AnimationMethod, ctx: RouterContext): numb
 const MODE_MAX_TIER: Record<QualityMode, number> = {
   economy: 1,    // reuse, stills, camera motion, motion graphics — nothing generative
   standard: 4,   // adds parallax, rigged characters, talking characters
-  // ⚠️ MEASURED (§226): THIS CEILING CURRENTLY BUYS NOTHING. It admits tier 5,
-  // whose only method is LOCAL_GENERATIVE — self-hosted image-to-video, which
-  // exists as a tier, a price and a name in three files and has NO IMPLEMENTATION
-  // anywhere in `src/`. With every provider key set, `executableMethods()` returns
-  // STILL, CAMERA_MOTION, REUSED_ANIMATION, TALKING_CHARACTER and
-  // PREMIUM_GENERATIVE, so a customer at `cinematic` gets exactly what `standard`
-  // gets. The ceiling is kept rather than removed because it is the correct
-  // ordering for the method when it is built, and raising it to 6 instead would
-  // quietly hand premium renders to a cheaper setting. Recorded as outstanding in
-  // docs/STATE.md; the honest ceiling for generated footage today is `premium`.
-  cinematic: 5,  // reserved for local generative motion — not yet implemented
+  // §227: THIS CEILING NOW BUYS DEPTH. §226 measured it as buying nothing — tier
+  // 5 had a tier, a price and a name and no implementation, so a customer who
+  // chose cinematic got a byte-identical file. LOCAL_GENERATIVE is now self-hosted
+  // parallax: the scene's own artwork cut into depth planes that travel at
+  // different rates, which is the one thing a transform of a single raster cannot
+  // do. It needs no provider and no key, because it is our own ffmpeg.
+  cinematic: 5,  // adds self-hosted parallax — our own CPU, no provider
   premium: 6,    // adds third-party generative video, still subject to authorisation
 };
 
@@ -443,7 +446,30 @@ export function routeScene(req: SceneRequirement, assets: SceneAssets, ctx: Rout
   }
 
   // --- the cheapest eligible method wins.
-  const chosen = verdicts.find((v) => !v.blockedBy);
+  let chosen = verdicts.find((v) => !v.blockedBy);
+
+  // --- EXCEPT THAT A QUALITY MODE IS A REQUEST, NOT JUST A CEILING (§227).
+  //
+  // The cheapest-wins rule is right for `economy` and `standard`, where the
+  // customer asked for a video. It is wrong for `cinematic`, where they asked for
+  // a BETTER ONE and, until tier 5 had an implementation, got a byte-identical
+  // file for their trouble — §226 measured exactly that.
+  //
+  // So above standard the best LOCAL method wins instead of the cheapest. The two
+  // limits that keep this honest:
+  //   • NOT PAID. A method a third party invoices us for is never auto-selected,
+  //     however high the quality mode — premium generation stays a decision the
+  //     customer makes, which is the rule §221 established and this must not undo.
+  //   • STILL BLOCKED BY BUDGET. The upgrade goes through the same `blockedBy`
+  //     verdict as everything else, so a scene that cannot afford the richer
+  //     render keeps the cheaper one rather than overrunning the authorisation.
+  if (chosen && (ctx.quality === "cinematic" || ctx.quality === "premium")) {
+    const best = verdicts
+      .filter((v) => !v.blockedBy && !isPaidMethod(v.method))
+      .reduce((a, b) => (b.tier > a.tier ? b : a), chosen);
+    if (best.tier > chosen.tier) chosen = best;
+  }
+
   if (chosen) {
     return {
       outcome: "routed", method: chosen.method, tier: chosen.tier, costAcu: chosen.costAcu,
