@@ -59,7 +59,7 @@ type Budget = {
 type Project = {
   id: string; title: string; mode: string; state: string; brief: string;
   aspect: string; quality: string; fps: number; targetSeconds: number;
-  qualityMode: string; premiumAuthorised: boolean; sceneCount: number; captions?: boolean;
+  qualityMode: string; premiumAuthorised: boolean; sceneCount: number; captions?: boolean; musicUrl?: string; autoApprove?: boolean;
   revision: number; exportUrls: string[]; error?: string;
   budget: Budget; createdAt: string;
 };
@@ -239,6 +239,44 @@ export default function VideoStudioPage() {
     await refreshList();
     await openProject(p.id);
     setTitle(""); setBrief(""); setMusicUrl(""); setMusicName("");
+  });
+
+  // THE PANEL THAT WAS MISSING. The `settings` action has accepted a title,
+  // captions and a music bed all along and THIS PAGE NEVER CALLED IT — nine
+  // actions wired and not that one — so a production, once created, was frozen:
+  // a customer who wanted captions off, or wanted to add their track afterwards,
+  // had to delete the production and start again. Having just spent four
+  // sections on capabilities the product could not reach, leaving two of them
+  // reachable only at the moment of creation would have been the same defect in
+  // my own work.
+  const saveSettings = (patch: Record<string, unknown>) => guard("settings", async () => {
+    if (!active) return;
+    await call("settings", { projectId: active.id, ...patch });
+    await refreshList();
+    await openProject(active.id);
+  });
+
+  const uploadMusicFor = (file: File) => guard("settings", async () => {
+    if (!active) return;
+    if (file.size > 8 * 1024 * 1024) throw new Error("A music track has to be under 8 MB. Trim it or export at a lower bitrate.");
+    const dataUrl = await new Promise<string>((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result));
+      r.onerror = () => rej(new Error("That file could not be read."));
+      r.readAsDataURL(file);
+    });
+    const res = await authedFetch("/api/brand-assets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ brandId, assetType: "music", dataUrl, fileName: file.name }),
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) throw new Error(String(body.error || "That track could not be uploaded."));
+    const hosted = typeof body.hostedUrl === "string" ? body.hostedUrl : "";
+    if (!hosted) throw new Error("The track uploaded but storage is not configured, so there is no hosted URL to use.");
+    await call("settings", { projectId: active.id, musicUrl: hosted });
+    await refreshList();
+    await openProject(active.id);
   });
 
   const saveStoryboard = () => guard("storyboard", async () => {
@@ -468,7 +506,78 @@ export default function VideoStudioPage() {
                 <StatCard label="State" value={active.state.replace(/_/g, " ")} tone={active.state === "COMPLETED" ? "good" : active.state === "FAILED" ? "bad" : "neutral"} />
                 <StatCard label="Scenes" value={String(active.sceneCount)} sub={`${active.aspect} · ${active.quality} · ${active.fps}fps`} />
                 <StatCard label="Authorised" value={`${active.budget.authorisedAcu} ACU`} sub={`${active.budget.actualAcu} spent · ${active.budget.reservedAcu} held`} tone={active.budget.authorisedAcu > 0 ? "neutral" : "warn"} />
-                <StatCard label="Premium footage" value={active.premiumAuthorised ? "Authorised" : "Off"} sub={active.premiumAuthorised ? "Paid per second" : "Nothing is billed per second"} tone={active.premiumAuthorised ? "warn" : "good"} />
+                {/* HONEST, because there is nothing to switch on yet.
+                    `EXECUTABLE_METHODS` is STILL, CAMERA_MOTION and
+                    REUSED_ANIMATION — no premium method is executable, so
+                    authorising premium changes nothing today. This card used to
+                    read "Off · Nothing is billed per second", which is true and
+                    implies the customer merely has not turned it on. A
+                    placeholder presented as a feature is what the studio spec
+                    forbids by name. */}
+                <StatCard label="Premium footage" value="Not available yet" sub="Planned. Every scene here is rendered locally and nothing is billed per second." tone="neutral" />
+              </div>
+
+              <div className="rounded-xl border border-slate-200/60 p-4 dark:border-slate-700/60">
+                <h3 className="mb-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">How this production is finished</h3>
+                <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={active.captions !== false}
+                    disabled={busy === "settings"}
+                    onChange={(e) => void saveSettings({ captions: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  <span>
+                    <span className="font-semibold">Burn in captions</span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      The narration is written into the picture, so the words are read with the sound off. No extra cost.
+                    </span>
+                  </span>
+                </label>
+
+                <div className="mt-3">
+                  <span className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-500">Music bed</span>
+                  {active.musicUrl ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <span>A track is set — it sits under the voice and ducks when anyone speaks.</span>
+                      <button
+                        type="button"
+                        disabled={busy === "settings"}
+                        onClick={() => void saveSettings({ musicUrl: "" })}
+                        className="rounded-md border border-slate-300 px-2 py-1 text-[11px] font-semibold hover:bg-slate-100 disabled:opacity-40 dark:border-slate-600 dark:hover:bg-slate-700"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ) : (
+                    <input
+                      type="file"
+                      accept="audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/ogg,.mp3,.m4a,.wav,.ogg"
+                      disabled={busy === "settings"}
+                      onChange={(e) => { const f = e.target.files?.[0]; if (f) void uploadMusicFor(f); }}
+                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200 dark:text-slate-300 dark:file:bg-slate-700 dark:file:text-slate-100"
+                    />
+                  )}
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Your own licensed track. We host it; we never supply one, because we have no licence to pass music on.
+                  </p>
+                </div>
+
+                <label className="mt-3 flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={active.autoApprove === true}
+                    disabled={busy === "settings"}
+                    onChange={(e) => void saveSettings({ autoApprove: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  <span>
+                    <span className="font-semibold">Produce as soon as the plan is costed</span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Off means the production stops after planning and waits for you to authorise the budget.
+                    </span>
+                  </span>
+                </label>
               </div>
 
               {active.error && (

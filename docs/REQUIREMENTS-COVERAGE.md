@@ -17286,3 +17286,104 @@ defaulted rather than stranded.
 ### Outstanding in Phase 3
 
 Keyframe editing, character rigs and visemes, generated/premium footage.
+
+---
+
+## §219 — Changing a production after it exists, and the re-finish path that was aspirational
+
+### The find, and this one was in my own work
+
+The `settings` action has accepted a title, captions, a music bed and
+auto-approve all along. The page calls **nine** actions — `list`, `get`,
+`capability`, `create`, `storyboard`, `plan`, `authorise`, `produce`, `delete` —
+**and not that one.**
+
+So a production was frozen the moment it was made. A customer who wanted captions
+off, or wanted to add their track afterwards, had to delete the production and
+start again. Having just spent four sections on capabilities the product could
+not reach, leaving §216's and §217's work reachable only at the *instant of
+creation* would have been the same defect in my own hands.
+
+### ✅ Built: the finishing panel on an open production
+
+Captions, the music bed (upload, and an explicit Remove), and auto-approve, all
+through the existing `settings` action — no new endpoint. The music upload reuses
+`/api/brand-assets` exactly as the create form does.
+
+### ✅ And premium is NOT offered, deliberately
+
+`EXECUTABLE_METHODS` is `STILL`, `CAMERA_MOTION`, `REUSED_ANIMATION`. **No
+premium method is executable**, so authorising premium changes nothing today —
+generated footage is the Phase 3 item still outstanding.
+
+The card read **"Premium footage · Off · Nothing is billed per second"**, which is
+true and implies the customer merely has not switched it on. It now reads **"Not
+available yet · Planned"**, matching how `modeBuildable` already refuses an
+unbuildable mode. A placeholder presented as a completed feature is what the
+studio spec forbids by name, so no toggle was added — the honest change was to
+the sentence, not the surface. A test asserts the page mentions
+`premiumAuthorised` exactly once, in the type the API fills in, and never sends a
+value for it.
+
+### ❌ The gap this uncovered: the re-finish path was aspirational
+
+`COMPLETED: ["PLANNING"]` carries the comment *"A finished production can be
+edited again — that is the whole point of keeping the timeline."*
+
+It could not. Coming back through `PLANNING → QUEUED`, **every scene is already
+rendered**, so the director skips rendering and goes straight to assembly — and
+`QUEUED` had no transition to `ASSEMBLING`. The re-run died on *"A production
+cannot go from QUEUED to ASSEMBLING"*. **A customer could change a setting and
+never see it take effect.**
+
+Fixed by allowing `QUEUED → ASSEMBLING`, precedented exactly by the comment
+directly above it explaining why `QUEUED → RENDERING_SCENES` is legitimate rather
+than a shortcut. It also costs nothing: the scene assets live on the project, so
+re-finishing reaches no provider and charges nothing — only ffmpeg runs again.
+That makes "change the captions and export again" free, which is the right
+behaviour for an edit that re-renders no content.
+
+### ❌ Two of my own instruments, wrong in the usual directions
+
+1. **A check that passed because the work never happened.** The re-run was
+   blocked, and `captions === undefined` passed on its own — of course nothing
+   was burnt in, nothing had rendered at all. It is now gated on the re-run
+   having completed, and says *"the re-run did not happen, so this proves
+   nothing"* when it has not.
+2. **A check that failed on correct code.** `!/premiumAuthorised: /` matched the
+   page's own **type declaration**. Then `(true|false|[a-z])` matched
+   `: boolean`. The question is whether a value is ever *sent*, so the check
+   counts occurrences instead.
+3. **And a test too loose to catch its own mutation.** `/call\("settings"/`
+   matched anywhere in the file, so gutting `saveSettings` still passed —
+   `uploadMusicFor` contains the same string. It now slices the function body and
+   asserts the call inside it. The §215 lesson exactly: matching an identifier let
+   a local stub pass for the real import.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| `QUEUED → ASSEMBLING` removed again | 3 driver checks fail, reproducing the blocked re-run |
+| `saveSettings` stops calling the action | its test fails — the **second** version of that test |
+| The premium card back to "Off" | the honesty test fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **190 proven, 0 broken** (172 → 190) |
+| `npm run verify:drivers` | **706 behaviours across 19 drivers, 0 broken** (688 → 706) |
+| `tests/video-studio.test.mjs` | **149 pass, 0 fail** (144 → 149) |
+| Full `npm test` | **2,755 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+Tenant isolation re-proven on the new door: another brand cannot patch the
+production, and nothing changes when it tries.
+
+### Outstanding in Phase 3
+
+Keyframe editing, character rigs and visemes, and generated/premium footage —
+the last of which is what the premium card now honestly says is not here.

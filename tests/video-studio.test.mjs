@@ -1909,3 +1909,91 @@ test("a hostile colour from the identity store cannot reach the SVG", async () =
     assert.ok(!String(svg.svg).includes("<script>"), "no markup from a colour field may survive");
   }
 });
+
+// ---------------------------------------------------------------------------
+// §219 — changing a production after it exists. The `settings` action accepted a
+// title, captions, a music bed and auto-approve all along; the page called NINE
+// actions and not that one, so a production was frozen the moment it was made.
+// ---------------------------------------------------------------------------
+
+test("the page calls the settings action, with controls for what §216 and §217 added", () => {
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  // INSIDE THE FUNCTION THAT CLAIMS TO SAVE, not merely somewhere in the file. A
+  // mutation that gutted `saveSettings` still satisfied a bare /call\("settings"/
+  // because `uploadMusicFor` contains the same string — the §215 lesson again,
+  // where matching an identifier let a local stub pass for the real import.
+  const saveFn = page.slice(page.indexOf("const saveSettings"), page.indexOf("const uploadMusicFor"));
+  assert.ok(saveFn.length > 40, "saveSettings must exist");
+  assert.match(saveFn, /await call\("settings", \{ projectId: active\.id, \.\.\.patch \}\)/);
+  const uploadFn = page.slice(page.indexOf("const uploadMusicFor"), page.indexOf("const saveStoryboard"));
+  assert.match(uploadFn, /await call\("settings", \{ projectId: active\.id, musicUrl: hosted \}\)/);
+  assert.match(page, /saveSettings\(\{ captions:/);
+  assert.match(page, /saveSettings\(\{ musicUrl: ""/, "and removing a bed is a setting, not a deletion");
+  assert.match(page, /saveSettings\(\{ autoApprove:/);
+});
+
+test("premium is NOT offered as a switch, because there is nothing to switch on", async () => {
+  // EXECUTABLE_METHODS is STILL, CAMERA_MOTION and REUSED_ANIMATION — no premium
+  // method is executable, so authorising premium changes nothing today. A
+  // placeholder presented as a completed feature is what the studio spec forbids
+  // by name.
+  const { EXECUTABLE_METHODS } = await import("../src/backend/video-director.ts");
+  const { isPremiumMethod } = await import("../src/shared/video-timeline.ts");
+  assert.ok(!EXECUTABLE_METHODS.some((m) => isPremiumMethod(m)));
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /Not available yet/, "the card must say so rather than reading as merely off");
+  // Declared once, in the type the API fills in; never sent.
+  assert.equal((page.match(/premiumAuthorised/g) || []).length, 1);
+});
+
+test("a finished production can be re-finished, which the table always claimed", async () => {
+  // COMPLETED allows only PLANNING, and its comment says "a finished production
+  // can be edited again — that is the whole point of keeping the timeline". That
+  // was aspirational: coming back through PLANNING → QUEUED, every scene is
+  // already rendered, so the director goes straight to assembly and the re-run
+  // died on "cannot go from QUEUED to ASSEMBLING". A customer could change a
+  // setting and never see it take effect.
+  const src = readFileSync(new URL("../src/backend/video-projects.ts", import.meta.url), "utf8");
+  assert.match(src, /QUEUED: \["GENERATING_ASSETS", "RENDERING_SCENES", "ASSEMBLING"/);
+  assert.match(src, /COMPLETED: \["PLANNING"\]/, "and it still re-enters at PLANNING, not mid-render");
+});
+
+test("settings change a stored production, and tenant isolation still holds", async () => {
+  const { __resetVideoProjects, createProject, patchProject, getProject } =
+    await import("../src/backend/video-projects.ts");
+  __resetVideoProjects();
+  const made = await createProject({
+    brandId: "brand_set", orgId: "org_set", title: "First", mode: "marketing_video",
+    brief: "settings", aspect: "16:9", quality: "720p", fps: 30,
+    targetSeconds: 10, qualityMode: "economy",
+  });
+  const id = made.project?.id;
+  assert.ok(id);
+  assert.equal(made.project?.captions, true);
+
+  const off = await patchProject(id, "brand_set", { captions: false });
+  assert.equal(off.ok, true);
+  assert.equal(off.project?.captions, false);
+  assert.equal((await getProject(id, "brand_set"))?.captions, false, "and it is stored, not just returned");
+
+  const renamed = await patchProject(id, "brand_set", { title: "Second" });
+  assert.equal(renamed.project?.title, "Second");
+
+  // ANOTHER BRAND MUST NOT REACH IT. Tenant isolation is enforced server-side
+  // and a settings door is as much a door as any other.
+  const stolen = await patchProject(id, "brand_other", { captions: true });
+  assert.equal(stolen.ok, false, "a different brand must not be able to change this production");
+  assert.equal((await getProject(id, "brand_set"))?.captions, false, "and nothing changed");
+  assert.equal(await getProject(id, "brand_other"), null);
+});
+
+test("the settings door refuses a bad music host with a reason, and an empty string removes", () => {
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  const settings = route.slice(route.indexOf('case "settings"'), route.indexOf('case "delete"'));
+  assert.match(settings, /musicHostAllowed\(m\)/);
+  assert.match(settings, /musicRefusal\(m\)[\s\S]{0,60}status: 400/, "refused at the door, not stored to fail at render time");
+  assert.match(settings, /m === "" \|\| m === null\) patch\.musicUrl = undefined/);
+  // Premium can still be patched through the API — that is the explicit act the
+  // route describes — but nothing in the product offers it.
+  assert.match(settings, /premiumAuthorised === "boolean"/);
+});
