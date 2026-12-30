@@ -124,6 +124,9 @@ export async function POST(req: NextRequest) {
         // Premium is opt-in, here as everywhere. A missing field is a NO.
         premiumAuthorised: body.premiumAuthorised === true,
         autoApprove: body.autoApprove === true,
+        // Opt OUT, matching the model: only an explicit `false` turns captions
+        // off, so a caller that does not know about the field still gets them.
+        captions: body.captions !== false,
         authorisedAcu: n("authorisedAcu"),
       });
       if (!created.ok) return NextResponse.json({ error: created.error }, { status: 400 });
@@ -347,6 +350,7 @@ export async function POST(req: NextRequest) {
       const patch: Record<string, unknown> = {};
       if (s("title")) patch.title = s("title");
       if (typeof body.autoApprove === "boolean") patch.autoApprove = body.autoApprove;
+      if (typeof body.captions === "boolean") patch.captions = body.captions;
       // Turning premium ON is an explicit act and nothing else here may do it.
       if (typeof body.premiumAuthorised === "boolean") patch.premiumAuthorised = body.premiumAuthorised;
       const r = await patchProject(p.id, brandId, patch);

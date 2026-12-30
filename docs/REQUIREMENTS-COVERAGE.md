@@ -16902,3 +16902,127 @@ the gate's own text names that case.
 | `npm run drive:image` | **7 proven, 0 broken, 1 group NOT PROVEN** (declared) |
 | `tests/video-studio.test.mjs` | **109 pass, 0 fail** (103 → 109) |
 | Full `npm test` | **2,715 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+---
+
+## §216 — Phase 3: captions, burnt into the picture, and proven in the pixels
+
+### The find, which is §214's story one more time
+
+`assembleArgs` has accepted a `subtitlePath` since Phase 2. `produce()` has
+accepted one as an option. **Nothing in the product ever set it.** The filter was
+written, tested at the filter level, and unreachable — so every finished video
+went out with no words on screen.
+
+It matters more than it looks. A marketing video is watched **muted in a feed**
+more often than not, so captions are not an accessibility extra: they decide
+whether the words are read at all. And they cost nothing — the narration text is
+already on each scene and its real duration was measured when the scene
+rendered, so the cues are exact rather than guessed by a speech-to-text pass.
+
+The same inspection showed `musicPath` is in the identical state. Recorded as
+outstanding rather than half-built.
+
+### ✅ What was built
+
+A whole vertical, because a flag nothing can set is the same defect one level up:
+
+| Layer | Change |
+|---|---|
+| `clip-finder.ts` | `srtStamp` **exported** — one implementation of the SRT timestamp format in the repository, not two that drift |
+| `video-compose.ts` | `cuesForScenes`, `srtForCues`, `wrapCaption` |
+| `video-projects.ts` | `captions: boolean` on the project, on the create input, and in the reader |
+| `video-director.ts` | writes the SRT, passes it, forces the re-encode path, prices it, reports it |
+| `projects/route.ts` | both doors — `create` and the `patch` action |
+| `video-studio/page.tsx` | a checkbox, on by default, saying what it does and that it is free |
+
+**Absent reads as ON**, and the direction is deliberate — the opposite of
+`premiumAuthorised` beside it, for the opposite reason. A missing flag must never
+be read as permission to **spend**; it must also never silently drop a feature
+that costs nothing. Every production created before the field existed gets
+captions.
+
+### The part that is easy to get wrong
+
+**A transition shortens the timeline.** Scene 5 of a production with four 0.4s
+crossfades starts 1.6 seconds earlier than the sum of the scenes before it. Lay
+the cues out on the un-overlapped timeline and every caption after the first
+drifts further behind the voice — the same cumulative error as butt-joining the
+audio in §214, and just as invisible in the first few seconds. `cuesForScenes`
+takes the transition plan and subtracts each overlap as it walks.
+
+Cues also end 80ms short of the cut, so a caption never flashes over the next
+shot's first frame, and wrap at 42 characters over at most two rows — the
+subtitling convention, and what fits inside a 9:16 frame.
+
+### ✅ Proving it — which needed a different instrument
+
+A transition shows up in the **running time**. Burnt-in text changes no metadata
+at all: ffprobe sees an identical stream either way. So the proof reads the
+**pixels**, with everything else held constant by construction — the same segment
+files, the same geometry, the same filters, one difference.
+
+**Measured: 0 pixels changed in the top 60% of the frame, 7,870 changed in the
+caption band.** The encode is bit-deterministic, so the control side is not
+"close", it is *identical* — which means the lower band's difference is the
+captions and can be nothing else.
+
+That also made the right measurement obvious. The first version compared **mean
+luminance** and read `Δ1.630`, which failed a threshold of 2 that I had picked
+out of the air. With a control that changes zero pixels, the honest measurement
+is **how many pixels changed**, and it needs no threshold chosen by me.
+
+### ❌ And the first version of the proof was testing the wrong file
+
+Running the mutations caught it. **Restoring the original defect — the director
+not passing the SRT to the assembly — failed nothing.** My proof built *both*
+sides with its own `assembleArgs` call, so it never read the file the director
+produced. Worse, the production still reported **"2 caption(s) burnt in"** on a
+video with none, because the count was set where the SRT was *written* rather
+than where it was *used*.
+
+Two fixes, because there were two faults:
+
+1. **The proof now reads the production's own output file.** The mutation fails
+   it: 0 pixels changed in the caption band.
+2. **The reported count is read back out of the object handed to ffmpeg**
+   (`if (!assembly.subtitlePath) cueCount = 0;`), so a message a customer reads
+   cannot claim captions the video does not have. A check asserts the production's
+   report and the frame agree.
+
+A check that passes for a reason unrelated to what it tests is this repository's
+second defect class, and here it was mine — in the instrument, which is the third.
+
+### The money
+
+`burnCaptions` in the estimate read `Boolean(opts.subtitlePath)` — the option
+nothing ever set — so **every production was priced as having no captions while
+the finished video now has them**. A price that disagrees with the work is the
+money defect this repository keeps finding. It now reads the project's flag.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| The director stops handing the SRT to the assembly | **0 pixels changed in the caption band** — the check that previously missed this |
+| `cuesForScenes` ignores the overlap | 3 checks fail, naming the drifted start |
+| Worker stubs `probeFilters` | its test fails — the **second** version of that test (the first matched the *string* and a local stub satisfied it) |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | **ALL CHECKS PASSED — 106 checks** |
+| `npm run drive:render-node` | 93 proven, 0 broken |
+| `npm run verify:drivers` | **516 behaviours across 19 drivers, 0 broken** (481 → 516) |
+| `tests/video-studio.test.mjs` | **122 pass, 0 fail** (109 → 122) |
+| Full `npm test` | **2,728 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### Outstanding in Phase 3
+
+The music bed (`musicPath`) is in exactly the state captions were in: the ducking
+filter chain exists, `produce()` takes the path, nothing sets it. Then keyframe
+editing, character rigs and visemes, and generated/premium footage.

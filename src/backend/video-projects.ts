@@ -255,6 +255,15 @@ export type VideoProject = {
   premiumAuthorised: boolean;
   /** Auto-produce once planning is costed, or stop and ask (§06). */
   autoApprove: boolean;
+  /**
+   * Burn the narration into the picture as captions.
+   *
+   * ON BY DEFAULT, deliberately. A marketing video is watched muted in a feed
+   * more often than not, so captions decide whether the words are read at all —
+   * and they cost nothing, because the narration text is already on each scene
+   * and its real duration was measured when the scene rendered.
+   */
+  captions: boolean;
   budget: ProjectBudget;
   chapters: VideoChapter[];
   sceneCount: number;
@@ -327,6 +336,11 @@ export function projectFromStored(data: unknown): VideoProject | null {
     // corrupt row must never be read as permission to spend.
     premiumAuthorised: d.premiumAuthorised === true,
     autoApprove: d.autoApprove === true,
+    // Absent reads as ON, the opposite direction to `premiumAuthorised` above
+    // and for the opposite reason: a missing flag must never be read as
+    // permission to SPEND, and must never silently drop a feature that costs
+    // nothing. Every production created before this field existed gets captions.
+    captions: d.captions !== false,
     budget: budgetFromStored(d.budget),
     chapters: Array.isArray(d.chapters)
       ? d.chapters.filter((c): c is VideoChapter => Boolean(c) && typeof (c as VideoChapter).id === "string")
@@ -400,6 +414,8 @@ export async function createProject(input: {
   qualityMode?: QualityMode;
   premiumAuthorised?: boolean;
   autoApprove?: boolean;
+  /** Burn the narration into the picture. Defaults to TRUE; only false opts out. */
+  captions?: boolean;
   authorisedAcu?: number;
 }): Promise<{ ok: true; project: VideoProject } | { ok: false; error: string }> {
   const brandId = String(input.brandId || "").trim();
@@ -441,6 +457,9 @@ export async function createProject(input: {
     // Premium is OFF unless it was explicitly turned on. §11 Tier 6.
     premiumAuthorised: input.premiumAuthorised === true,
     autoApprove: input.autoApprove === true,
+    // Opt OUT, not opt in: captions cost nothing and a muted feed is the normal
+    // case, so only an explicit `false` turns them off.
+    captions: input.captions !== false,
     budget: { ...EMPTY_BUDGET, authorisedAcu: Math.max(0, Math.round(Number(input.authorisedAcu) || 0)) },
     chapters: [],
     sceneCount: 0,

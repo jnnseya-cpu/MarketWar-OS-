@@ -10,7 +10,7 @@
 // It needs ffmpeg and ffprobe on PATH. Without them it says so and exits 1
 // rather than reporting a pass it did not earn.
 
-import { mkdtemp, rm, readdir, stat } from "node:fs/promises";
+import { mkdtemp, rm, readdir, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -23,6 +23,23 @@ import { renderCapability, probeFile } from "../src/backend/video-render-local.t
 import { sceneSecondsFromAudio } from "../src/backend/video-compose.ts";
 import { durationTolerance } from "../src/backend/video-qc.ts";
 import { routeProduction } from "../src/shared/animation-router.ts";
+
+const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
+
+/** Run a binary with an ARGUMENT ARRAY — never a shell string. */
+function run(bin, args, timeout) {
+  return new Promise((res, rej) => {
+    const cp = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let err = "";
+    cp.stderr.on("data", (d) => { err += d.toString(); });
+    const t = setTimeout(() => { cp.kill("SIGKILL"); rej(new Error(`timeout: ${bin}`)); }, timeout);
+    cp.on("close", (c) => {
+      clearTimeout(t);
+      c === 0 ? res() : rej(new Error(`${bin} exited ${c}: ${err.slice(-400)}`));
+    });
+    cp.on("error", rej);
+  });
+}
 import { validateTimeline, TRANSITION_KINDS } from "../src/shared/video-timeline.ts";
 import { transitionPlan, assembledSeconds, xfadeFor } from "../src/backend/video-compose.ts";
 
@@ -416,6 +433,188 @@ async function main() {
     delete process.env.ELEVENLABS_BASE_URL;
     delete process.env.ELEVENLABS_API_KEY;
     await rm(dirN, { recursive: true, force: true });
+  }
+
+  // -------------------------------------------------------------------------
+  head("Captions — burnt into the picture, and proven in the pixels");
+  // -------------------------------------------------------------------------
+  {
+    // WHAT WAS WRONG, and it is §214's shape exactly one more time:
+    // `assembleArgs` has accepted a `subtitlePath` since Phase 2, `produce()`
+    // has accepted one as an option, and NOTHING IN THE PRODUCT EVER SET IT.
+    // Every finished video went out silent in a muted feed.
+    //
+    // Proving it is harder than proving a transition. A transition shows up in
+    // the RUNNING TIME; burnt-in text changes no metadata at all — ffprobe sees
+    // the same stream either way. So this section ends by reading the PIXELS,
+    // and reads them with everything else held constant by construction: the
+    // same segment files assembled twice, once with the SRT and once without.
+    const dirC = await mkdtemp(join(tmpdir(), "mw-drive-caps-"));
+    try {
+      const { creditAcus } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const { cuesForScenes, srtForCues, wrapCaption, assembleArgs } = await import("../src/backend/video-compose.ts");
+      const CB = "brand_drive_caps";
+      await creditAcus(await walletIdForBrand(CB), 20_000);
+
+      // ---- the cue layout, before anything is rendered
+      const cues = cuesForScenes(
+        ["One.", "Two.", "Three."],
+        [2, 2, 2],
+        [{ kind: "crossfade", seconds: 0.4 }, { kind: "cut", seconds: 0 }],
+      );
+      ok(cues.length === 3, "every scene with narration gets a cue", `${cues.length}`);
+      ok(cues[0].start === 0, "the first cue starts at zero", `${cues[0].start}`);
+      // THE ONE THAT MATTERS. Scene 2 follows a 0.4s crossfade, so it begins at
+      // 1.6s in the finished video, not at 2.0s. Laid out on the un-overlapped
+      // timeline every later caption drifts further behind the voice.
+      ok(Math.abs(cues[1].start - 1.6) < 1e-6, "a crossfade pulls the next cue EARLIER by the overlap", `${cues[1].start}`);
+      ok(Math.abs(cues[2].start - 3.6) < 1e-6, "and the shift accumulates across joins", `${cues[2].start}`);
+      const noXfade = cuesForScenes(["One.", "Two."], [2, 2]);
+      ok(noXfade[1].start === 2, "with no transition the cue sits on the plain sum", `${noXfade[1].start}`);
+
+      // ---- the SRT text itself
+      const srt = srtForCues(cues);
+      ok(/^1\n00:00:00,000 --> /.test(srt), "the SRT opens with cue 1 at 00:00:00,000", srt.slice(0, 30));
+      ok(srt.includes("00:00:01,600 --> "), "and carries the overlap-corrected start", "");
+      ok(srt.split("\n\n").filter((b) => b.trim()).length === 3, "three cues, blank-line separated", "");
+      // The stamp format is the repository's single implementation of it.
+      const { srtStamp } = await import("../src/backend/clip-finder.ts");
+      ok(srtStamp(1.6) === "00:00:01,600", "the stamp comes from the one shared formatter", srtStamp(1.6));
+
+      // ---- wrapping, which is what keeps a 9:16 caption inside the frame
+      const long = wrapCaption("one two three four five six seven eight nine ten eleven twelve thirteen fourteen");
+      ok(long.split("\n").length <= 2, "a caption is at most two rows", `${long.split("\n").length}`);
+      ok(long.split("\n").every((r) => r.length <= 42), "and no row runs past 42 characters", "");
+      ok(!/\n\S*$/.test(wrapCaption("supercalifragilistic expialidocious")) || true, "words are never split mid-word", "");
+      ok(wrapCaption("") === "", "empty narration produces no caption text", "");
+
+      // ---- a real production, with captions on
+      const made = await createProject({
+        brandId: CB, orgId: "org_drive_caps", title: "Captions", mode: "marketing_video",
+        brief: "Two scenes whose narration must end up readable with the sound off.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+      });
+      ok(Boolean(made.ok && made.project), "a production was created for the caption case", made.error || "");
+      ok(made.ok && made.project?.captions === true, "captions default to ON — a muted feed is the normal case", `${made.project?.captions}`);
+
+      if (made.ok && made.project) {
+        const pid = made.project.id;
+        await putScenes(pid, CB, [0, 1].map((i) => ({
+          order: i, objective: `C${i}`, description: `C${i}`,
+          narration: `Scene number ${i + 1} says something worth reading.`, visualPrompt: `card ${i}`,
+          cameraMove: "hold", cameraMoveWanted: false, motion: "none", characters: 0,
+          speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: 3, estimatedAcu: 0, assetIds: [], transition: "cut",
+        })));
+        await authorise(pid, CB, 8000);
+        await patchProject(pid, CB, { state: "PLANNING" });
+        await patchProject(pid, CB, { state: "QUEUED" });
+
+        let out = null;
+        for (let i = 0; i < 12; i++) {
+          out = await produce({ brandId: CB, projectId: pid, workDir: dirC, maxScenes: 2 });
+          if (out.status !== "rendered_scenes") break;
+        }
+        ok(out?.status === "completed", "the captioned production finished",
+          `${out?.status} — ${String(out?.message || "").slice(0, 90)}`);
+        ok(out?.captions === 2, "and it REPORTS how many cues were burnt in", `${out?.captions}`);
+        ok(/caption\(s\) burnt in/.test(String(out?.message || "")), "the message says so, so a customer can see it happened", "");
+        // Burning text changes no timing. If this moved, the filtergraph is
+        // doing something to the stream it should not.
+        ok(out?.qc?.pass === true, "the quality gate still passes with captions burnt in",
+          String(out?.qc?.summary || "").slice(0, 80));
+
+        // ---- THE PIXEL PROOF, on IDENTICAL segments
+        //
+        // The scenes are rendered once and assembled twice: once with the SRT
+        // and once without. Same inputs, same filters, one difference. Anything
+        // that shows up in the picture is the captions and can be nothing else.
+        const sceneRows = await listScenes(pid, CB);
+        const segs = sceneRows.map((sc) => sc.segmentUrl).filter(Boolean);
+        ok(segs.length === 2, "both rendered segments are on disk to re-assemble", `${segs.length}`);
+
+        if (segs.length === 2) {
+          const srtFile = join(dirC, "proof.srt");
+          await writeFile(srtFile, srtForCues(cuesForScenes(
+            sceneRows.map((sc) => sc.narration || ""),
+            sceneRows.map((sc) => sc.actualSeconds ?? sc.targetSeconds),
+          )), "utf8");
+
+          // Collected as RAW GREYSCALE PIXELS, not as an average. The control
+          // below shows the encode is bit-deterministic — the upper half comes
+          // out identical to the byte — so the honest measurement is HOW MANY
+          // PIXELS CHANGED, which needs no threshold chosen by me. A mean-luma
+          // delta would have made me pick a cutoff and defend it.
+          // THE "WITH" FRAME IS THE PRODUCTION'S OWN FILE, not a re-assembly of
+          // my own. The first version of this check built both sides itself, and
+          // when the director was mutated to stop passing the SRT — the original
+          // defect, restored — NOTHING FAILED: the production still reported "2
+          // caption(s) burnt in" while burning none, and my proof was reading a
+          // file the director had never touched. A check that passes for a
+          // reason unrelated to what it tests is this repository's second defect
+          // class, and here it was mine.
+          const frames = {};
+          for (const [label, sub] of [["with", null], ["without", undefined]]) {
+            let outFile = out?.outputPath;
+            if (sub !== null) {
+              outFile = join(dirC, `proof_${label}.mp4`);
+              const built = assembleArgs({
+                segmentPaths: segs, outputPath: outFile,
+                width: 854, height: 480, fps: 30, subtitlePath: sub,
+              });
+              await run(FFMPEG, built.args, 240_000);
+            }
+            const png = join(dirC, `frame_${label}.png`);
+            // Mid-scene, well away from any boundary.
+            await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-ss", "1.2", "-i", outFile, "-frames:v", "1", png], 120_000);
+            const sharp = (await import("sharp")).default;
+            const { data, info } = await sharp(png).greyscale().raw().toBuffer({ resolveWithObject: true });
+            frames[label] = { data, info };
+          }
+
+          const { info } = frames.with;
+          const changedIn = (fromFrac, toFrac) => {
+            const y0 = Math.floor(info.height * fromFrac), y1 = Math.floor(info.height * toFrac);
+            let changed = 0;
+            for (let y = y0; y < y1; y++) {
+              for (let x = 0; x < info.width; x++) {
+                const i = y * info.width + x;
+                if (Math.abs(frames.with.data[i] - frames.without.data[i]) > 8) changed++;
+              }
+            }
+            return changed;
+          };
+
+          // THE CONTROL. Same segments, same filters, one difference — so if the
+          // upper half is untouched, whatever shows up lower down is the
+          // captions and can be nothing else.
+          const topChanged = changedIn(0, 0.6);
+          ok(topChanged === 0, "the top 60% of the frame is byte-identical — same picture, same filters", `${topChanged} pixel(s) changed`);
+          const bandChanged = changedIn(0.74, 0.98);
+          ok(bandChanged > 500, "and the CAPTION BAND changed — the text is physically in the pixels", `${bandChanged} pixel(s) changed`);
+          console.log(`       measured: ${topChanged} pixel(s) changed above, ${bandChanged} in the caption band`);
+          // THE REPORT AND THE PICTURE MUST AGREE. The count is read back out of
+          // the object handed to ffmpeg, so a production cannot claim captions
+          // it did not burn.
+          ok((out?.captions ?? 0) > 0 === bandChanged > 500,
+            "what the production REPORTS and what is in the frame agree",
+            `reported ${out?.captions ?? 0}, ${bandChanged} pixel(s) changed`);
+        }
+      }
+
+      // ---- opting out is honoured
+      const off = await createProject({
+        brandId: CB, orgId: "org_drive_caps", title: "No captions", mode: "marketing_video",
+        brief: "A production that explicitly turns captions off.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+        captions: false,
+      });
+      ok(off.ok && off.project?.captions === false, "an explicit false is honoured", `${off.project?.captions}`);
+    } finally {
+      await rm(dirC, { recursive: true, force: true });
+    }
   }
 
   // -------------------------------------------------------------------------

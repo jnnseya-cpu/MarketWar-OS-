@@ -59,7 +59,7 @@ type Budget = {
 type Project = {
   id: string; title: string; mode: string; state: string; brief: string;
   aspect: string; quality: string; fps: number; targetSeconds: number;
-  qualityMode: string; premiumAuthorised: boolean; sceneCount: number;
+  qualityMode: string; premiumAuthorised: boolean; sceneCount: number; captions?: boolean;
   revision: number; exportUrls: string[]; error?: string;
   budget: Budget; createdAt: string;
 };
@@ -141,6 +141,9 @@ export default function VideoStudioPage() {
   const [mode, setMode] = useState("marketing_video");
   const [aspect, setAspect] = useState("16:9");
   const [quality, setQuality] = useState("1080p");
+  // ON by default, because a marketing video is watched muted in a feed more
+  // often than not and captions cost nothing to burn in.
+  const [captions, setCaptions] = useState(true);
   const [authoriseAcu, setAuthoriseAcu] = useState("");
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -201,7 +204,7 @@ export default function VideoStudioPage() {
   const createProduction = () => guard("create", async () => {
     const d = await call("create", {
       title, brief, mode, aspect, quality, fps: 30,
-      qualityMode: "economy", targetSeconds: 45,
+      qualityMode: "economy", targetSeconds: 45, captions,
     });
     const p = d.project as Project;
     await refreshList();
@@ -354,6 +357,21 @@ export default function VideoStudioPage() {
                 </select>
               </div>
             </div>
+
+            <label className="mt-3 flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={captions}
+                onChange={(e) => setCaptions(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+              />
+              <span>
+                <span className="font-semibold">Burn in captions</span>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  The narration is written into the picture, so the words are read even with the sound off. No extra cost.
+                </span>
+              </span>
+            </label>
 
             <button type="button" onClick={createProduction} disabled={busy === "create" || !brief.trim()} className="btn-primary inline-flex w-full items-center justify-center gap-2 text-sm disabled:opacity-40">
               {busy === "create" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clapperboard className="h-4 w-4" />} Start production

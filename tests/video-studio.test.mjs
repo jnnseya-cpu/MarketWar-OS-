@@ -1490,3 +1490,143 @@ test("the health report treats 'no ffmpeg' and 'all filters present' as differen
   assert.match(src, /filters\.checked > 0 && !filters\.ok/, "a node with no ffmpeg must not be reported as a missing-filter blocker");
   assert.match(src, /filtersChecked:/, "and the count must be published, not just a boolean");
 });
+
+// ---------------------------------------------------------------------------
+// §216 — captions, burnt in. Same story as §214's transitions: `assembleArgs`
+// has taken a `subtitlePath` since Phase 2 and nothing in the product ever set
+// one, so every finished video went out silent in a muted feed.
+// ---------------------------------------------------------------------------
+
+test("cuesForScenes: a transition pulls every later cue EARLIER by the overlap", async () => {
+  const { cuesForScenes } = await import("../src/backend/video-compose.ts");
+  // THE DEFECT THIS EXISTS TO PREVENT. Laid out on the un-overlapped timeline,
+  // every caption after the first drifts further behind the voice — the same
+  // cumulative error as butt-joining the audio, and just as invisible early on.
+  const cues = cuesForScenes(
+    ["One.", "Two.", "Three."],
+    [2, 2, 2],
+    [{ kind: "crossfade", seconds: 0.4 }, { kind: "crossfade", seconds: 0.4 }],
+  );
+  assert.equal(cues[0].start, 0);
+  assert.ok(Math.abs(cues[1].start - 1.6) < 1e-6, `${cues[1].start}`);
+  assert.ok(Math.abs(cues[2].start - 3.2) < 1e-6, `${cues[2].start}`);
+});
+
+test("cuesForScenes: a cut shifts nothing", async () => {
+  const { cuesForScenes } = await import("../src/backend/video-compose.ts");
+  const cues = cuesForScenes(["A", "B"], [2, 2], [{ kind: "cut", seconds: 0 }]);
+  assert.equal(cues[1].start, 2);
+});
+
+test("cuesForScenes: a scene with no narration gets no cue, and does not shift the rest", async () => {
+  const { cuesForScenes } = await import("../src/backend/video-compose.ts");
+  const cues = cuesForScenes(["A", "   ", "C"], [2, 2, 2]);
+  assert.equal(cues.length, 2);
+  // The silent scene still occupies its two seconds of screen time.
+  assert.equal(cues[1].start, 4);
+});
+
+test("a cue ends before the cut, so it never flashes over the next shot", async () => {
+  const { cuesForScenes } = await import("../src/backend/video-compose.ts");
+  const [cue] = cuesForScenes(["A"], [2]);
+  assert.ok(cue.end < 2, `${cue.end} must be inside the scene`);
+  assert.ok(cue.end > 1.8, `${cue.end} must not cut the caption short`);
+});
+
+test("srtForCues: valid SRT, with the shared stamp formatter", async () => {
+  const { srtForCues, cuesForScenes } = await import("../src/backend/video-compose.ts");
+  const { srtStamp } = await import("../src/backend/clip-finder.ts");
+  const srt = srtForCues(cuesForScenes(["Hello there.", "Second line."], [2, 2]));
+  assert.match(srt, /^1\n00:00:00,000 --> 00:00:0/);
+  assert.ok(srt.includes("Hello there."));
+  assert.ok(srt.includes("\n2\n"), "the second cue is numbered");
+  // ONE implementation of the timestamp format in the repository.
+  assert.equal(srtStamp(1.6), "00:00:01,600");
+  assert.equal(srtStamp(3661.5), "01:01:01,500");
+});
+
+test("wrapCaption: at most two rows, never past the width, never mid-word", async () => {
+  const { wrapCaption } = await import("../src/backend/video-compose.ts");
+  const w = wrapCaption("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima");
+  const rows = w.split("\n");
+  assert.ok(rows.length <= 2, `${rows.length} rows`);
+  for (const r of rows) assert.ok(r.length <= 42, `"${r}" is ${r.length} long`);
+  // Every row is whole words.
+  for (const r of rows) assert.ok(!/\s$/.test(r) && r.split(" ").every(Boolean));
+  assert.equal(wrapCaption(""), "");
+  assert.equal(wrapCaption("   "), "");
+});
+
+test("a project gets captions by default, and only an explicit false opts out", async () => {
+  const { __resetVideoProjects, createProject } = await import("../src/backend/video-projects.ts");
+  __resetVideoProjects();
+  const base = {
+    brandId: "brand_cap", orgId: "org_cap", mode: "marketing_video",
+    brief: "captions", aspect: "16:9", quality: "720p", fps: 30,
+    targetSeconds: 10, qualityMode: "economy",
+  };
+  const on = await createProject({ ...base, title: "on" });
+  assert.equal(on.project?.captions, true, "absent means ON — captions cost nothing");
+  const off = await createProject({ ...base, title: "off", captions: false });
+  assert.equal(off.project?.captions, false);
+  // A truthy-but-not-true value must not be read as an opt-out.
+  const odd = await createProject({ ...base, title: "odd", captions: undefined });
+  assert.equal(odd.project?.captions, true);
+});
+
+test("a project stored before the field existed still gets captions", async () => {
+  // The failure direction matters and is the OPPOSITE of premiumAuthorised: a
+  // missing flag must never be read as permission to SPEND, and must never
+  // silently drop a feature that costs nothing.
+  const src = readFileSync(new URL("../src/backend/video-projects.ts", import.meta.url), "utf8");
+  assert.match(src, /captions: d\.captions !== false/, "absent must read as ON");
+  assert.match(src, /premiumAuthorised: d\.premiumAuthorised === true/, "and absent must still read as NOT authorised for spending");
+});
+
+test("the estimate prices what will actually be burnt in", async () => {
+  // This read `Boolean(opts.subtitlePath)` — an option nothing ever set — so
+  // every production was priced as having no captions while the finished video
+  // now has them. A price that disagrees with the work is a money defect.
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /burnCaptions:[\s\S]{0,200}project\.captions !== false/);
+});
+
+test("the reported caption count is read back out of what ffmpeg was given", async () => {
+  // A driver mutation that severed the SRT from the assembly still produced
+  // "2 caption(s) burnt in" on a video with none, because the count was set
+  // where the file was WRITTEN rather than where it was USED.
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /if \(!assembly\.subtitlePath\) cueCount = 0;/);
+  assert.match(src, /const \{ args \} = assembleArgs\(assembly\);/, "and the same object is the one handed to ffmpeg");
+});
+
+test("burning captions forces the re-encode path — a stream copy cannot burn text", async () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /if \(subtitlePath\) needsFilter = true;/);
+});
+
+test("both doors carry the captions flag", () => {
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  assert.match(route, /captions: body\.captions !== false/, "create must carry it");
+  assert.match(route, /typeof body\.captions === "boolean"\) patch\.captions = body\.captions/, "and patch must too");
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /targetSeconds: 45, captions,/, "and the page must send it");
+  assert.match(page, /checked=\{captions\}/, "with a control the customer can see");
+});
+
+test("assembleArgs really emits the subtitles filter, and escapes the path", async () => {
+  const { assembleArgs } = await import("../src/backend/video-compose.ts");
+  const { args } = assembleArgs({
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"], outputPath: "/tmp/out.mp4",
+    width: 854, height: 480, fps: 30, subtitlePath: "/tmp/caps.srt",
+  });
+  const fg = args[args.indexOf("-filter_complex") + 1];
+  assert.match(fg, /subtitles=/);
+  // And without one, nothing of the sort appears.
+  const { args: plain } = assembleArgs({
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"], outputPath: "/tmp/out.mp4",
+    width: 854, height: 480, fps: 30,
+  });
+  const fgPlain = plain[plain.indexOf("-filter_complex") + 1] || "";
+  assert.ok(!/subtitles=/.test(fgPlain));
+});
