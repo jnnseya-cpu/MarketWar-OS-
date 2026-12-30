@@ -12,7 +12,8 @@
 
 import { mkdtemp, rm, readdir, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -68,6 +69,21 @@ const SCRIPT = [
   ["The turn", "The first hundred credits are free, and nothing is charged until a call actually happens.", "zoom_out"],
   ["Close", "MarketWar OS. Start the first campaign before the kettle boils.", "cinematic_crop"],
 ];
+
+/**
+ * ffprobe, called directly rather than through the studio's own helper.
+ *
+ * The point is independence: `produce()` reports the duration it believes it
+ * made, and a check that reads that number proves only that the director agrees
+ * with itself. The frame count comes from the file.
+ */
+async function probe5(file) {
+  const { stdout } = await promisify(execFile)("ffprobe",
+    ["-v", "error", "-show_entries", "format=duration:stream=width,height,nb_frames", "-of", "json", file]);
+  const j = JSON.parse(stdout);
+  const v = j.streams.find((st) => st.width) || {};
+  return { seconds: Number(j.format.duration), frames: Number(v.nb_frames), width: v.width, height: v.height };
+}
 
 async function main() {
   head("0. Can this machine render at all?");
@@ -462,12 +478,21 @@ async function main() {
       ok(modeBuildable("repurpose_video") && modePhase("repurpose_video") === "available",
         "the mode is buildable, so the surface may offer it — §43's rule about placeholder buttons, read the other way",
         modePhase("repurpose_video"));
-      // UPDATED, NOT DELETED (§225). This named `talking_characters` while it was
-      // Phase 4; it shipped, so the assertion now names a mode that genuinely
-      // still cannot run. The rule it tests is unchanged — a mode that is not
-      // buildable reports the phase it lands in rather than pretending.
-      ok(!modeBuildable("cinematic_story") && modePhase("cinematic_story") === "Phase 5",
-        "and the modes that still are not stay refused, with the phase they land in", modePhase("cinematic_story"));
+      const { PRODUCTION_MODES, BUILDABLE_MODES } = await import("@/backend/video-projects");
+      // UPDATED TWICE, NOT DELETED (§225, §226). This named `talking_characters`,
+      // then `cinematic_story`, and both shipped — every mode in the catalogue is
+      // now built. The rule it tests is unchanged in substance: a mode that
+      // cannot run right now says WHY, and there are exactly two honest answers —
+      // a future phase for something unbuilt, or a missing provider for something
+      // built. What it must never say is a phase for a mode that is finished.
+      const notRunnable = PRODUCTION_MODES.filter((m) => !modeBuildable(m));
+      ok(notRunnable.length > 0, "there is still something that cannot run, so this rule has work to do",
+        notRunnable.join(", "));
+      ok(notRunnable.every((m) => /^Phase \d|needs a provider/.test(modePhase(m))),
+        "and the modes that still are not stay refused, with the reason they land on",
+        notRunnable.map((m) => `${m}: ${modePhase(m)}`).join(" | "));
+      ok(notRunnable.every((m) => !(BUILDABLE_MODES.includes(m) && /^Phase /.test(modePhase(m)))),
+        "and a mode that is BUILT is never reported as a future phase");
 
       // ---- THE DETECTOR, on a source whose cuts are known exactly
       const src = join(dirR, "src.mp4");
@@ -1856,7 +1881,15 @@ async function main() {
     const noMoney = shapeCase.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
     ok(!/\b(spendAcus|debitAcus)\(/.test(noMoney),
       "and it reaches no provider and charges nothing — laying out beats is arithmetic");
-    ok(shapeFor("premium_hybrid") === null && shapeFor("documentary") === null,
+    // UPDATED TWICE, NOT DELETED (§225, §226). This named `talking_characters`,
+    // then `premium_hybrid`/`documentary`, and all three shipped — the catalogue
+    // is now complete, so no real mode is left without a shape. The rule is
+    // unchanged and still worth holding: a structure is published only for a mode
+    // the catalogue actually knows, so an invented one gets nothing to write into.
+    const { PRODUCTION_MODES: PM, BUILDABLE_MODES: BM } = await import("@/backend/video-projects");
+    ok(PM.every((m) => (shapeFor(m) === null) === !BM.includes(m)),
+      "a structure is published for exactly the modes the catalogue knows");
+    ok(shapeFor("holographic_opera") === null && shapeFor("") === null,
       "a mode that cannot run publishes no structure for anyone to start writing into");
   }
 
@@ -2030,6 +2063,147 @@ async function main() {
       delete process.env.HEYGEN_API_KEY;
     }
     ok(presenterAvailability().available === false, "and with the key gone it stops being offered again");
+  }
+
+  // =========================================================================
+  // §226 — PHASE 5, THE LAST THREE MODES. A short film, a documentary and a
+  // deliberately mixed production. All three are generated footage by
+  // definition, so all three follow the gateway §221 already built — and the
+  // §223 lesson applies hardest here: without a shape of their own they would be
+  // three more names for one video.
+  // =========================================================================
+  {
+    console.log("\n--- §226 the last three modes, and a ceiling that buys nothing");
+    const { shapeFor: shp, beatPlan: bp, beatFloor: bf } = await import("@/shared/video-modes");
+    const { executableMethods: execM2 } = await import("@/backend/video-director");
+    const { modeBuildable } = await import("@/backend/video-projects");
+    const { ANIMATION_TIER: TIER } = await import("@/shared/video-timeline");
+    const P5 = ["cinematic_story", "documentary", "premium_hybrid"];
+
+    // 1. KEYLESS: refused, and refused with the RIGHT REASON.
+    for (const m of P5) {
+      ok(!modeBuildable(m), `${m} is not buildable without a generated-footage provider`);
+      const r = await createProject({
+        brandId: BRAND, orgId: ORG, title: "No provider", mode: m, brief: "x",
+        aspect: "16:9", quality: "720p", fps: 30, qualityMode: "premium",
+      });
+      ok(r.ok === false, `and creating one is refused`);
+      // THE MESSAGE WAS A LIE IN THE REASSURING DIRECTION. These three are built,
+      // so "planned for Phase 5" tells a customer to wait for something already
+      // here — and the "available now" list was read off the catalogue, so it
+      // named the very mode just refused.
+      ok(/provider/i.test(r.error) && !/planned for Phase/i.test(r.error),
+        "and the reason says a provider is missing, not that the mode is unbuilt",
+        (r.error || "").slice(0, 80));
+      ok(!new RegExp(m.replace(/_/g, " ")).test(String(r.error).split("Available now:")[1] || ""),
+        "and the mode just refused is not listed as available now");
+    }
+
+    process.env.GEMINI_API_KEY = "driver-stand-in";
+    try {
+      // 2. WITH A PROVIDER: buildable, and each has a shape of its own.
+      for (const m of P5) ok(modeBuildable(m), `${m} becomes buildable with a provider`);
+
+      ok(shp("premium_hybrid").kind === "freeform",
+        "a mode whose identity is per-scene choice gets no beats imposed on it");
+      for (const m of ["cinematic_story", "documentary"]) {
+        const sh = shp(m);
+        ok(sh.kind === "structured" && sh.beats.length >= 5, `${m} publishes a structure`, `${sh.beats.length} beats`);
+        // THE §223 RULE, which was learnt by shipping a 10-second advert that came
+        // back as sixteen: the floors govern the minimum, not the other way round.
+        ok(bf(m) <= sh.minSeconds,
+          `and its beat floors fit inside its own minimum`, `floors ${bf(m)}s / min ${sh.minSeconds}s`);
+        ok(Math.round(sh.beats.reduce((a, b) => a + b.sharePct, 0)) === 100,
+          `and its shares account for the whole film`);
+      }
+      // The beat that makes a documentary a documentary rather than an advert in
+      // a serious voice.
+      ok(shp("documentary").beats.some((b) => /counter-point/i.test(b.name)),
+        "a documentary states the strongest objection against itself");
+      ok(shp("cinematic_story").narration === "optional",
+        "and a short film may carry on image and music alone");
+
+      // Lengths total exactly what was asked, at every second of both ranges.
+      let drift = 0, lengths = 0;
+      for (const m of ["cinematic_story", "documentary"]) {
+        const sh = shp(m);
+        for (let w = sh.minSeconds; w <= sh.maxSeconds; w++) {
+          const t = Math.round(bp(m, w).reduce((a, b) => a + b.targetSeconds, 0) * 10) / 10;
+          if (Math.abs(t - w) > 0.001) drift++;
+          if (bp(m, w).some((b) => b.targetSeconds < 0.1)) drift++;
+          lengths++;
+        }
+      }
+      ok(drift === 0, "and every length in both ranges totals exactly what was asked", `${lengths} lengths, ${drift} drifted`);
+
+      // 3. THE QUALITY DOOR. Same contradiction as §225's economy presenter.
+      for (const q of ["economy", "standard", "cinematic"]) {
+        __resetVideoProjects();
+        const r = await createProject({
+          brandId: BRAND, orgId: ORG, title: "Wrong quality", mode: "documentary", brief: "x",
+          aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 90, qualityMode: q,
+        });
+        ok(r.ok === false && /tier-6|premium/i.test(r.error || ""),
+          `a documentary at ${q} quality is refused, because every scene would route away from generation`,
+          (r.error || "accepted").slice(0, 70));
+      }
+
+      // ⚠️ AND THE MEASUREMENT THAT PROVES WHY `cinematic` IS NOT ENOUGH, which
+      // also shows the setting buys nothing at all today: tier 5's only method
+      // has no implementation anywhere in src/.
+      const all = execM2();
+      ok(!all.includes("LOCAL_GENERATIVE"),
+        "the tier-5 method is not executable — it has a tier, a price and a name, and no implementation");
+      const atCinematic = all.filter((m) => TIER[m] <= 5).sort().join(",");
+      const atStandard = all.filter((m) => TIER[m] <= 4).sort().join(",");
+      ok(atCinematic === atStandard,
+        "so `cinematic` quality currently delivers EXACTLY what `standard` delivers",
+        `both: ${atStandard}`);
+
+      // 4. EACH MODE PRODUCES A REAL VIDEO, measured with ffprobe rather than
+      //    trusted from the director's own report.
+      for (const [mode, secs] of [["cinematic_story", 30], ["documentary", 60], ["premium_hybrid", 20]]) {
+        __resetVideoProjects();
+        const made = await createProject({
+          brandId: BRAND, orgId: ORG, title: mode, mode, brief: "A coffee roastery",
+          aspect: "16:9", quality: "720p", fps: 30, targetSeconds: secs, qualityMode: "premium",
+        });
+        ok(made.ok === true, `${mode} at premium quality is accepted`, made.error || "");
+        const beats = bp(mode, secs);
+        const scenes = (beats.length ? beats : [{ objective: "The roastery", targetSeconds: secs, transition: "cut", cameraMove: "hold" }])
+          .map((b, i) => ({
+            order: i, objective: b.objective, description: "", narration: "", visualPrompt: "a coffee roastery, warm light",
+            cameraMove: b.cameraMove || "hold", motion: "none", characters: 0, speaks: false, graphics: false,
+            physicalInteraction: false, targetSeconds: b.targetSeconds, transition: b.transition || "cut",
+            estimatedAcu: 0, assetIds: [], premiumWanted: false,
+          }));
+        await putScenes(made.project.id, BRAND, scenes);
+        await authorise(made.project.id, BRAND, 20000);
+        await patchProject(made.project.id, BRAND, { state: "PLANNING" });
+        await patchProject(made.project.id, BRAND, { state: "QUEUED" });
+        const d5 = await mkdtemp(join(tmpdir(), "mw-p5-"));
+        try {
+          const out = await produce({ brandId: BRAND, projectId: made.project.id, workDir: d5 });
+          ok(out.status === "completed", `and it produces a finished ${mode}`, out.status);
+          const probe = await probe5(out.outputPath);
+          // A REPORTED DURATION IS NOT A MEASURED ONE. The frame count is the
+          // thing that cannot be rounded into looking right.
+          ok(Math.abs(probe.frames - secs * 30) <= 1,
+            `and the file really holds ${secs} seconds of frames`,
+            `${probe.frames} frames at 30fps = ${(probe.frames / 30).toFixed(2)}s`);
+          ok(probe.width === 1280 && probe.height === 720, "at the size that was asked for", `${probe.width}x${probe.height}`);
+          if (beats.length) {
+            ok(scenes.length === shp(mode).beats.length,
+              `and it was built from the mode's own ${scenes.length} beats`);
+          }
+        } finally {
+          await rm(d5, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      delete process.env.GEMINI_API_KEY;
+    }
+    for (const m of P5) ok(!modeBuildable(m), `${m} stops being offered when the provider goes away`);
   }
 
   await rm(dir, { recursive: true, force: true });

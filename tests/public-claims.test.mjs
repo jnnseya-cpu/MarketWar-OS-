@@ -364,3 +364,51 @@ test("the public pages describe the studio as it is now, not as it was", () => {
   assert.match(features, /two honest ways past that/i);
   assert.match(features, /costs no AI at all/i);
 });
+
+// §226 — the catalogue reached twelve, and twelve is not what a fresh account can
+// make. A count that hides four provider-dependent modes is the §43 placeholder
+// dressed as a number.
+test("the mode count never oversells what works with no keys", async () => {
+  const { videoModesSentence, keylessVideoCount, buildableVideoCount, MODES_NEEDING_A_PROVIDER, noSavingsClaim } =
+    await import("../src/shared/video-claims.ts");
+  const { BUILDABLE_MODES } = await import("../src/backend/video-projects.ts");
+
+  assert.equal(buildableVideoCount(), BUILDABLE_MODES.length, "the catalogue and the claims must not drift");
+  assert.equal(keylessVideoCount(), buildableVideoCount() - MODES_NEEDING_A_PROVIDER.length);
+  assert.ok(keylessVideoCount() < buildableVideoCount(), "something needs a key, or this split is a lie");
+
+  const sentence = videoModesSentence();
+  assert.match(sentence, new RegExp(`${buildableVideoCount()} kinds of video`));
+  assert.match(sentence, new RegExp(`${keylessVideoCount()} of them with no keys`));
+  // Every provider-dependent mode must be NAMED as such, not merely counted —
+  // listing a presenter among the ready-now modes leaves the reader to guess.
+  for (const m of MODES_NEEDING_A_PROVIDER) {
+    const label = m.replace(/_/g, " ");
+    const tail = sentence.split("Needing a provider key:")[1] || "";
+    assert.ok(tail.includes(label), `${label} is not named as needing a key`);
+  }
+  const readyNow = (sentence.split("Freeform and ready now:")[1] || "").split(".")[0];
+  for (const m of MODES_NEEDING_A_PROVIDER) {
+    assert.ok(!readyNow.includes(m.replace(/_/g, " ")), `${m} is offered as ready now but needs a key`);
+  }
+  assert.ok(noSavingsClaim(sentence));
+});
+
+test("a mode that needs a provider says so wherever it is sold", async () => {
+  const { NEEDS_CONFIGURING, PROVEN_WITHOUT_KEYS } = await import("../src/shared/video-claims.ts");
+  const needs = NEEDS_CONFIGURING.map((n) => `${n.claim} ${n.needs}`).join(" ");
+  assert.match(needs, /presenter/i);
+  assert.match(needs, /generated footage/i);
+  // And the proven list must not quietly claim either of them.
+  const proven = PROVEN_WITHOUT_KEYS.join(" ");
+  assert.ok(!/\bpresenter\b/i.test(proven), "a presenter is not proven without keys");
+  assert.ok(!/generated footage/i.test(proven), "generated footage is not proven without keys");
+  // The registry blurb must name the premium-quality requirement, because a
+  // customer who picks a short film at standard quality is refused at the door.
+  const { ENGINE_REGISTRY } = await import("../src/shared/engine-registry.ts");
+  const entry = ENGINE_REGISTRY.find((e) => JSON.stringify(e).includes("video-projects"));
+  assert.ok(entry, "the video studio must be in the engine registry");
+  const blurb = JSON.stringify(entry);
+  assert.match(blurb, /provider key/i);
+  assert.match(blurb, /premium quality/i);
+});

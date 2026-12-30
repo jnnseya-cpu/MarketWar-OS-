@@ -124,6 +124,62 @@ export const MODE_SHAPES: Record<string, ModeShape> = {
     beats: [], narration: "required", pacing: "calm",
   },
 
+  // ---- MODE K (§226). "Hybrid" names the thing itself: each scene takes
+  //      whichever delivery suits it — composed artwork, the customer's own
+  //      footage, a presenter, or generated footage — rather than one method for
+  //      the whole film. So its shape is freeform on purpose: imposing beats on
+  //      a mode whose identity is per-scene choice would be imposing the one
+  //      thing it exists not to have.
+  premium_hybrid: {
+    purpose: "Every method at once — composed scenes, your own footage, a presenter and generated shots in one film, each scene taking whichever suits it.",
+    kind: "freeform", minSeconds: 10, maxSeconds: 900, idealSeconds: 90,
+    beats: [], narration: "optional", pacing: "calm",
+  },
+
+  // ---- MODE C (§226). A short film. The beats are the oldest narrative shape
+  //      there is, and they are a genuinely different production from an
+  //      explainer or an advert: an advert argues, an explainer teaches, a story
+  //      shows a change. Narration is OPTIONAL because a cinematic piece can
+  //      carry on image and music alone — the one mode here where silence is a
+  //      choice rather than an omission.
+  cinematic_story: {
+    purpose: "A short film: a world, something that breaks it, and what that leaves behind.",
+    kind: "structured",
+    // Under 30s a story has no room to turn; past three minutes it is a short
+    // film rather than a piece anyone watches in a feed.
+    minSeconds: 30, maxSeconds: 180, idealSeconds: 60,
+    narration: "optional",
+    pacing: "calm",
+    beats: [
+      { name: "The world", purpose: "Where we are before anything happens. One image that says it.", sharePct: 15, minSeconds: 4 },
+      { name: "The disturbance", purpose: "What breaks it. Show the break, do not announce it.", sharePct: 20, minSeconds: 5 },
+      { name: "The pursuit", purpose: "What they do about it, and what it costs them.", sharePct: 25, minSeconds: 6 },
+      { name: "The turn", purpose: "The moment it changes. This is the shot the film is for.", sharePct: 25, minSeconds: 6 },
+      { name: "What it leaves", purpose: "The last image. Nothing explained.", sharePct: 15, minSeconds: 4 },
+    ],
+  },
+
+  // ---- MODE G (§226). A documentary earns belief from a sceptic, so its order
+  //      is the order that persuades one: the question, what you need to know,
+  //      what was actually found, the strongest objection stated FAIRLY, what it
+  //      means, and where to check. The counter-point beat is the one that makes
+  //      this a documentary rather than an advert with a serious voice.
+  documentary: {
+    purpose: "The evidence for something true, in the order a sceptic needs it.",
+    kind: "structured",
+    minSeconds: 60, maxSeconds: 600, idealSeconds: 150,
+    narration: "required",
+    pacing: "calm",
+    beats: [
+      { name: "The question", purpose: "What this is about, asked plainly. Not the answer yet.", sharePct: 12, minSeconds: 6 },
+      { name: "The context", purpose: "What someone needs to know before the evidence means anything.", sharePct: 18, minSeconds: 8 },
+      { name: "The evidence", purpose: "What was actually found. Sources, numbers, footage — the specific thing.", sharePct: 25, minSeconds: 12 },
+      { name: "The counter-point", purpose: "The strongest objection, stated as its holder would state it. Fairly, or the whole piece is an advert.", sharePct: 18, minSeconds: 8 },
+      { name: "What it means", purpose: "What follows from the evidence, and what does not.", sharePct: 17, minSeconds: 8 },
+      { name: "Where to look", purpose: "Where a viewer checks this for themselves.", sharePct: 10, minSeconds: 5 },
+    ],
+  },
+
   // ---- MODE F. An explainer teaches someone who is deciding whether to use a
   //      thing. It is long enough to earn belief and structured so a viewer
   //      always knows where they are: situation, problem, idea, the steps, the
