@@ -40,7 +40,7 @@ if (typeof window !== "undefined") {
 // router into authorising premium spend.
 
 import { randomUUID } from "node:crypto";
-import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, readFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -48,7 +48,7 @@ import {
   type VideoProject, type VideoScene, getProject, listScenes, patchProject,
   patchScene, projectFrame,
 } from "@/backend/video-projects";
-import { estimateProduction, reserve, settle, release, fitsAuthorisation, premiumPerSecondAcu, type SceneCostInput } from "@/backend/video-budget";
+import { estimateProduction, reserve, settle, release, refundSpend, fitsAuthorisation, premiumPerSecondAcu, type SceneCostInput } from "@/backend/video-budget";
 import { routeProduction, type SceneRequirement, type SceneAssets } from "@/shared/animation-router";
 import { type AnimationMethod } from "@/shared/video-timeline";
 import {
@@ -88,9 +88,18 @@ export type NarrationReport = {
   notes: { sceneId: string; reason: string; error: string }[];
 };
 
+/**
+ * Scenes whose rendered file had vanished and were re-rendered at our expense.
+ *
+ * Reported rather than swallowed: silently re-doing paid work is how a cost
+ * problem hides until the invoice arrives. `refundedAcu` is what went back to
+ * the customer for the lost renders.
+ */
+export type RecoveryReport = { sceneIds: string[]; refundedAcu: number };
+
 export type DirectorOutcome =
-  | { status: "rendered_scenes"; done: number; remaining: number; message: string; narration?: NarrationReport }
-  | { status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string; narration?: NarrationReport }
+  | { status: "rendered_scenes"; done: number; remaining: number; message: string; narration?: NarrationReport; recovered?: RecoveryReport }
+  | { status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string; narration?: NarrationReport; recovered?: RecoveryReport }
   | { status: "paused_for_funds"; shortfallAcu: number; message: string }
   | { status: "blocked"; reason: string; message: string }
   | { status: "failed"; reason: string; message: string };
@@ -284,6 +293,77 @@ export async function produce(opts: ProduceOptions): Promise<DirectorOutcome> {
   }
 }
 
+/**
+ * Find scenes marked rendered whose segment file cannot be read, refund them and
+ * reset them so they render again.
+ *
+ * Mutates the `scenes` array in place, because the caller's restart point reads
+ * it immediately afterwards — a recovery that updated the database and left the
+ * in-memory copy stale would be this repository's first defect class exactly.
+ *
+ * Returns what was recovered, for the caller's report. Does nothing at all in
+ * the ordinary case, which is one `stat` per rendered scene.
+ */
+async function recoverLostSegments(
+  project: VideoProject,
+  scenes: VideoScene[],
+): Promise<{ sceneIds: string[]; refundedAcu: number }> {
+  const sceneIds: string[] = [];
+  let refundedAcu = 0;
+
+  for (const scene of scenes) {
+    if (scene.status !== "rendered" || !scene.segmentUrl) continue;
+    // ONLY LOCAL PATHS. A hosted segment is not missing just because this
+    // process cannot stat a URL, and treating it as missing would re-render and
+    // re-charge work that is safely stored.
+    if (/^https?:\/\//i.test(scene.segmentUrl)) continue;
+
+    const readable = await access(scene.segmentUrl).then(() => true).catch(() => false);
+    if (readable) continue;
+
+    // Reverse the charge before clearing the figure that says what to reverse.
+    //
+    // THE LEDGER ONLY, AND THIS IS THE WHOLE POINT. `settle()` moves no money —
+    // `reserve`'s own contract says so: "the reservation is a promise about a
+    // budget, not a movement of money; wallet.debitAcus is still what takes it,
+    // once, when a provider call actually happens." A scene rendered by local
+    // ffmpeg calls no provider, so NOTHING left the wallet for it, and crediting
+    // the wallet here would MINT ACUs. The first version of this function did
+    // exactly that, and §11 of the render-node driver caught it: the balance
+    // ended 192 ACU ABOVE what had been paid in.
+    //
+    // Reversing the ledger is what is needed and all that is needed. It
+    // un-commits the authorisation so the scene can be rendered again inside the
+    // ceiling the customer approved, and the re-render is priced normally. The
+    // provider work is not repeated at all — generated images and narration live
+    // on the project's assets, not on the dead container's disk, so the
+    // re-render reuses them and no second provider call is made to debit.
+    const owed = Math.max(0, Math.round(scene.actualAcu || 0));
+    if (owed > 0) {
+      const back = await refundSpend(project.id, project.brandId, owed);
+      if (back.ok) refundedAcu += back.refunded;
+    }
+
+    await patchScene(project.id, scene.id, project.brandId, {
+      status: "planned",
+      segmentUrl: undefined,
+      actualAcu: undefined,
+      // `actualSeconds` is kept: it came from the NARRATION, which is cached and
+      // did not vanish with the video file. Clearing it would make the scene
+      // re-measure and the production's length drift.
+      error: undefined,
+    });
+
+    // Keep the caller's copy in step with what was just written.
+    scene.status = "planned";
+    scene.segmentUrl = undefined;
+    scene.actualAcu = undefined;
+    sceneIds.push(scene.id);
+  }
+
+  return { sceneIds, refundedAcu };
+}
+
 async function runStages(
   project: VideoProject,
   scenes: VideoScene[],
@@ -296,6 +376,21 @@ async function runStages(
   const frame = projectFrame(project);
   const fps = project.fps;
   const palette = opts.palette || { primary: "#1d4ed8", mood: "dark" as const };
+
+  // ---- scenes whose rendered file is GONE. Recover before deciding what is left.
+  //
+  // THE CASE THIS HANDLES. A render container dies mid-production and a
+  // DIFFERENT one re-claims the job. Every scene is still marked `rendered` in
+  // the project record, but the scratch disk their segments lived on belonged to
+  // the dead container. Without this, the restart point trusts the record, skips
+  // every scene, goes to assemble, and fails — three times, until the queue
+  // refunds the whole production. The customer was made whole and all the work
+  // was thrown away.
+  //
+  // The scene's charge is reversed (ours to eat: the container was ours) and the
+  // scene is reset, so it re-renders through the ordinary charge path. Not a
+  // "free render" flag — see `refundSpend`.
+  const lost = await recoverLostSegments(project, scenes);
 
   // ---- which scenes still need rendering? THE RESTART POINT.
   const pending = scenes.filter((s) => !s.segmentUrl || s.status !== "rendered");
@@ -395,15 +490,22 @@ async function runStages(
         status: "rendered_scenes",
         done: batch.length,
         remaining,
-        message: `${batch.length} scene(s) rendered, ${remaining} to go. The production continues on the next pass — nothing already rendered will be done again.`,
+        message:
+          `${batch.length} scene(s) rendered, ${remaining} to go. The production continues on the next pass — nothing already rendered will be done again.` +
+          (lost.sceneIds.length
+            ? ` ${lost.sceneIds.length} scene(s) had to be rendered again because their files were lost with an earlier render container; ${lost.refundedAcu} ACU was refunded and they were not charged twice.`
+            : ""),
         narration: narrationReport,
+        recovered: lost.sceneIds.length ? lost : undefined,
       };
     }
   }
 
   // ---- every scene is rendered. Assemble.
   const finished = await assembleFinished(project, dir, opts);
-  return finished.status === "completed" ? { ...finished, narration: narrationReport } : finished;
+  return finished.status === "completed"
+    ? { ...finished, narration: narrationReport, recovered: lost.sceneIds.length ? lost : undefined }
+    : finished;
 }
 
 /**

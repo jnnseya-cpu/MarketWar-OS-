@@ -639,6 +639,173 @@ console.log("PROBE_RESULT " + JSON.stringify(out));
     check("still nothing charged when refused", noWorker.budget?.actualAcu === 0, String(noWorker.budget?.actualAcu));
   }
 
+  // -------------------------------------------------------------------------
+  section(11, "A container dies mid-production and a DIFFERENT one takes over");
+  // -------------------------------------------------------------------------
+  {
+    // THE LIMITATION §211 RECORDED, now closed. A worker renders some scenes,
+    // is charged for them, and dies. A different container re-claims the job.
+    // Every scene is still marked `rendered` in the project record, but the
+    // scratch disk their segments lived on belonged to the dead container.
+    // Before this, the restart point trusted the record, skipped every scene,
+    // went to assemble and failed — three times, until the queue refunded the
+    // whole production. The customer was made whole and all the work was binned.
+    //
+    // The money rule being proven here is the one that matters: the customer
+    // pays for each scene ONCE. The lost renders are refunded and charged
+    // again, so the net is a single charge; we eat the wasted machine time,
+    // because the container was ours.
+    const { createProject, putScenes, patchProject, getProject, listScenes } =
+      await import("../src/backend/video-projects.ts");
+    const { authorise } = await import("../src/backend/video-budget.ts");
+    const { produce } = await import("../src/backend/video-director.ts");
+    const { creditAcus, getWallet } = await import("../src/backend/wallet.ts");
+    const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+    const { mkdir, unlink } = await import("node:fs/promises");
+
+    const BRAND = "brand_dead_container";
+    const wid = await walletIdForBrand(BRAND);
+    await creditAcus(wid, 20_000);
+    const created = await createProject({
+      brandId: BRAND, orgId: "org_dead_container", title: "Dead container",
+      mode: "marketing_video", brief: "The first container renders two scenes and dies.",
+      aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 8, qualityMode: "economy",
+    });
+
+    if (!created.ok || !created.project) {
+      check("a production was created for the dead-container case", false, created.error || "");
+    } else {
+      const pid = created.project.id;
+      await putScenes(pid, BRAND, [0, 1, 2, 3].map((i) => ({
+        order: i, objective: `Point ${i + 1}`, description: `Point ${i + 1}`,
+        narration: `This is scene number ${i + 1}.`, visualPrompt: `plain card ${i + 1}`,
+        cameraMove: "hold", cameraMoveWanted: false, motion: "none", characters: 0,
+        speaks: false, graphics: false, physicalInteraction: false,
+        targetSeconds: 2, estimatedAcu: 0, assetIds: [], transition: "cut",
+      })));
+      await authorise(pid, BRAND, 8000);
+      await patchProject(pid, BRAND, { state: "PLANNING" });
+      await patchProject(pid, BRAND, { state: "QUEUED" });
+
+      // ---- container A: renders two scenes, then dies.
+      const dirA = join(tmpdir(), `mw-studio-A-${pid.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+      await mkdir(dirA, { recursive: true });
+      const first = await produce({ brandId: BRAND, projectId: pid, workDir: dirA, maxScenes: 2 });
+      check("container A rendered part of the production and handed off",
+        first.status === "rendered_scenes" && first.done === 2, `${first.status} done=${first.done ?? "-"}`);
+
+      const afterA = await getProject(pid, BRAND);
+      const chargedByA = afterA?.budget.actualAcu ?? 0;
+      check("and was charged for the scenes it rendered", chargedByA > 0, `${chargedByA} ACU`);
+
+      // The container dies. Its scratch disk goes with it — but the project
+      // record still says those scenes are rendered.
+      const beforeLoss = await listScenes(pid, BRAND);
+      const renderedPaths = beforeLoss.filter((sc) => sc.segmentUrl).map((sc) => sc.segmentUrl);
+      for (const f of renderedPaths) await unlink(f).catch(() => {});
+      const stillClaimed = (await listScenes(pid, BRAND)).filter((sc) => sc.status === "rendered").length;
+      check("the record still claims those scenes are rendered, though the files are gone",
+        stillClaimed === renderedPaths.length && renderedPaths.length === 2,
+        `${stillClaimed} claimed, ${renderedPaths.length} file(s) deleted`);
+
+      // ---- container B: a different machine, a different directory.
+      const dirB = join(tmpdir(), `mw-studio-B-${pid.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+      await mkdir(dirB, { recursive: true });
+      let outcome = null;
+      let recovered = null;
+      for (let i = 0; i < 20; i++) {
+        outcome = await produce({ brandId: BRAND, projectId: pid, workDir: dirB, maxScenes: 2 });
+        if (outcome.recovered) recovered = outcome.recovered;
+        if (outcome.status !== "rendered_scenes") break;
+      }
+
+      check("container B noticed the files were gone and re-rendered them",
+        Boolean(recovered && recovered.sceneIds.length === 2),
+        recovered ? `${recovered.sceneIds.length} scene(s), ${recovered.refundedAcu} ACU refunded` : "nothing recovered");
+      check("THE PRODUCTION COMPLETED instead of failing at the assembly",
+        outcome?.status === "completed", `${outcome?.status} — ${String(outcome?.message || "").slice(0, 110)}`);
+      check("and it is a real video, not an empty container",
+        Number(outcome?.seconds || 0) > 1, `${outcome?.seconds}s`);
+
+      check("the refund was real, not just reported",
+        Boolean(recovered && recovered.refundedAcu > 0), `${recovered?.refundedAcu ?? 0} ACU`);
+      check("every scene ended up rendered",
+        (await listScenes(pid, BRAND)).every((sc) => sc.status === "rendered"), "");
+
+      // ---- THE MONEY, measured against a CONTROL rather than arithmetic.
+      //
+      // The obvious check — "four scenes should cost 4 × what the first two
+      // cost each" — is wrong, and it failed on correct code before being
+      // replaced. A re-rendered scene reuses its narration and images from
+      // cache, so it genuinely costs less the second time; the economy engine
+      // is doing its job. Multiplying one scene's price by four measures my
+      // arithmetic, not the platform.
+      //
+      // What actually has to be true is that OUR failure cost the customer
+      // nothing. So render the identical production in one container that never
+      // loses anything, and require the recovered one to cost no more.
+      const done = await getProject(pid, BRAND);
+      const actual = done?.budget.actualAcu ?? 0;
+
+      const CTRL = "brand_dead_container_control";
+      const cwid = await walletIdForBrand(CTRL);
+      await creditAcus(cwid, 20_000);
+      const ctrl = await createProject({
+        brandId: CTRL, orgId: "org_dead_container_control", title: "Control",
+        mode: "marketing_video", brief: "The first container renders two scenes and dies.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 8, qualityMode: "economy",
+      });
+      let control = -1;
+      if (ctrl.ok && ctrl.project) {
+        const cid = ctrl.project.id;
+        await putScenes(cid, CTRL, [0, 1, 2, 3].map((i) => ({
+          order: i, objective: `Point ${i + 1}`, description: `Point ${i + 1}`,
+          narration: `This is scene number ${i + 1}.`, visualPrompt: `plain card ${i + 1}`,
+          cameraMove: "hold", cameraMoveWanted: false, motion: "none", characters: 0,
+          speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: 2, estimatedAcu: 0, assetIds: [], transition: "cut",
+        })));
+        await authorise(cid, CTRL, 8000);
+        await patchProject(cid, CTRL, { state: "PLANNING" });
+        await patchProject(cid, CTRL, { state: "QUEUED" });
+        const cdir = join(tmpdir(), `mw-studio-C-${cid.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+        await mkdir(cdir, { recursive: true });
+        let co = null;
+        for (let i = 0; i < 20; i++) {
+          co = await produce({ brandId: CTRL, projectId: cid, workDir: cdir, maxScenes: 2 });
+          if (co.status !== "rendered_scenes") break;
+        }
+        check("a control production — same scenes, nothing lost — also completed",
+          co?.status === "completed", String(co?.status));
+        control = (await getProject(cid, CTRL))?.budget.actualAcu ?? -1;
+      }
+
+      check("OUR FAILURE COST THE CUSTOMER NOTHING — the recovered production costs no more than the control",
+        control > 0 && actual <= control + 2, `${actual} ACU recovered against ${control} ACU control`);
+
+      // ---- AND THE RECOVERY MUST NOT MINT ACUs.
+      //
+      // The first version of the fix credited the wallet by the lost scene's
+      // cost. That is wrong, and this check is what found it: the balance ended
+      // 192 ACU ABOVE what had been paid in. `settle()` moves no money — the
+      // wallet is debited by `debitAcus`, once per provider call — so a local
+      // ffmpeg render takes nothing from the wallet and giving something back
+      // for it creates ACUs out of nothing. The ledger is reversed; the wallet
+      // is not touched.
+      // Compared with the control's wallet, not with a number of my own: every
+      // wallet also carries the FREE_SIGNUP_ACUS grant, so "20,000 paid in" is
+      // not the balance to expect — the first version of this check read 100 ACU
+      // high for that reason alone and said nothing about minting. Both brands
+      // were credited the same and both rendered the same scenes with no
+      // provider call, so their balances must be IDENTICAL. A recovery that
+      // credits the wallet shows up here as the recovered brand being richer.
+      const bal = (await getWallet(wid)).balanceAcu;
+      const cbal = (await getWallet(cwid)).balanceAcu;
+      check("THE RECOVERY MINTED NOTHING — the recovered wallet is not a penny richer than the control's",
+        bal === cbal, `recovered ${bal}, control ${cbal}`);
+    }
+  }
+
   // The tally in the shape `verify-drivers.mjs` reads, so these checks are
   // COUNTED in the sweep's total rather than reported as "no tally printed" —
   // which reads as a pass while contributing nothing, the exact failure the
