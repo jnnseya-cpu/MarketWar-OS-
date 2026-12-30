@@ -63,6 +63,7 @@ type Capability = {
   narration: { available: boolean; why: string; acuPer1000Chars: number };
   /** Whether generated footage can run at all, and why — read, never assumed. */
   premium?: { available: boolean; why: string };
+  presenter?: { available: boolean; why: string };
 };
 
 type ShapeResult = {
@@ -152,6 +153,7 @@ const blankScene = (order: number) => ({
   // Off by default, always. Premium is the only thing in this studio that costs
   // money per second of output, so it is never on because nobody looked.
   premiumWanted: false,
+  presenterWanted: false,
   characters: 0, speaks: false, graphics: false, physicalInteraction: false,
   targetSeconds: 4, assetIds: [] as string[],
 });
@@ -828,6 +830,18 @@ export default function VideoStudioPage() {
                           title="End framing. Leave both at 100% to use the camera move above instead."
                         />
                       </div>
+                      {cap?.presenter?.available ? (
+                        <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300" title="A presenter says this scene's script on camera. Billed per minute of script, and a real person's face needs their consent on record first.">
+                          <input
+                            type="checkbox"
+                            checked={d.presenterWanted === true}
+                            onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, presenterWanted: e.target.checked } : x)))}
+                            aria-label={`Put a presenter on scene ${i + 1}`}
+                            className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                          />
+                          <span>Presenter</span>
+                        </label>
+                      ) : null}
                       {cap?.premium?.available ? (
                         <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300" title="Generate this one shot as real footage. Billed per second of output.">
                           <input

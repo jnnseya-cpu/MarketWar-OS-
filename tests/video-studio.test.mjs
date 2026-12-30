@@ -2329,8 +2329,11 @@ test("repurpose_video is buildable, and the modes that are not stay refused", as
   assert.ok(BUILDABLE_MODES.includes("repurpose_video"));
   // §43 read the other way: a surface may offer it because it works. The rest
   // are still listed as planned, with the phase they land in.
-  assert.equal(modeBuildable("talking_characters"), false);
-  assert.equal(modePhase("talking_characters"), "Phase 4");
+  // UPDATED, NOT DELETED (§225): this named `talking_characters` while it was
+  // Phase 4, and that mode shipped. The rule is unchanged, so the assertion now
+  // names modes that genuinely still cannot run.
+  assert.equal(modeBuildable("cinematic_story"), false);
+  assert.equal(modePhase("cinematic_story"), "Phase 5");
   assert.equal(modePhase("premium_hybrid"), "Phase 5");
 });
 
@@ -2434,7 +2437,7 @@ test("the length bound is a real consequence, and only where a shape imposes one
     assert.equal(lengthFits(m, 5000).ok, true, m);
   }
   // A mode with no shape is not this function's question.
-  assert.equal(lengthFits("talking_characters", 1).ok, true);
+  assert.equal(lengthFits("cinematic_story", 1).ok, true);
 });
 
 test("the two modes differ as productions, not as names", async () => {
@@ -2458,7 +2461,7 @@ test("the two modes differ as productions, not as names", async () => {
   assert.equal(shapeFor("product_advert").narration, "expected");
   assert.equal(shapeFor("business_explainer").narration, "required");
   // A mode that cannot run publishes no structure a customer could start into.
-  assert.equal(shapeFor("talking_characters"), null);
+  assert.equal(shapeFor("documentary"), null);
   assert.equal(shapeFor("cinematic_story"), null);
 });
 
@@ -2507,4 +2510,172 @@ test("the shape door writes a skeleton and never the customer's words", () => {
   const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
   assert.match(page, /call\("shape"/, "the page can actually start from the structure");
   assert.match(page, /activeShape\?\.structured/, "and only where the mode has one");
+});
+
+// ---------------------------------------------------------------------------
+// §225 — THE PRESENTER. Mode J, and the seventh time a complete gateway sat on
+// the other side of a boundary the studio never crossed: `avatar-gateway.ts` is
+// 1,339 lines of HeyGen, D-ID and Synthesia with a restricted-category refusal,
+// a scoped and revocable likeness consent, per-minute billing and a
+// self-refunding failure — and `grep -rln avatar-gateway src/` returned five
+// files, the director in none of them.
+// ---------------------------------------------------------------------------
+
+test("every inflection of every restricted word is refused", async () => {
+  const { restrictedUse } = await import("../src/backend/avatar-gateway.ts");
+
+  // THE DEFECT THIS LOCKS OUT WAS LIVE IN A SAFETY GATE. A trailing \b after a
+  // bare stem means only the exact word matches, so of sixteen medical forms
+  // NINE passed: cures, cured, curing, treats, treated, treatment, diagnose,
+  // diagnosis, diagnostic — and "diagnos"/"prescri" are never whole words, so
+  // those alternatives matched nothing at all. "This supplement cures arthritis
+  // in two weeks" rendered, while the landing page, the engine registry and
+  // /how-it-works all state that medical scripts are declined outright.
+  for (const w of ["cure", "cures", "cured", "curing", "treat", "treats", "treated", "treatment",
+    "diagnose", "diagnoses", "diagnosis", "diagnostic", "prescribe", "prescribes", "prescription",
+    "medical", "medicine", "therapeutic", "clinically proven"]) {
+    assert.ok(restrictedUse(`This product ${w} the condition.`).restricted, `medical form slipped: ${w}`);
+  }
+  for (const w of ["invest", "invests", "invested", "investing", "investment", "investments",
+    "investor", "return", "returns", "crypto", "trading signal", "trading signals", "financial advice"]) {
+    assert.ok(restrictedUse(`Our product ${w} every month.`).restricted, `financial form slipped: ${w}`);
+  }
+  for (const w of ["vote", "votes", "voted", "voting", "election", "elections",
+    "candidate", "candidates", "referendum", "ballot"]) {
+    assert.ok(restrictedUse(`Join the ${w} today.`).restricted, `political form slipped: ${w}`);
+  }
+  for (const p of ["breaking news", "reports confirm", "report confirms", "sources say", "officials confirm"]) {
+    assert.ok(restrictedUse(`${p} the story.`).restricted, `news form slipped: ${p}`);
+  }
+
+  // And a guard that refused everything would be useless, so the other
+  // direction is proven too.
+  for (const fine of [
+    "Our coffee beans are roasted in small batches.",
+    "Book a table for Friday night.",
+    "The jacket is waterproof and machine washable.",
+    "Delivery is free above thirty pounds.",
+  ]) {
+    assert.equal(restrictedUse(fine).restricted, false, `false positive: ${fine}`);
+  }
+});
+
+test("a presenter production is refused when it cannot possibly be one", async () => {
+  const { createProject, __resetVideoProjects, modeBuildable } = await import("../src/backend/video-projects.ts");
+  const { avatarGatewayConfigured } = await import("../src/backend/avatar-gateway.ts");
+  __resetVideoProjects();
+  // Buildability for this one mode follows the provider, because a mode a
+  // customer is offered and cannot create is a placeholder with extra steps.
+  assert.equal(modeBuildable("talking_characters"), avatarGatewayConfigured());
+
+  const mk = (qualityMode) => createProject({
+    brandId: "b_pres", orgId: "o_pres", title: "P", mode: "talking_characters", brief: "x",
+    aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 30, qualityMode,
+    presenter: { kind: "stock", avatarId: "av_1" },
+  });
+
+  if (!avatarGatewayConfigured()) {
+    // No provider: refused outright rather than accepted and silently delivered
+    // as stills of nobody, which is §43's placeholder dressed as a mode.
+    const r = await mk("standard");
+    assert.equal(r.ok, false);
+    assert.match(r.error, /avatar provider/i);
+  }
+
+  // Tier 4 against economy's tier-1 ceiling. Found by ROUTING a scene, not by
+  // reading the table: an economy presenter production routes every scene away
+  // from the presenter, so the mode's identity is blocked by its own quality.
+  process.env.HEYGEN_API_KEY = "unit-stand-in";
+  try {
+    assert.ok(modeBuildable("talking_characters"), "with a key it becomes buildable");
+    const eco = await mk("economy");
+    assert.equal(eco.ok, false);
+    assert.match(eco.error, /tier/i);
+    assert.equal((await mk("standard")).ok, true);
+  } finally {
+    delete process.env.HEYGEN_API_KEY;
+  }
+});
+
+test("the presenter is validated into the production, never spread through", async () => {
+  const { normalisePresenter } = await import("../src/backend/video-projects.ts");
+
+  // `kind` SELECTS A CONSENT PATH — "custom" is a real person's face and demands
+  // a consent record, "stock" does not — so an unchecked string here is the
+  // difference between the consent check running and being skipped.
+  const custom = normalisePresenter({ kind: "custom", personName: "Amelia Okafor" });
+  assert.equal(custom.kind, "custom");
+  assert.equal(custom.personName, "Amelia Okafor");
+  // A custom avatar with nobody named cannot be consent-checked at all, so it is
+  // dropped rather than stored as a custom whose gate can only ever refuse.
+  assert.equal(normalisePresenter({ kind: "custom" }), undefined);
+  assert.equal(normalisePresenter({ kind: "custom", personName: "   " }), undefined);
+  // Anything that is not exactly "custom" is stock — never the other way round.
+  assert.equal(normalisePresenter({ kind: "anything" }).kind, "stock");
+  // A case variant does not promote to custom: it falls back to stock, which is
+  // the safe direction — a stock avatar is nobody's face, so no consent is owed.
+  assert.equal(normalisePresenter({ kind: "CUSTOM" }).kind, "stock");
+  // A stock avatar is not a person, so a name on one is dropped.
+  assert.equal(normalisePresenter({ kind: "stock", personName: "Sneaky" }).personName, undefined);
+  for (const junk of [null, undefined, "x", 7, []]) assert.equal(normalisePresenter(junk), undefined);
+});
+
+test("a provider satisfies the lip-sync requirement that a viseme set used to own", async () => {
+  const { routeScene } = await import("../src/shared/animation-router.ts");
+  const req = { motion: "none", characters: 1, speaks: true, graphics: false, physicalInteraction: false, cameraMove: false };
+  const ctx = {
+    seconds: 6, quality: "standard", available: ["STILL", "CAMERA_MOTION", "TALKING_CHARACTER"],
+    premiumAuthorised: false, remainingBudgetAcu: 100000, override: "TALKING_CHARACTER",
+  };
+
+  // THE REQUIREMENT WAS "WE BUILT MOUTH SHAPES" AND SHOULD BE "SOMETHING CAN
+  // LIP-SYNC THIS". A provider avatar brings its own face and does its own
+  // lip-sync, so demanding the viseme set made the method unreachable for the
+  // provider path — a complete gateway on one side and an impossible condition
+  // on the other.
+  const withProvider = routeScene(req, { canGenerateStill: true, presenterProvider: true }, ctx);
+  assert.equal(withProvider.method, "TALKING_CHARACTER", withProvider.why);
+
+  const withVisemes = routeScene(req, { canGenerateStill: true, visemeLibrary: true }, ctx);
+  assert.equal(withVisemes.method, "TALKING_CHARACTER", "the rigged-character path still works");
+
+  const withNeither = routeScene(req, { canGenerateStill: true }, ctx);
+  assert.notEqual(withNeither.method, "TALKING_CHARACTER");
+  assert.match(String(withNeither.why), /lip-synchronise/i);
+
+  // A presenter delivers a script to camera and cannot demonstrate an object —
+  // refused with the reason rather than rendered as something else.
+  const handling = routeScene({ ...req, physicalInteraction: true },
+    { canGenerateStill: true, presenterProvider: true }, ctx);
+  assert.notEqual(handling.method, "TALKING_CHARACTER");
+  assert.match(String(handling.why), /cannot handle|demonstrate/i);
+});
+
+test("one checkbox expresses a presenter scene, and the gates run before the wallet", () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+
+  // A presenter scene has a person who speaks, BY DEFINITION. Asking a customer
+  // to tick three boxes to express one intention is how a feature ends up
+  // reachable only by whoever wrote it.
+  assert.match(src, /characters: s\.presenterWanted === true/);
+  assert.match(src, /speaks: s\.speaks === true \|\| s\.presenterWanted === true/);
+
+  // THE ORDER IS THE SAFETY PROPERTY. Inside `presenterScene`, `gateAvatar` must
+  // appear before `reserve`, and `reserve` before `renderAvatar`: reversing the
+  // first pair bills a refusal, reversing the second makes the platform pay for a
+  // render the customer could not afford.
+  const fn = src.slice(src.indexOf("async function presenterScene"), src.indexOf("async function premiumFootage"));
+  assert.ok(fn.length > 500, "presenterScene not found");
+  const gate = fn.indexOf("await gateAvatar(");
+  const wallet = fn.indexOf("await reserve(");
+  const provider = fn.indexOf("await renderAvatar(");
+  assert.ok(gate > 0 && wallet > gate, `the consent gate must precede the wallet (${gate} vs ${wallet})`);
+  assert.ok(provider > wallet, `the wallet must precede the provider (${wallet} vs ${provider})`);
+
+  // It calls the gateway's own gate rather than re-checking consent itself: a
+  // second copy of those rules is a second place for them to drift.
+  assert.ok(!/consentFor\(/.test(fn), "the studio must not re-implement the consent check");
+  // And the presenter is chosen before generated footage, because they are
+  // different scenes rather than different qualities of one.
+  assert.ok(src.indexOf('routed === "TALKING_CHARACTER"') < src.indexOf("isPremiumMethod(routed)"));
 });

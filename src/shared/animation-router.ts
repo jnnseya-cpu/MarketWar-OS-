@@ -114,6 +114,17 @@ export type SceneAssets = {
   riggedCharacterIds?: string[];
   /** A mouth-shape (viseme) library exists for the speaking character. */
   visemeLibrary?: boolean;
+  /**
+   * A synthetic-presenter provider is configured (§225).
+   *
+   * TALKING_CHARACTER's requirement is that SOMETHING can lip-sync this scene,
+   * and there are two ways to satisfy it: a viseme set we generated for a rigged
+   * character, or a provider whose avatar brings its own face and does its own
+   * lip-sync. Demanding the viseme set specifically made the method unreachable
+   * for the provider path — a complete avatar gateway on one side of the
+   * boundary and a requirement it can never satisfy on the other.
+   */
+  presenterProvider?: boolean;
 };
 
 export type RouterContext = {
@@ -227,9 +238,24 @@ export function methodMeets(method: AnimationMethod, req: SceneRequirement, asse
     case "TALKING_CHARACTER":
       if (!req.speaks) return { meets: false, why: "Nobody speaks in this scene, so audio-driven mouth animation has nothing to drive it." };
       if (req.characters === 0) return { meets: false, why: "There is no character to animate." };
-      if (!assets.visemeLibrary) return { meets: false, why: "No mouth-shape library exists for this character.", unblockedBy: "Generate the viseme set once; it then covers every language this character ever speaks." };
-      if (req.physicalInteraction) return { meets: false, why: "A talking character animates the face and gestures, not object handling." };
-      if (motion > MOTION_RANK.moderate) return { meets: false, why: "The body movement asked for is beyond the gesture repertoire." };
+      // EITHER mouth shapes we made, OR a provider that brings its own face.
+      if (!assets.visemeLibrary && !assets.presenterProvider) {
+        return {
+          meets: false,
+          why: "Nothing can lip-synchronise this scene: there is no mouth-shape library for a rigged character and no presenter provider configured.",
+          unblockedBy: "Generate the viseme set once — it then covers every language this character ever speaks — or set an avatar provider key and use a synthetic presenter.",
+        };
+      }
+      // A PROVIDER AVATAR IS A PERFORMANCE, NOT A RIG. The two limits below are
+      // real for a rigged character — its gesture repertoire is what we built —
+      // and wrong for a presenter, who is filmed to the waist saying a script
+      // and is neither handling objects nor performing stunts either way.
+      if (!assets.presenterProvider) {
+        if (req.physicalInteraction) return { meets: false, why: "A talking character animates the face and gestures, not object handling." };
+        if (motion > MOTION_RANK.moderate) return { meets: false, why: "The body movement asked for is beyond the gesture repertoire." };
+      } else if (req.physicalInteraction) {
+        return { meets: false, why: "A synthetic presenter delivers a script to camera; it cannot handle or demonstrate an object." };
+      }
       return { meets: true };
 
     case "LOCAL_GENERATIVE":

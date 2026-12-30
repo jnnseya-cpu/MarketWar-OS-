@@ -65,6 +65,11 @@ import { narrateScenes, type NarrationSettings } from "@/backend/video-narration
 // chain, the failover, the brief reviewer, the pricing, the job store, the
 // hosted upload — already exists here and is exercised by /api/video-render.
 import { startVideoRender, getVideoRender, videoGatewayConfigured } from "@/backend/video-gateway";
+import {
+  avatarGatewayConfigured, billableMinutes, configuredProvider, gateAvatar,
+  getAvatarRender, renderAvatar,
+} from "@/backend/avatar-gateway";
+import { ACTION_COST_ACU } from "@/backend/wallet";
 import type { Spender } from "@/backend/wallet";
 import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
 import { paletteFromIdentity, paletteNote, type VideoPalette, type PaletteChoice } from "@/shared/video-palette";
@@ -106,9 +111,16 @@ export const EXECUTABLE_METHODS: AnimationMethod[] = ["STILL", "CAMERA_MOTION", 
  * router that no worker can run is a promise broken after the money moved.
  */
 export function executableMethods(): AnimationMethod[] {
-  return videoGatewayConfigured()
-    ? [...EXECUTABLE_METHODS, "PREMIUM_GENERATIVE"]
-    : [...EXECUTABLE_METHODS];
+  const out = [...EXECUTABLE_METHODS];
+  if (videoGatewayConfigured()) out.push("PREMIUM_GENERATIVE");
+  // §225: TALKING_CHARACTER is executable exactly when an avatar provider has a
+  // key, for the same reason PREMIUM_GENERATIVE is. The router has scored this
+  // method since Phase 2 against a viseme library and a rigged character —
+  // assets nothing in this platform builds — so the method was unreachable by
+  // construction while a provider that delivers the same outcome sat behind
+  // `avatar-gateway.ts` with no caller in the studio.
+  if (avatarGatewayConfigured()) out.push("TALKING_CHARACTER");
+  return out;
 }
 
 /** Why premium is or is not on offer, in the words a customer should read. */
@@ -116,6 +128,21 @@ export function premiumAvailability(): { available: boolean; why: string } {
   return videoGatewayConfigured()
     ? { available: true, why: "Generated footage is available. It is billed per second of output and only on scenes you authorise." }
     : { available: false, why: "Generated footage needs a video provider key on the platform. Until then every scene is rendered locally and nothing is billed per second." };
+}
+
+/** Why a presenter is or is not on offer, in the words a customer should read. */
+export function presenterAvailability(): { available: boolean; why: string } {
+  const p = configuredProvider("scenes");
+  if (!p) {
+    return {
+      available: false,
+      why: "A presenter needs an avatar provider key on the platform. Every other kind of video in the studio finishes without one.",
+    };
+  }
+  return {
+    available: true,
+    why: `A presenter is available through ${p.label}. It is billed per minute of script, only on the scenes you mark, and a real person's face needs their consent on record first.`,
+  };
 }
 
 /** What the narration pass did, reported whatever the production's outcome. */
@@ -263,8 +290,15 @@ export function routingInputFor(scenes: VideoScene[]): RouterInput[] {
     seconds: s.actualSeconds ?? s.targetSeconds,
     req: {
       motion: s.motion || (s.cameraMoveWanted || s.cameraMove ? "camera" : "none"),
-      characters: Math.max(0, Math.round(Number(s.characters) || 0)),
-      speaks: s.speaks === true,
+      // A PRESENTER SCENE HAS A PERSON WHO SPEAKS, BY DEFINITION (§225), and
+      // asking the customer to tick three boxes to express one intention is how
+      // a feature ends up reachable only by the person who wrote it. The
+      // surface offers one "Presenter" checkbox; these two follow from it,
+      // because a presenter who is nobody saying nothing is not a scene.
+      characters: s.presenterWanted === true
+        ? Math.max(1, Math.round(Number(s.characters) || 0))
+        : Math.max(0, Math.round(Number(s.characters) || 0)),
+      speaks: s.speaks === true || s.presenterWanted === true,
       graphics: s.graphics === true,
       physicalInteraction: s.physicalInteraction === true,
       cameraMove: s.cameraMoveWanted === true || Boolean(s.cameraMove),
@@ -278,6 +312,8 @@ export function routingInputFor(scenes: VideoScene[]): RouterInput[] {
       // beyond CPU. Saying so here is what keeps a keyless production in the
       // cheapest tier instead of falling through to paid generation.
       canGenerateStill: true,
+      // §225: the provider IS the mouth-shape library for a presenter scene.
+      presenterProvider: avatarGatewayConfigured(),
     },
     // THE CUSTOMER'S OWN CHOICE for this one shot, handed to the router as its
     // override. Everything above routes a scene to the cheapest thing that
@@ -285,7 +321,12 @@ export function routingInputFor(scenes: VideoScene[]): RouterInput[] {
     // be reached by inference. `routeScene` refuses an override it cannot run
     // rather than silently replacing it, so an unaffordable or unconfigured
     // request comes back as a refusal with a reason instead of a surprise.
-    override: s.premiumWanted === true ? ("PREMIUM_GENERATIVE" as AnimationMethod) : undefined,
+    // §225 BEFORE §221: a scene can ask for a presenter or for generated
+    // footage, and asking for both is asking for two different scenes. The
+    // presenter wins, because it is the one the customer described in words.
+    override: s.presenterWanted === true
+      ? ("TALKING_CHARACTER" as AnimationMethod)
+      : s.premiumWanted === true ? ("PREMIUM_GENERATIVE" as AnimationMethod) : undefined,
   }));
 }
 
@@ -716,6 +757,163 @@ type PremiumFootage =
   | { ok: true; path: string; acu: number; note: string }
   | { ok: false; note: string; waiting?: true };
 
+/** A presenter render polls for minutes, not seconds — a face takes longer. */
+const PRESENTER_POLL_MS = 240_000;
+const PRESENTER_POLL_EVERY_MS = 8_000;
+
+/**
+ * Put a presenter on one scene, through the gateway that already exists.
+ *
+ * THE ORDER HERE IS THE WHOLE SAFETY PROPERTY, and it is not mine — it is the
+ * order `/api/avatars` already uses and the reason `gateAvatar` is exported
+ * separately from `renderAvatar` in the first place:
+ *
+ *   1. GATES. A restricted category, and a real person's face or voice without a
+ *      consent record. These refuse BEFORE any money moves, because a refusal
+ *      that cost an ACU is a charge for being told no.
+ *   2. THE BUDGET. Reserved against the production's own authorisation, so a
+ *      presenter cannot spend past what the customer agreed to. Nothing is
+ *      charged by reserving — it is a promise about a budget.
+ *   3. THE PROVIDER. Only now.
+ *
+ * Reversing 1 and 2 bills a refusal. Reversing 2 and 3 makes the platform pay
+ * for a render the customer could not afford. Neither is acceptable, and a
+ * second copy of these rules inside the studio would be a second place for them
+ * to drift — which is why this calls the gateway's own gate rather than
+ * re-checking consent itself.
+ */
+async function presenterScene(
+  scene: VideoScene,
+  project: VideoProject,
+  dir: string,
+): Promise<PremiumFootage> {
+  const script = (scene.narration || "").trim();
+  // The gateway's own judgement, quoted: a presenter with nothing to say renders
+  // a person staring. A scene with no narration is not a presenter scene.
+  if (!script) return { ok: false, note: "this scene has no script for a presenter to say, so it was rendered locally" };
+
+  const presenter = project.presenter;
+  if (!presenter) return { ok: false, note: "this production has no presenter chosen, so the scene was rendered locally" };
+
+  const req = {
+    brandId: project.brandId,
+    script,
+    avatarKind: presenter.kind,
+    avatarId: presenter.avatarId,
+    personName: presenter.personName,
+    voiceId: presenter.voiceId,
+    aspect: (project.aspect === "9:16" || project.aspect === "1:1" ? project.aspect : "16:9") as "9:16" | "16:9" | "1:1",
+    nowISO: new Date().toISOString(),
+  };
+
+  // 1. GATES. Before the budget, before the provider.
+  const gate = await gateAvatar(req);
+  if (!gate.ok) {
+    return { ok: false, note: `the presenter was refused — ${gate.error}${gate.hint ? ` ${gate.hint}` : ""}` };
+  }
+
+  // 2. THE BUDGET, against this production's authorisation. Billed per minute of
+  //    script, at the gateway's own published price — not a second number.
+  const minutes = billableMinutes(script);
+  const cost = Math.max(0, Math.round(ACTION_COST_ACU.avatar * minutes));
+  const held = await reserve(project.id, project.brandId, cost);
+  if (!held.ok) {
+    return {
+      ok: false,
+      waiting: true,
+      note: `a presenter for this scene costs ${cost} ACU(s) for ${minutes} minute(s) of script and the production is not authorised for it — authorise more and continue, and nothing has been charged`,
+    };
+  }
+
+  const release = async () => { await settle(project.id, project.brandId, cost, 0, 0); };
+
+  // 3. THE PROVIDER.
+  let job;
+  try {
+    job = await renderAvatar(req);
+  } catch (e) {
+    await release();
+    return { ok: false, note: `the presenter render could not be started (${(e as Error).message}), so this scene was rendered locally` };
+  }
+  if (!job.ok) {
+    await release();
+    return { ok: false, note: `the presenter was refused — ${job.error}` };
+  }
+  // A brief is an honest deliverable on the gateway's own route and a non-answer
+  // here: the studio needs a video file, not a shot list.
+  if (job.mode === "brief" || !job.jobId) {
+    await release();
+    return { ok: false, note: "no avatar provider is configured, so this scene was rendered locally" };
+  }
+
+  const deadline = Date.now() + PRESENTER_POLL_MS;
+  let current = await getAvatarRender(job.jobId);
+  while (!("error" in current) && current.status === "rendering" && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, PRESENTER_POLL_EVERY_MS));
+    current = await getAvatarRender(job.jobId);
+  }
+  if ("error" in current) {
+    await release();
+    return { ok: false, note: `the presenter render was lost (${current.error}), so this scene was rendered locally` };
+  }
+  if (current.status === "rendering") {
+    // THE RESERVATION STAYS. The provider is still working and will still be
+    // billed, so releasing it here would let a continuation authorise the same
+    // minutes twice over.
+    return {
+      ok: false,
+      waiting: true,
+      note: "the provider is still rendering this presenter — continue the production and it will pick up the same render, with nothing charged twice",
+    };
+  }
+  if (current.status !== "ready" || !current.videoUrl) {
+    await release();
+    return { ok: false, note: `the presenter did not arrive — ${current.note || "the provider returned nothing"} — so this scene was rendered locally` };
+  }
+
+  // The same host guard as the music bed and the generated clip. A presenter
+  // render is filed on our own storage, so a URL anywhere else is not ours.
+  if (!musicHostAllowed(current.videoUrl)) {
+    await release();
+    return { ok: false, note: "the presenter video was hosted somewhere this platform does not fetch from, so this scene was rendered locally" };
+  }
+
+  try {
+    const res = await fetch(current.videoUrl, { signal: AbortSignal.timeout(180_000) });
+    if (!res.ok) {
+      await release();
+      return { ok: false, note: `the presenter video could not be downloaded (HTTP ${res.status}), so this scene was rendered locally` };
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < PREMIUM_MIN_BYTES) {
+      await release();
+      return { ok: false, note: `the presenter video was only ${buf.length} bytes, which is not a video, so this scene was rendered locally` };
+    }
+    if (buf.length > PREMIUM_MAX_BYTES) {
+      await release();
+      return { ok: false, note: "the presenter video was larger than this renderer accepts, so this scene was rendered locally" };
+    }
+    const path = join(dir, `presenter_${randomUUID()}.mp4`);
+    await writeFile(path, buf);
+    const pr = await probeFile(path);
+    if (!pr || pr.durationSec <= 0) {
+      await release();
+      return { ok: false, note: "the presenter video could not be read back as video, so this scene was rendered locally" };
+    }
+    // The hold is converted to a spend by the caller, which settles it with the
+    // rest of the scene's cost in one movement.
+    return {
+      ok: true,
+      path,
+      acu: cost,
+      note: `${pr.durationSec.toFixed(1)}s of presenter video (${minutes} minute(s) of script)`,
+    };
+  } catch (e) {
+    await release();
+    return { ok: false, note: `the presenter video could not be fetched (${(e as Error).message}), so this scene was rendered locally` };
+  }
+}
+
 /**
  * Get generated footage for one scene, through the gateway that already exists.
  *
@@ -876,6 +1074,26 @@ async function renderOneScene(
   // A REPURPOSED SCENE IS NOT GENERATED. The customer already supplied the
   // picture; paying a provider to invent a different one would be spending money
   // to throw their footage away.
+  // A PRESENTER COMES FIRST, because it is the scene rather than a backdrop for
+  // it: when the customer asked for a person saying these words, generating
+  // footage of something else instead is not a cheaper version of that, it is a
+  // different scene. The same reason a repurposed shot is never generated over.
+  if (!videoPath && routed === "TALKING_CHARACTER") {
+    const got = await presenterScene(scene, ctx.project, dir);
+    if (got.ok) {
+      videoPath = got.path;
+      premiumAcu = got.acu;
+      premiumNote = got.note;
+    } else if (got.waiting) {
+      // NOT a local fallback. Either the provider is still rendering and will
+      // still bill, or the budget needs raising — in both cases the honest move
+      // is to hand off, not to quietly deliver a still of nobody.
+      return { ok: false, error: got.note, waiting: true };
+    } else {
+      premiumNote = got.note;
+    }
+  }
+
   if (!videoPath && routed && isPremiumMethod(routed) && ctx.project.premiumAuthorised) {
     const got = await premiumFootage(scene, ctx.project, dir, seconds);
     if (got.ok) {

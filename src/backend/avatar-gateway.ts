@@ -170,11 +170,37 @@ export function avatarGatewayConfigured(): boolean { return configuredProvider()
 // here would be refused twice over and the second refusal costs the customer
 // their account rather than an ACU.
 // ---------------------------------------------------------------------------
+// THE WORD LIST WAS RIGHT AND THE REGEX DID NOT IMPLEMENT IT (§225).
+//
+// Found while joining this gate to the Video Studio, by running the forms of its
+// own words through it. A trailing `\b` after a bare stem means only the exact
+// word matches, so of sixteen medical forms NINE passed:
+//
+//   cure  blocked   | cures, cured, curing          PASSED
+//   treat blocked   | treats, treated, treatment     PASSED
+//   diagnos blocked | diagnose, diagnosis, diagnostic PASSED   <- and "diagnos"
+//   prescription    | prescribe                      PASSED       is never a word,
+//                                                                 so that alternative
+//                                                                 matched NOTHING
+//
+// "This supplement cures arthritis in two weeks" rendered. The public pages, the
+// engine registry and /how-it-works all state that medical, financial, political
+// and news-style scripts are "declined outright", so this was a published claim
+// the code did not keep — and the studio was about to become its second caller,
+// which doubles the reach of the under-blocking.
+//
+// This is a BUG FIX, not a policy change: every stem below was already on the
+// list, so its inflections were always meant to be refused. Erring strict is
+// deliberate here — a wrongly refused script is recoverable (the hint already
+// says to film a real person or drop the claim) while a wrongly accepted one is
+// a regulatory and ethical failure that has already shipped. The known cost is
+// innocent uses of "treat": "treat yourself" was refused before this change too,
+// and "dog treats" is refused now.
 const RESTRICTED = [
-  { re: /\b(cure|treat|diagnos|prescri|clinically proven|medical|prescription)\b/i, why: "medical claims" },
-  { re: /\b(invest|returns?|profit guaranteed|crypto|trading signals?|financial advice)\b/i, why: "financial advice or investment returns" },
-  { re: /\b(vote|election|candidate|referendum|political party)\b/i, why: "political content" },
-  { re: /\b(breaking news|reports? confirm|sources say)\b/i, why: "news-style presentation" },
+  { re: /\b(cur(e|es|ed|ing)|treat(s|ed|ing|ment|ments)?|diagnos(e|es|is|ing|tic|tics)|prescri(be|bes|bed|bing|ption|ptions)|clinically proven|medical|medicine|therapeutic)\b/i, why: "medical claims" },
+  { re: /\b(invest|invests|invested|investing|investment|investments|investor|investors|returns?|profits? guaranteed|guaranteed returns?|crypto|trading signals?|financial advice)\b/i, why: "financial advice or investment returns" },
+  { re: /\b(vote|votes|voted|voting|election|elections|candidate|candidates|referendum|political party|ballot)\b/i, why: "political content" },
+  { re: /\b(breaking news|reports? confirms?|sources? says?|officials? confirms?)\b/i, why: "news-style presentation" },
 ];
 
 export function restrictedUse(script: string): { restricted: boolean; why: string[] } {
