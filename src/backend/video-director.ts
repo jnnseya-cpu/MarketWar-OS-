@@ -49,7 +49,7 @@ import {
   patchScene, projectFrame,
 } from "@/backend/video-projects";
 import { estimateProduction, reserve, settle, release, refundSpend, fitsAuthorisation, premiumPerSecondAcu, type SceneCostInput } from "@/backend/video-budget";
-import { routeProduction, type SceneRequirement, type SceneAssets } from "@/shared/animation-router";
+import { routeProduction, methodMeets, type SceneRequirement, type SceneAssets } from "@/shared/animation-router";
 import { type AnimationMethod, isPremiumMethod } from "@/shared/video-timeline";
 import {
   sceneArgs, parallaxArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
@@ -125,6 +125,70 @@ export function executableMethods(): AnimationMethod[] {
   // `avatar-gateway.ts` with no caller in the studio.
   if (avatarGatewayConfigured()) out.push("TALKING_CHARACTER");
   return out;
+}
+
+/**
+ * The assets a REAL production supplies, which is the whole of what
+ * `routingInputFor` puts in `assets` — and the reason the next function exists.
+ *
+ * §229: `check:producers` found that four of the router's asset fields have NO
+ * PRODUCER ANYWHERE: `existingVideoId`, `reusableAnimationId`, `depthLayers` and
+ * `riggedCharacterIds`. So any method gated on one of them can never be selected,
+ * however the customer configures a scene. The comment above already records this
+ * disease for TALKING_CHARACTER — "assets nothing in this platform builds, so the
+ * method was unreachable by construction" — and §225 cured that one by routing it
+ * through `presenterProvider` instead. REUSED_ANIMATION still has it, and was
+ * being ADVERTISED as executable the whole time.
+ */
+const PRODUCTION_ASSETS: SceneAssets = {
+  stillImageId: "probe",
+  canGenerateStill: true,
+  presenterProvider: true,
+  visemeLibrary: true,
+};
+
+/**
+ * Which executable methods a production can actually REACH, and why not.
+ *
+ * DERIVED, never listed. A hand-written list of unreachable methods is the same
+ * comment-that-drifts this repository keeps being bitten by: it would have said
+ * "three" while the code said four. Instead this enumerates the whole requirement
+ * space a scene can express and asks `methodMeets` — the real scorer — whether
+ * ANY combination admits the method with the assets a production actually has.
+ * Give `reusableAnimationId` a producer tomorrow and this answer changes by
+ * itself, with nothing to remember to update.
+ */
+export function methodReachability(): { reachable: AnimationMethod[]; unreachable: { method: AnimationMethod; why: string }[] } {
+  const motions: SceneRequirement["motion"][] = ["none", "camera", "subtle", "moderate", "complex"];
+  const reachable: AnimationMethod[] = [];
+  const unreachable: { method: AnimationMethod; why: string }[] = [];
+  for (const method of executableMethods()) {
+    let met = false;
+    let lastWhy = "";
+    for (const motion of motions) {
+      for (const characters of [0, 1]) {
+        for (const speaks of [false, true]) {
+          for (const graphics of [false, true]) {
+            for (const physicalInteraction of [false, true]) {
+              for (const cameraMove of [false, true]) {
+                const fit = methodMeets(method, { motion, characters, speaks, graphics, physicalInteraction, cameraMove }, PRODUCTION_ASSETS);
+                if (fit.meets) { met = true; break; }
+                lastWhy = fit.why || lastWhy;
+              }
+              if (met) break;
+            }
+            if (met) break;
+          }
+          if (met) break;
+        }
+        if (met) break;
+      }
+      if (met) break;
+    }
+    if (met) reachable.push(method);
+    else unreachable.push({ method, why: lastWhy || "no scene this platform can describe satisfies it" });
+  }
+  return { reachable, unreachable };
 }
 
 /** Why premium is or is not on offer, in the words a customer should read. */

@@ -7,7 +7,7 @@ import { voiceConfigured, voiceBase, textToSpeech, MAX_TTS_CHARS } from "@/backe
 import { ffmpegCloudConfigured } from "@/backend/ffmpeg-cloud";
 import { workerActivity } from "@/backend/video-jobs";
 import { BUILDABLE_MODES, PRODUCTION_MODES } from "@/backend/video-projects";
-import { EXECUTABLE_METHODS } from "@/backend/video-director";
+import { EXECUTABLE_METHODS, methodReachability } from "@/backend/video-director";
 import { priceCatalogue } from "@/backend/video-budget";
 
 // WILL THE VIDEO STUDIO WORK ON THIS DEPLOYMENT? Asked of the deployment itself.
@@ -66,6 +66,7 @@ export async function GET(req: Request) {
   const voiceHost = (() => { try { return new URL(base).host; } catch { return "unparseable"; } })();
   const voiceIsLiveProvider = voiceHost === "api.elevenlabs.io";
 
+  const reachability = methodReachability();
   const blockers: string[] = [];
   const working: string[] = [];
 
@@ -198,7 +199,18 @@ export async function GET(req: Request) {
       buildableModes: BUILDABLE_MODES.length,
       totalModes: PRODUCTION_MODES.length,
       executableMethods: EXECUTABLE_METHODS,
-      note: "Modes that cannot yet be built are refused when a production is created, with the phase they are planned for — they are never created as productions that then go nowhere.",
+      // §229: EXECUTABLE and REACHABLE are different questions, and until now
+      // only the first was published. A method is executable when this build has
+      // a renderer for it, and reachable when a production can actually ROUTE to
+      // it — which needs something to supply the assets the router scores it on.
+      // `check:producers` found four asset fields with no producer anywhere, so
+      // REUSED_ANIMATION was advertised here as executable while no scene the
+      // customer can describe could ever select it. Derived from the real scorer,
+      // never listed, so giving one of those fields a producer changes this
+      // answer by itself.
+      reachableMethods: reachability.reachable,
+      unreachableMethods: reachability.unreachable,
+      note: "Modes that cannot yet be built are refused when a production is created, with the phase they are planned for — they are never created as productions that then go nowhere. `executableMethods` is what this build can render; `reachableMethods` is what a production can actually route to, and a method in the first list but not the second is one whose required assets nothing supplies.",
     },
     working,
     blockers,

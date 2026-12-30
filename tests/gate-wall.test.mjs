@@ -28,8 +28,8 @@ const ci = readFileSync(new URL(".github/workflows/ci.yml", ROOT), "utf8");
 
 const gates = Object.keys(pkg.scripts).filter((k) => k.startsWith("check:")).sort();
 
-test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE FOURTEEN THAT WERE BUILT", () => {
-  assert.ok(gates.length >= 14, `only ${gates.length} gates — one has been removed: ${gates.join(", ")}`);
+test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE FIFTEEN THAT WERE BUILT", () => {
+  assert.ok(gates.length >= 15, `only ${gates.length} gates — one has been removed: ${gates.join(", ")}`);
   // Named individually, because "there are thirteen" stays true when one is
   // swapped for another.
   for (const required of [
@@ -51,6 +51,13 @@ test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE FOURTEEN THAT WERE BUILT", (
     // deny alone — weaken it and they all open at once, with every explicit
     // stanza still reading correctly. Nothing else here would notice.
     "check:rules",
+    // THE VALUE GATE (§229). STATE §6 records ONE defect class thirty-four times,
+    // more than every other class put together: a value that exists on one side
+    // of a boundary and is never carried across. Its purest instance was an input
+    // field with no producer anywhere — both ends passed their own tests and the
+    // chain did nothing, which is precisely why no unit test of either end can
+    // see it. Nothing else here follows a value from producer to consumer.
+    "check:producers",
   ]) {
     assert.ok(gates.includes(required), `${required} has gone from package.json`);
   }
