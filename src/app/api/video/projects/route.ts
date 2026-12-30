@@ -10,7 +10,35 @@ import {
 } from "@/backend/video-budget";
 import { produce, routingInputFor, costInputFor, timelineFromScenes, EXECUTABLE_METHODS, executableMethods, premiumAvailability } from "@/backend/video-director";
 import { routeProduction } from "@/shared/animation-router";
-import { renderCapability } from "@/backend/video-render-local";
+import { renderCapability, detectCuts, probeFile } from "@/backend/video-render-local";
+import { planShots, shotSummary } from "@/shared/video-repurpose";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+
+/**
+ * Fetch a source video just long enough to measure its shots.
+ *
+ * The production's own fetch lives in the director; this one exists because
+ * finding the cuts happens BEFORE there is a storyboard to produce, and a door
+ * that measured nothing until the first render would make the customer guess.
+ * The file is deleted in the `finally` of the action that calls it.
+ */
+async function fetchSourceForCuts(url: string, dir: string): Promise<{ ok: true; path: string } | { ok: false; why: string }> {
+  try {
+    const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(300_000) });
+    if (!res.ok) return { ok: false, why: `That video could not be read back (HTTP ${res.status}).` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 4096) return { ok: false, why: `That file is only ${buf.length} bytes, which is not a video.` };
+    if (buf.length > 2 * 1024 * 1024 * 1024) return { ok: false, why: "That video is larger than this renderer accepts." };
+    const path = join(dir, `src_${randomUUID()}.bin`);
+    await writeFile(path, buf);
+    return { ok: true, path };
+  } catch (e) {
+    return { ok: false, why: `That video could not be fetched (${(e as Error).message}).` };
+  }
+}
 import { resolveBrandAccess } from "@/backend/brand-access";
 import { rateLimit, clientKey } from "@/backend/guard";
 import { voiceConfigured } from "@/backend/voice";
@@ -233,6 +261,82 @@ export async function POST(req: NextRequest) {
       const r = await patchScene(s("projectId"), s("sceneId"), brandId, patch);
       if (!r.ok) return NextResponse.json({ error: r.error }, { status: 404 });
       return NextResponse.json({ scene: r.scene, invalidated: r.invalidated });
+    }
+
+    // ---- THE REPURPOSE PASS. Find the shot changes in the customer's own video
+    //      and write a storyboard from them. No AI, no provider, no charge
+    //      beyond CPU: `detectCuts` scores each frame against the one before it
+    //      and `planShots` is arithmetic.
+    case "repurpose": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      if (p.mode !== "repurpose_video") {
+        return NextResponse.json({ error: `Only a Repurpose production can be re-cut from a source video. This one is ${p.mode.replace(/_/g, " ")}.` }, { status: 400 });
+      }
+      const src = typeof body.sourceUrl === "string" && body.sourceUrl ? body.sourceUrl : p.sourceUrl;
+      if (!src) return NextResponse.json({ error: "Upload the video you want re-cut first." }, { status: 400 });
+      // THE SAME HOST GUARD as the music bed and the generated clip, refused at
+      // the door with the reason rather than stored to fail at render time.
+      if (!musicHostAllowed(src)) return NextResponse.json({ error: musicRefusal(src) }, { status: 400 });
+
+      const cap = await renderCapability();
+      if (!cap.canRender) {
+        return NextResponse.json({ error: `The shots can only be found where ffmpeg runs. ${cap.why}` }, { status: 503 });
+      }
+
+      const dir = await mkdtemp(join(tmpdir(), "mw-repurpose-"));
+      try {
+        const got = await fetchSourceForCuts(src, dir);
+        if (!got.ok) return NextResponse.json({ error: got.why }, { status: 400 });
+        const probe = await probeFile(got.path);
+        if (!probe || probe.durationSec <= 0) {
+          return NextResponse.json({ error: "That file could not be read as a video." }, { status: 400 });
+        }
+        const cuts = await detectCuts(got.path, typeof body.threshold === "number" ? body.threshold : 0.3);
+        if (cuts === null) {
+          return NextResponse.json({ error: "The shot changes in that video could not be measured." }, { status: 422 });
+        }
+        const shots = planShots(cuts, probe.durationSec, {
+          minSeconds: typeof body.minSeconds === "number" ? body.minSeconds : undefined,
+          maxSeconds: typeof body.maxSeconds === "number" ? body.maxSeconds : undefined,
+          maxShots: MAX_SCENES_PER_WRITE,
+        });
+        if (!shots.length) {
+          return NextResponse.json({ error: "No usable shots could be read from that video." }, { status: 422 });
+        }
+
+        const written = await putScenes(p.id, brandId, shots.map((sh, i) => ({
+          order: i,
+          objective: `Shot ${i + 1}`,
+          description: `${sh.seconds.toFixed(1)}s from ${sh.startSeconds.toFixed(1)}s into the source`,
+          narration: "",
+          visualPrompt: "",
+          cameraMove: "hold" as never,
+          cameraMoveWanted: false,
+          motion: "none" as never,
+          characters: 0, speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: sh.seconds,
+          sourceStartSeconds: sh.startSeconds,
+          transition: "cut",
+          estimatedAcu: 0,
+          assetIds: [],
+        })));
+        if (!written.ok) return NextResponse.json({ error: written.error }, { status: 400 });
+
+        // The source is REMEMBERED on the production, so producing it later does
+        // not need the customer to supply the URL a second time.
+        await patchProject(p.id, brandId, { sourceUrl: src });
+        return NextResponse.json({
+          ok: true,
+          sourceSeconds: Math.round(probe.durationSec * 100) / 100,
+          cuts,
+          shots,
+          scenes: written.scenes.length,
+          summary: shotSummary(shots, cuts),
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     }
 
     case "plan": {

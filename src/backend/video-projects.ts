@@ -153,6 +153,12 @@ export type ProductionMode = typeof PRODUCTION_MODES[number];
  */
 export const BUILDABLE_MODES: ProductionMode[] = [
   "image_slideshow",      // uploaded images, no generation at all
+  // §222: the customer's OWN video, re-cut. The only one of the three modes
+  // `modePhase` marked Phase 3 that needed capability rather than a different
+  // storyboard shape — `detectCuts` finds the shot changes with ffmpeg and
+  // nothing else, and `planShots` turns them into scenes. No AI, no provider,
+  // no per-scene charge beyond CPU.
+  "repurpose_video",      // L
   "image_motion",         // one image, camera motion
   "toon_story",           // generated images + narration + camera motion
   "marketing_video",      // the above, from a brand/campaign
@@ -252,6 +258,11 @@ export type VideoScene = {
    * refuses it when it cannot run, with its own reason.
    */
   premiumWanted?: boolean;
+  /**
+   * Where in the production's source video this scene starts, in seconds.
+   * Written by the repurpose pass from the detected shot boundaries.
+   */
+  sourceStartSeconds?: number;
 };
 
 export type VideoChapter = { id: string; title: string; order: number };
@@ -301,6 +312,12 @@ export type VideoProject = {
    * and its real duration was measured when the scene rendered.
    */
   captions: boolean;
+  /**
+   * The customer's own video, for `repurpose_video`. Hosted on our storage, and
+   * guarded by the SAME host check as the music bed — a source that is anywhere
+   * else is not a source of ours and nothing fetches it.
+   */
+  sourceUrl?: string;
   /**
    * The customer's OWN licensed music track, hosted through `/api/brand-assets`.
    *
@@ -389,6 +406,7 @@ export function projectFromStored(data: unknown): VideoProject | null {
     // nothing. Every production created before this field existed gets captions.
     captions: d.captions !== false,
     musicUrl: typeof d.musicUrl === "string" && d.musicUrl ? d.musicUrl : undefined,
+    sourceUrl: typeof d.sourceUrl === "string" && d.sourceUrl ? d.sourceUrl : undefined,
     budget: budgetFromStored(d.budget),
     chapters: Array.isArray(d.chapters)
       ? d.chapters.filter((c): c is VideoChapter => Boolean(c) && typeof (c as VideoChapter).id === "string")
@@ -468,6 +486,7 @@ export async function createProject(input: {
   /** Burn the narration into the picture. Defaults to TRUE; only false opts out. */
   captions?: boolean;
   musicUrl?: string;
+  sourceUrl?: string;
   authorisedAcu?: number;
 }): Promise<{ ok: true; project: VideoProject } | { ok: false; error: string }> {
   const brandId = String(input.brandId || "").trim();
@@ -513,6 +532,10 @@ export async function createProject(input: {
     // case, so only an explicit `false` turns them off.
     captions: input.captions !== false,
     musicUrl: musicHostAllowed(input.musicUrl) ? String(input.musicUrl) : undefined,
+    // THE SAME GUARD, and deliberately the same function: a source video and a
+    // music bed are both "a file the customer put on our storage", and two host
+    // checks that could disagree is how one of them ends up weaker.
+    sourceUrl: musicHostAllowed(input.sourceUrl) ? String(input.sourceUrl) : undefined,
     budget: { ...EMPTY_BUDGET, authorisedAcu: Math.max(0, Math.round(Number(input.authorisedAcu) || 0)) },
     chapters: [],
     sceneCount: 0,

@@ -128,6 +128,15 @@ export type SceneComposition = {
    * cannot be fetched leaves a scene that still has to render.
    */
   videoPath?: string;
+  /**
+   * Where in `videoPath` this scene starts — the trim-in point, in seconds.
+   *
+   * This is what makes repurposing a customer's existing video one production
+   * rather than one file per shot: every scene points at the SAME source and
+   * takes its own piece. Ignored when there is no `videoPath`, because a still
+   * has nowhere to seek to.
+   */
+  sourceStartSeconds?: number;
   /** Narration/dialogue for this scene. Omit for a silent scene. */
   audioPath?: string;
   /** Scene length in seconds — measured from the audio where there is any. */
@@ -421,6 +430,15 @@ export function sceneArgs(c: SceneComposition): { args: string[]; label: string;
   const args: string[] = c.videoPath
     ? [
         "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        // THE TRIM-IN, before -i. Input seeking is accurate when the stream is
+        // being re-encoded — which it always is here, because the segment has to
+        // come out at the delivery size and frame rate whatever the source was —
+        // and it means a 3-minute source is not decoded from the beginning for
+        // every scene cut out of it. Measured on a 3-shot source: the frame at
+        // the trim point is the frame the detector named.
+        ...(c.sourceStartSeconds && c.sourceStartSeconds > 0
+          ? ["-ss", r2(Math.max(0, c.sourceStartSeconds)).toString()]
+          : []),
         // A clip is not looped: it has its own timebase. If it is SHORTER than
         // the scene the last frame is held (`tpad`, in the chain below) rather
         // than the picture ending early — a black tail is the one thing a

@@ -2260,3 +2260,111 @@ test("the surface reads whether premium can run instead of carrying a sentence",
   // And premium is off by default on every new scene, always.
   assert.match(page, /premiumWanted: false/);
 });
+
+// ---------------------------------------------------------------------------
+// §222 — Repurpose. Mode L of §04's twelve, declared Phase 3 by `modePhase` and
+// not buildable until now. Of the three modes marked Phase 3 it is the only one
+// that needed CAPABILITY rather than a different storyboard shape: re-cutting a
+// video the customer already has is not a variation on generating one.
+// ---------------------------------------------------------------------------
+
+test("the planner turns cut times into shots a person can use", async () => {
+  const { planShots, shotSummary, SHOT_MAX_COUNT } = await import("../src/shared/video-repurpose.ts");
+
+  const three = planShots([3, 6], 9, { minSeconds: 0.5 });
+  assert.deepEqual(three.map((s) => [s.startSeconds, s.seconds]), [[0, 3], [3, 3], [6, 3]]);
+  assert.match(shotSummary(three, [3, 6]), /2 shot changes detected/);
+
+  // A detector fires on a flash, a whip pan or a one-frame dissolve. A 0.2s
+  // scene in a finished cut reads as a glitch, so it is merged away.
+  const flash = planShots([2, 2.2, 4], 6);
+  assert.ok(flash.every((s) => s.seconds >= 1.2), JSON.stringify(flash));
+
+  // One long take is a real answer and a useless storyboard — split, losing
+  // nothing off the end.
+  const long = planShots([], 30);
+  assert.equal(long.length, 3);
+  assert.ok(long.every((s) => s.seconds <= 12));
+  assert.equal(long.reduce((n, s) => n + s.seconds, 0), 30);
+
+  // A threshold set too low turns grain into cuts.
+  assert.equal(planShots(Array.from({ length: 400 }, (_, i) => 0.05 + i * 0.05), 25, { minSeconds: 0.01 }).length,
+    SHOT_MAX_COUNT);
+
+  // Hostile and nonsense input.
+  assert.deepEqual(planShots([1], 0), []);
+  assert.deepEqual(planShots([1], -5), []);
+  assert.deepEqual(planShots([1], Number.NaN), []);
+  for (const s of planShots([2, 99, -1, Number.NaN, "x", null], 6)) {
+    assert.ok(s.startSeconds >= 0 && s.seconds > 0 && s.startSeconds + s.seconds <= 6.001, JSON.stringify(s));
+  }
+  // A duplicated timestamp must not produce a zero-length shot.
+  assert.ok(planShots([2, 2, 2, 4], 6).every((s) => s.seconds > 0));
+  assert.match(shotSummary([], []), /No shots/);
+  assert.match(shotSummary(planShots([], 30), []), /One continuous take/);
+});
+
+test("a scene cuts its own piece out of the source", async () => {
+  const { sceneArgs } = await import("../src/backend/video-compose.ts");
+  const base = { imagePath: "/tmp/a.png", seconds: 3, width: 320, height: 180, fps: 15, move: "hold", outputPath: "/tmp/o.mp4" };
+
+  // THE LINE WHOSE ABSENCE MAKES EVERY SCENE THE OPENING SHOT.
+  const mid = sceneArgs({ ...base, videoPath: "/tmp/src.mp4", sourceStartSeconds: 6 }).args;
+  assert.equal(mid[mid.indexOf("-ss") + 1], "6");
+  // Before -i, because input seeking is accurate when the stream is re-encoded —
+  // which it always is here — and it means a long source is not decoded from the
+  // beginning for every scene cut out of it.
+  assert.ok(mid.indexOf("-ss") < mid.indexOf("-i"));
+
+  // A shot that starts at 0 has nothing to seek to.
+  assert.ok(!sceneArgs({ ...base, videoPath: "/tmp/src.mp4", sourceStartSeconds: 0 }).args.includes("-ss"));
+  // And a still has nowhere to seek to at all.
+  assert.ok(!sceneArgs({ ...base, sourceStartSeconds: 6 }).args.includes("-ss"));
+});
+
+test("repurpose_video is buildable, and the modes that are not stay refused", async () => {
+  const { modeBuildable, modePhase, BUILDABLE_MODES } = await import("../src/backend/video-projects.ts");
+  assert.ok(modeBuildable("repurpose_video"));
+  assert.equal(modePhase("repurpose_video"), "available");
+  assert.ok(BUILDABLE_MODES.includes("repurpose_video"));
+  // §43 read the other way: a surface may offer it because it works. The rest
+  // are still listed as planned, with the phase they land in.
+  assert.equal(modeBuildable("talking_characters"), false);
+  assert.equal(modePhase("talking_characters"), "Phase 4");
+  assert.equal(modePhase("premium_hybrid"), "Phase 5");
+});
+
+test("a source video is host-guarded everywhere it is accepted", async () => {
+  const { createProject, __resetVideoProjects } = await import("../src/backend/video-projects.ts");
+  __resetVideoProjects();
+  const made = await createProject({
+    brandId: "brand_rep", orgId: "org_rep", title: "R", mode: "repurpose_video",
+    brief: "re-cut", aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 10, qualityMode: "economy",
+    sourceUrl: "http://169.254.169.254/x.mp4",
+  });
+  assert.equal(made.project?.sourceUrl, undefined, "a source off our storage host must not be stored");
+
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  const act = route.slice(route.indexOf('case "repurpose"'), route.indexOf('case "plan"'));
+  assert.match(act, /musicHostAllowed\(src\)/, "the same guard as the music bed and the generated clip");
+  assert.match(act, /musicRefusal\(src\)/, "refused at the door with the reason");
+  assert.match(act, /mode !== "repurpose_video"/);
+  assert.match(act, /!cap\.canRender/, "refused where ffmpeg cannot run, rather than reporting no shots");
+  assert.match(act, /maxShots: MAX_SCENES_PER_WRITE/, "the store's own ceiling, not a second number");
+});
+
+test("the director cuts from one copy and never overwrites the customer's footage", () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /fetched ONCE/, "a 200 MB upload must not be downloaded once per scene");
+
+  // Inside the sceneArgs call, not merely somewhere in the file: the pixel proof
+  // exercises the composer directly, so this is what stands between a correct
+  // composer and every scene being the opening shot.
+  const call = src.slice(src.indexOf("const { args } = sceneArgs({"), src.indexOf("const r = await renderTo"));
+  assert.match(call, /videoPath,/);
+  assert.match(call, /sourceStartSeconds,/);
+
+  // Paying a provider to invent a shot the customer already supplied would be
+  // spending money to throw their footage away.
+  assert.match(src, /!videoPath && routed && isPremiumMethod/);
+});

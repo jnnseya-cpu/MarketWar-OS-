@@ -441,6 +441,143 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
+  head("Repurpose — the customer's own video, re-cut");
+  // -------------------------------------------------------------------------
+  {
+    // Mode L of §04's twelve, declared Phase 3 by `modePhase` and not buildable
+    // until now. Of the three modes marked Phase 3 it is the only one that needed
+    // CAPABILITY rather than a different storyboard shape: re-cutting a video the
+    // customer already has is not a variation on generating one.
+    //
+    // There is no AI anywhere in it. `select='gt(scene,T)'` scores each frame
+    // against the one before it; `planShots` is arithmetic. A repurposed video
+    // costs CPU and nothing else, which is the commercial point of the mode.
+    const dirR = await mkdtemp(join(tmpdir(), "mw-drive-repurpose-"));
+    try {
+      const { detectCuts } = await import("../src/backend/video-render-local.ts");
+      const { planShots, shotSummary, SHOT_MAX_COUNT } = await import("../src/shared/video-repurpose.ts");
+      const { sceneArgs } = await import("../src/backend/video-compose.ts");
+      const { modeBuildable, modePhase } = await import("../src/backend/video-projects.ts");
+
+      ok(modeBuildable("repurpose_video") && modePhase("repurpose_video") === "available",
+        "the mode is buildable, so the surface may offer it — §43's rule about placeholder buttons, read the other way",
+        modePhase("repurpose_video"));
+      ok(!modeBuildable("talking_characters") && modePhase("talking_characters") === "Phase 4",
+        "and the modes that still are not stay refused, with the phase they land in", modePhase("talking_characters"));
+
+      // ---- THE DETECTOR, on a source whose cuts are known exactly
+      const src = join(dirR, "src.mp4");
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=0x00a000:size=320x180:duration=3:rate=15",
+        "-f", "lavfi", "-i", "color=c=0xc00000:size=320x180:duration=3:rate=15",
+        "-f", "lavfi", "-i", "color=c=0x0000c0:size=320x180:duration=3:rate=15",
+        "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1[v]", "-map", "[v]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", src], 300_000);
+
+      const cuts = await detectCuts(src);
+      ok(Array.isArray(cuts) && cuts.length === 2 && Math.abs(cuts[0] - 3) < 0.2 && Math.abs(cuts[1] - 6) < 0.2,
+        "the shot changes are MEASURED, and they are the ones that are really there",
+        JSON.stringify(cuts));
+
+      const shots = planShots(cuts, 9, { minSeconds: 0.5 });
+      ok(shots.length === 3, "and they become three shots", JSON.stringify(shots.map((x) => [x.startSeconds, x.seconds])));
+      const covered = shots.reduce((n, x) => n + x.seconds, 0);
+      ok(Math.abs(covered - 9) < 0.05, "which cover the whole source with nothing lost off the end", `${covered}s of 9s`);
+      ok(/2 shot changes detected/.test(shotSummary(shots, cuts)), "and a sentence a person can read", shotSummary(shots, cuts));
+
+      // ---- THE PIXELS. Each scene must show ITS OWN shot. This is the check that
+      //      would have caught a trim point that was stored, validated, seekable
+      //      and never handed to the composer — every scene would have been the
+      //      opening shot and every structural check would still have passed.
+      const blank = join(dirR, "blank.png");
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:size=16x16", "-frames:v", "1", blank], 120_000);
+      const colourOf = async (file, atSeconds) => {
+        const png = join(dirR, `probe_${Math.round(atSeconds * 100)}.png`);
+        await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-ss", String(atSeconds), "-i", file, "-frames:v", "1", png], 120_000);
+        const r = await run(FFMPEG, ["-hide_banner", "-i", png, "-vf", "scale=1:1,format=rgb24", "-f", "rawvideo", "-"], 120_000);
+        const b = Buffer.from(r.stdout, "binary");
+        const [rr, gg, bb] = [b[0], b[1], b[2]];
+        return rr > gg && rr > bb ? "RED" : gg > rr && gg > bb ? "GREEN" : bb > rr && bb > gg ? "BLUE" : "?";
+      };
+      const expected = ["GREEN", "RED", "BLUE"];
+      for (let i = 0; i < shots.length; i++) {
+        const out = join(dirR, `seg${i}.mp4`);
+        const a = sceneArgs({
+          imagePath: blank, videoPath: src, sourceStartSeconds: shots[i].startSeconds,
+          seconds: shots[i].seconds, width: 160, height: 90, fps: 15, move: "hold", outputPath: out,
+        });
+        // A SHOT THAT STARTS AT 0 HAS NOTHING TO SEEK TO, and emitting `-ss 0`
+        // would be noise. The first version of this check demanded a trim point
+        // on every scene and failed on the opening shot, which was correct.
+        ok(shots[i].startSeconds > 0 ? a.args.includes("-ss") : !a.args.includes("-ss"),
+          shots[i].startSeconds > 0
+            ? `scene ${i + 1} carries a trim point into the source`
+            : `scene ${i + 1} starts at the beginning, so it seeks nowhere`,
+          "");
+        await run(FFMPEG, a.args, 300_000);
+        const got = await colourOf(out, shots[i].seconds / 2);
+        ok(got === expected[i],
+          `scene ${i + 1} shows the shot that starts at ${shots[i].startSeconds}s, not the opening one`,
+          `${got}, expected ${expected[i]}`);
+      }
+
+      // ---- the planner's judgement, which is what stops a bad video
+      const flash = planShots([2, 2.2, 4], 6);
+      ok(flash.length === 3 && flash.every((x) => x.seconds >= 1.2),
+        "a flash frame is merged away rather than becoming a scene nobody can see",
+        JSON.stringify(flash.map((x) => x.seconds)));
+      const longTake = planShots([], 30);
+      ok(longTake.length === 3 && longTake.every((x) => x.seconds <= 12),
+        "one long take is split, because a customer cannot caption or reorder what is a single scene",
+        JSON.stringify(longTake.map((x) => x.seconds)));
+      ok(planShots([], 30).reduce((n, x) => n + x.seconds, 0) === 30,
+        "and the split loses nothing", "");
+      const noisy = planShots(Array.from({ length: 400 }, (_, i) => 0.05 + i * 0.05), 25, { minSeconds: 0.01 });
+      ok(noisy.length === SHOT_MAX_COUNT,
+        `a threshold set too low is capped at ${SHOT_MAX_COUNT} rather than producing hundreds of scenes`,
+        `${noisy.length}`);
+      ok(planShots([1], 0).length === 0, "a zero-length source produces no shots rather than a divide by zero", "");
+      ok(planShots([2, 99, -1, Number.NaN, "x"], 6).every((x) => x.startSeconds >= 0 && x.seconds > 0),
+        "and a cut past the end, before the start or not a number is dropped", "");
+
+      // ---- the door's guards
+      const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+      const act = route.slice(route.indexOf('case "repurpose"'), route.indexOf('case "plan"'));
+      ok(/mode !== "repurpose_video"/.test(act), "the action refuses a production that is not a Repurpose", "");
+      ok(/musicHostAllowed\(src\)/.test(act) && /musicRefusal\(src\)/.test(act),
+        "a source video is host-guarded at the door with the SAME check as the music bed and the generated clip", "");
+      ok(/!cap\.canRender/.test(act),
+        "and it refuses where ffmpeg cannot run instead of reporting no shots", "");
+      ok(/maxShots: MAX_SCENES_PER_WRITE/.test(act), "the scene ceiling is the store's own, not a second number", "");
+      ok(/finally \{[\s\S]{0,120}rm\(dir/.test(act), "and the downloaded copy is deleted whatever happens", "");
+
+      // ---- the director cuts from ONE copy
+      const dsrc = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+      ok(/sourcePath = got\.path/.test(dsrc) && /fetched ONCE/.test(dsrc),
+        "the production downloads the source once, not once per scene", "");
+      // INSIDE THE sceneArgs CALL, not merely somewhere in the file. The pixel
+      // proof above exercises the composer directly, because the director's own
+      // path fetches from storage and that fetch cannot be made here — so this
+      // string is the only thing standing between a correct composer and every
+      // scene being the opening shot. A bare identifier match would have been
+      // satisfied by the local variable's own declaration.
+      const callArgs = dsrc.slice(dsrc.indexOf("const { args } = sceneArgs({"), dsrc.indexOf("const r = await renderTo"));
+      ok(/videoPath,/.test(callArgs) && /sourceStartSeconds,/.test(callArgs),
+        "and hands each scene its own offset — the line whose absence makes every scene the opening shot",
+        `${callArgs.length} chars of the call inspected`);
+      ok(/!videoPath && routed && isPremiumMethod/.test(dsrc),
+        "a repurposed scene is never ALSO generated, which would pay a provider to throw the customer's footage away", "");
+
+      // ---- the surface
+      const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+      ok(/call\("repurpose"/.test(page), "the page calls the action", "");
+      ok(/active\.mode === "repurpose_video"/.test(page), "and offers the upload only on a Repurpose production", "");
+    } finally {
+      await rm(dirR, { recursive: true, force: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   head("Generated footage — the gateway the studio could not reach");
   // -------------------------------------------------------------------------
   {
