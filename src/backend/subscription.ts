@@ -254,11 +254,38 @@ export type Usage = {
   usersUsed?: number; brandsUsed?: number; socialUsed?: number; storagePct?: number; campaignsUsed?: number;
 };
 
-export function upgradeRecommendation(usage: Usage): { shouldUpgrade: boolean; signals: string[]; currentPlan: string; proposedPlan: string | null; note: string } {
+/**
+ * Which limits this call actually LOOKED AT.
+ *
+ * §230: every field on `Usage` is optional and every signal below is guarded by
+ * `!= null`, so a limit nobody supplied produces no signal — and `shouldUpgrade:
+ * false` with the note "Within plan limits" then means TWO different things that
+ * must never be confused: *we measured this and you are inside it*, and *nobody
+ * ever told us*. The second was being reported as the first, which is §144's
+ * lesson in a different module: a figure that implies a measurement nobody made.
+ *
+ * So the verdict now carries what was measured and what was not, and the note
+ * says so in words. A caller that supplies nothing gets "nothing was measured",
+ * not a clean bill of health.
+ */
+const USAGE_LIMITS = [
+  { field: "usersUsed", limit: "users", label: "user seats" },
+  { field: "brandsUsed", limit: "brands", label: "brands" },
+  { field: "socialUsed", limit: "socialAccounts", label: "social connections" },
+  { field: "storagePct", limit: null, label: "storage" },
+  { field: "campaignsUsed", limit: "campaigns", label: "campaigns" },
+] as const;
+
+export function upgradeRecommendation(usage: Usage): { shouldUpgrade: boolean; signals: string[]; currentPlan: string; proposedPlan: string | null; note: string; measured: string[]; unmeasured: string[] } {
   const idx = PLANS.findIndex((p) => p.id === usage.planId);
   const plan = PLANS[idx] ?? PLANS[1];
   const eco = planEconomics(plan);
   const signals: string[] = [];
+  const measured: string[] = [];
+  const unmeasured: string[] = [];
+  for (const l of USAGE_LIMITS) {
+    (usage[l.field] != null ? measured : unmeasured).push(l.label);
+  }
   if (usage.topUpSpendGbp != null && plan.monthlyGbp > 0 && usage.topUpSpendGbp > plan.monthlyGbp * 0.5 && (usage.monthsToppingUp ?? 0) >= 3)
     signals.push("Top-ups exceeded 50% of subscription for 3 months — a higher plan's included ACUs are cheaper.");
   if (usage.usersUsed != null && typeof plan.users === "number" && usage.usersUsed >= plan.users) signals.push("User-seat limit reached.");
@@ -272,10 +299,49 @@ export function upgradeRecommendation(usage: Usage): { shouldUpgrade: boolean; s
     signals,
     currentPlan: plan.name,
     proposedPlan: proposed ? proposed.name : null,
+    measured,
+    unmeasured,
+    // §230: the old second branch read "Within plan limits — no upgrade needed."
+    // for a call that had measured NOTHING, which is a clean bill of health
+    // issued without an examination. What is not measured is now said plainly,
+    // and only a call that measured every limit gets the unqualified sentence.
     note: signals.length
       ? `${signals.length} upgrade signal(s). Included ACUs on ${proposed?.name ?? "the next tier"} beat repeated top-ups; add-ons remain available to avoid a full upgrade for one small need. Current monthly ${eco.monthlyGbp ? `£${eco.monthlyGbp}` : "£0"}.`
-      : "Within plan limits — no upgrade needed.",
+      : measured.length === 0
+        ? `Nothing was measured: no usage figures were supplied, so this is not a statement that you are within your limits — it is a statement that ${unmeasured.join(", ")} were not looked at.`
+        : unmeasured.length
+          ? `Within plan limits for ${measured.join(", ")}. NOT measured: ${unmeasured.join(", ")} — this platform has no counter for ${unmeasured.length === 1 ? "that one" : "those"} yet, so no conclusion is drawn about ${unmeasured.length === 1 ? "it" : "them"}.`
+          : "Within plan limits on every limit this plan has — no upgrade needed.",
   };
+}
+
+/**
+ * The usage figures this platform can ACTUALLY COUNT for an owner, server-side.
+ *
+ * §230: `upgradeRecommendation` has existed with six signals and one caller — an
+ * API action no page in this product has ever invoked (`check:producers` found
+ * `brandsUsed`, `socialUsed`, `storagePct` and `campaignsUsed` read here and
+ * produced nowhere, and the only producer of any of them is a demo fixture). So
+ * the most reliable upsell moment in subscription software — the customer who
+ * has just hit a plan limit — has never once been detected.
+ *
+ * It counts ONLY what there is a real counter for, and omits the rest rather
+ * than inventing it: there is no seat management, no campaign registry and no
+ * storage metering in this build, so `usersUsed`, `campaignsUsed` and
+ * `storagePct` are left undefined and the verdict above reports them as not
+ * measured. A fabricated denominator is how §144 put "Projected inbox rate
+ * 96.8%" on a screen promising never a fake number.
+ */
+export async function countableUsage(uid: string, planId: string): Promise<Usage> {
+  const { listBrandsForOwner } = await import("@/backend/brand-store");
+  const { connectionStatus } = await import("@/backend/connections");
+  const brands = await listBrandsForOwner(uid);
+  let socialUsed = 0;
+  for (const b of brands) {
+    const statuses = await connectionStatus(b.id);
+    socialUsed += statuses.filter((s) => s.connected).length;
+  }
+  return { planId, brandsUsed: brands.length, socialUsed };
 }
 
 // ---------------------------------------------------------------------------

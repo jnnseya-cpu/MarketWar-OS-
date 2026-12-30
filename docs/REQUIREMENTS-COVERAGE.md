@@ -18702,3 +18702,131 @@ no producer at all. **`REUSED_ANIMATION` is still unreachable**: it is now
 reported as such instead of advertised as working, and the animation-reuse
 library that would make it real is a feature, not a wiring fix. 37 of the 41
 baseline entries remain untriaged and are frozen, not resolved.
+
+---
+
+## §230 — A clean bill of health issued without an examination
+
+### How this was found
+
+§229's gate left 37 untriaged baseline entries, which is debt it declared rather
+than hid. Working through them is what this section is: four now carry a reason
+established by reading the code, and two turned out to be a live defect with a
+direct commercial cost.
+
+### ❗ The defect
+
+`upgradeRecommendation` has six upgrade signals, every one guarded by `!= null`
+on an optional field. A caller that supplies nothing therefore fires nothing —
+and the old verdict answered that with:
+
+> "Within plan limits — no upgrade needed."
+
+That is **§144's lesson in a different module**: a statement that implies a
+measurement nobody made. `shouldUpgrade: false` meant two different things that
+must never be confused — *we measured this and you are inside it*, and *nobody
+ever told us* — and the API could not tell them apart.
+
+### ❗ And the whole engine was unreachable from the product
+
+`check:producers` found `brandsUsed`, `socialUsed`, `storagePct` and
+`campaignsUsed` read in this function and produced nowhere. Tracing the only
+caller:
+
+- `POST /api/subscription` with `action: "upgrade"`, reading `body.usage`
+- **no page in this product has ever invoked it** — `/choose-plan` and
+  `/dashboard/billing` both GET the route for plans and the wallet, and nothing
+  anywhere sends `action: "upgrade"`
+- the only producer of any of those fields in the entire repository is a **demo
+  fixture** (`demoSubscription`)
+
+So the most reliable upsell moment in subscription software — *the customer who
+has just hit a plan limit* — has never once been detected, for a platform with
+zero paying customers. That is the ninth capability found built and unreachable
+from the product (after transitions, captions, the music bed, the palette, the
+settings door, the premium gateway, the avatar gateway, the tier-5 ceiling and
+the client SDK exports).
+
+### ✅ The fix, in three parts
+
+**1. The verdict says what it looked at.** `measured` and `unmeasured` are now
+part of the answer, and the note is written from them. A call that measured
+nothing says so in those words and never claims no upgrade is needed.
+
+**2. The counts are made server-side, from the account.** `countableUsage(uid,
+planId)` counts brands via `listBrandsForOwner` and connections via
+`connectionStatus`. It takes **nothing from the client**, so a customer cannot
+report themselves inside their limits by sending different numbers — which is
+what `body.usage as Usage` allowed.
+
+**3. It counts only what there is a counter for.** There is no seat management,
+no campaign registry and no storage metering in this build, so `usersUsed`,
+`campaignsUsed` and `storagePct` are left **undefined** and reported as not
+measured. A fabricated denominator is precisely how §144 put "Projected inbox
+rate 96.8%" on a screen promising never a fake number.
+
+Measured end to end:
+
+| Input | Verdict |
+|---|---|
+| `{ planId: "free" }` | *"Nothing was measured… it is a statement that user seats, brands, social connections, storage, campaigns were not looked at."* |
+| `{ planId: "growth", brandsUsed: 1, socialUsed: 2 }` | *"Within plan limits for brands, social connections. NOT measured: user seats, storage, campaigns…"* |
+| `{ planId: "free", brandsUsed: 1, socialUsed: 1 }` | **2 signals, proposes Starter** |
+
+### ✅ And it has a surface
+
+The recommendation is computed in `GET /api/billing/wallet` — the call the
+billing page already makes — rather than behind an action a client has to think
+to invoke, and the plan comes off the wallet just read. `/dashboard/billing`
+shows an amber panel **only when a signal actually fired**, because a permanent
+"you could upgrade" banner is an advert and this is a measurement. The panel
+names what was not counted, so it never implies a limit was checked that has no
+meter. A counter that throws does not take the wallet down with it: the balance
+is what that route exists for.
+
+### Baseline movement
+
+| | Before | After |
+|---|---|---|
+| Broken chains | 41 | **39** |
+| Untriaged | 37 | **31** |
+
+The two that left had producers added. Four more now carry a verified reason:
+`Usage.storagePct` and `Usage.campaignsUsed` (no counter exists — reported as not
+measured rather than guessed), and `Clip.sourceStartFrame` and `Clip.transform`
+(read **only** by `validateTimeline`, which checks JSON arriving from outside, so
+they have no in-repo producer by design — the fourth false-positive shape, and
+the reason the baseline exists rather than a hard rule).
+
+**The gate caught its own fix**: giving `brandsUsed` and `socialUsed` producers
+made their baseline entries stale, and `check:producers` failed until they were
+removed.
+
+### Mutations run, both biting
+
+| Mutation | Result |
+|---|---|
+| Restore the old silent "within plan limits" | 2 tests fail |
+| `countableUsage` invents a storage figure | 1 test fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 15 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 24.4s |
+| `tests/subscription-margin.test.mjs` | **12 pass** (8 → 12) |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,807 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1546 items |
+
+### What this does NOT claim
+
+No real customer has hit a limit and seen the panel — there are none yet, and
+the counts need Firebase Admin to return anything but zero, so this was exercised
+against the demo path and by unit test, not against a live account. Three of the
+six signals remain permanently unmeasurable until something meters seats,
+campaigns and storage; they are now reported as such rather than silently absent.
+The `POST action: "upgrade"` path is left exactly as it was — it is documented on
+`/developers` and removing it would drop a published API.

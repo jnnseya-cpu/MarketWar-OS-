@@ -100,10 +100,13 @@ const BASELINE = {
   "/backend/search-dominance.ts OpportunityInputs.authorityPotential?": "not yet triaged",
   "/backend/search-dominance.ts OpportunityInputs.strategicImportance?": "not yet triaged",
   "/backend/search-dominance.ts OpportunityInputs.timeToImpact?": "not yet triaged",
-  "/backend/subscription.ts Usage.brandsUsed?": "not yet triaged",
-  "/backend/subscription.ts Usage.socialUsed?": "not yet triaged",
-  "/backend/subscription.ts Usage.storagePct?": "not yet triaged",
-  "/backend/subscription.ts Usage.campaignsUsed?": "not yet triaged",
+  // VERIFIED (§230). These two are read by `upgradeRecommendation` and there is
+  // no counter for either in this build — no storage metering, no campaign
+  // registry. `countableUsage` deliberately OMITS them rather than inventing a
+  // denominator, and the verdict reports them as not measured, so the page
+  // never implies a limit was checked that nothing can check.
+  "/backend/subscription.ts Usage.storagePct?": "no storage meter exists; reported as not measured rather than guessed",
+  "/backend/subscription.ts Usage.campaignsUsed?": "no campaign registry exists; reported as not measured rather than guessed",
   "/backend/video-budget.ts SceneCostInput.premiumProvider?": "not yet triaged",
   "/backend/video-director.ts ProduceOptions.musicVolume?": "not yet triaged",
   "/backend/video-qc.ts QcInput.loudnessStderr?": "not yet triaged",
@@ -114,8 +117,13 @@ const BASELINE = {
   "/shared/creative.ts ImageRoutingFactors.maximumProviderCost?": "not yet triaged",
   "/shared/defect-triage.ts StructuralSignal.providerRefused?": "not yet triaged",
   "/shared/market-exit.ts CountedDemand.recordedEnquiriesPerMonth?": "not yet triaged",
-  "/shared/video-timeline.ts Clip.sourceStartFrame?": "not yet triaged",
-  "/shared/video-timeline.ts Clip.transform?": "not yet triaged",
+  // VERIFIED (§230). Both are read ONLY by `validateTimeline`, which checks a
+  // timeline parsed from stored or posted JSON. A field whose job is to be
+  // validated on the way in has no in-repo producer BY DESIGN — the producer is
+  // the client. This is the fourth false-positive shape the gate has, and it is
+  // why the baseline exists rather than a hard rule.
+  "/shared/video-timeline.ts Clip.sourceStartFrame?": "wire input — read only by validateTimeline, which validates JSON arriving from outside",
+  "/shared/video-timeline.ts Clip.transform?": "wire input — read only by validateTimeline, which validates JSON arriving from outside",
 };
 
 function walk(d, a = []) {

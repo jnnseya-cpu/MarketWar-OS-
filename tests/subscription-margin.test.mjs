@@ -193,3 +193,62 @@ test("WHAT NO ACU FUNDS IS WRITTEN DOWN, so the 95% is not read as the whole pic
   // And storage beyond the plan is sold, not absorbed.
   assert.ok(Object.keys(sub.ADDONS.storageGbp).length >= 3, "extra storage must have a price");
 });
+
+// ---------------------------------------------------------------------------
+// §230: A CLEAN BILL OF HEALTH ISSUED WITHOUT AN EXAMINATION.
+//
+// `upgradeRecommendation` has six signals, every one guarded by `!= null` on an
+// optional field. So a caller that supplies nothing fires nothing — and the old
+// verdict answered that with "Within plan limits — no upgrade needed.", which is
+// §144's lesson in a different module: a statement that implies a measurement
+// nobody made. `shouldUpgrade: false` meant two different things and the API
+// could not tell them apart.
+//
+// `check:producers` is what surfaced it: four of this function's inputs are read
+// here and produced NOWHERE, and its only caller is a POST action that no page in
+// this product has ever invoked.
+// ---------------------------------------------------------------------------
+test("a verdict that measured nothing does not report being within plan limits", async () => {
+  const { upgradeRecommendation } = await import("@/backend/subscription");
+  const v = upgradeRecommendation({ planId: "free" });
+  assert.equal(v.shouldUpgrade, false);
+  assert.deepEqual(v.measured, [], "nothing was supplied, so nothing can be measured");
+  assert.ok(v.unmeasured.length >= 5, "every limit should be reported as unmeasured");
+  assert.match(v.note, /Nothing was measured/i);
+  assert.doesNotMatch(v.note, /no upgrade needed/i,
+    "a call that looked at nothing must never say an upgrade is not needed");
+});
+
+test("a verdict that measured some limits says which it did not", async () => {
+  const { upgradeRecommendation } = await import("@/backend/subscription");
+  const v = upgradeRecommendation({ planId: "growth", brandsUsed: 1, socialUsed: 2 });
+  assert.equal(v.shouldUpgrade, false, "1 brand and 2 connections are inside Growth");
+  assert.deepEqual(v.measured, ["brands", "social connections"]);
+  assert.ok(v.unmeasured.includes("storage") && v.unmeasured.includes("campaigns"));
+  assert.match(v.note, /NOT measured/);
+});
+
+test("a real limit breach still fires, and proposes the next plan up", async () => {
+  const { upgradeRecommendation } = await import("@/backend/subscription");
+  // Free allows 1 brand and 1 social account; being AT the limit is the trigger.
+  const v = upgradeRecommendation({ planId: "free", brandsUsed: 1, socialUsed: 1 });
+  assert.equal(v.shouldUpgrade, true);
+  assert.equal(v.proposedPlan, "Starter");
+  assert.equal(v.signals.length, 2);
+});
+
+test("the usage counts come from the account, never from the client", async () => {
+  const { countableUsage } = await import("@/backend/subscription");
+  const u = await countableUsage("probe-owner-230", "free");
+  assert.equal(u.planId, "free");
+  // Counted, so present even at zero — a missing key and a zero mean different
+  // things to every `!= null` guard in the verdict.
+  assert.equal(typeof u.brandsUsed, "number");
+  assert.equal(typeof u.socialUsed, "number");
+  // NOT invented. There is no seat management, campaign registry or storage
+  // meter in this build, and a fabricated denominator is exactly what §144
+  // forbade after "Projected inbox rate 96.8%" reached a screen.
+  assert.equal(u.usersUsed, undefined);
+  assert.equal(u.campaignsUsed, undefined);
+  assert.equal(u.storagePct, undefined);
+});
