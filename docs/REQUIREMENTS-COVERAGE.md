@@ -16642,3 +16642,116 @@ it compares the two wallets with each other instead.
 | `npm run drive:video-studio` | ALL CHECKS PASSED |
 | `tests/video-studio.test.mjs` | **90 pass, 0 fail** (85 → 90) |
 | Full `npm test` | **2,696 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+---
+
+## §214 — Transitions: the field stored on every scene and rendered on none
+
+Phase 3's first item, and it turned out to be a defect rather than a feature.
+
+### What was wrong
+
+Every scene has carried a `transition` since Phase 1. `video-timeline.ts`
+declares six kinds and validates them. The scene-patch route lists `transition`
+among the fields a customer may set. And `assembleArgs` emitted a flat
+`concat=n=N:v=1:a=1` **whatever the field said**.
+
+So a customer could set `crossfade`, have it accepted and stored, and be given a
+hard cut, with nothing anywhere saying so. A promise made and not kept is worse
+than a field that does not exist — which under the additive law means
+implementing the upgrade, not removing the field.
+
+### ✅ What now happens
+
+`xfadeFor()` maps a kind to its ffmpeg filter — `crossfade→fade`,
+`fade-through-black→fadeblack`, `dip-to-white→fadewhite`, `wipe→wiperight`,
+`slide→slideleft`, `cut→null`. `transitionPlan()` turns the scenes' stored kinds
+into **one entry per join** (the last scene's is dropped: there is nothing after
+it), clamped against the **measured** segment durations. `assembleArgs` builds an
+`xfade` chain in place of the concat.
+
+Two things decide whether this is safe, and both are the reason it took as long
+as it did:
+
+**1. A TRANSITION SHORTENS THE VIDEO.** Overlapping two shots by `d` removes `d`
+from the running time, once per join. `assembledSeconds()` is the **single
+function** the renderer and the quality gate both use, because two independent
+calculations of that number is precisely how a correct video gets failed by its
+own instrument — the mistake §211 and §213 each made once.
+
+**2. THE AUDIO MUST FADE BY THE SAME AMOUNT.** `acrossfade` with the same
+duration as the `xfade`. Fading the picture while butt-joining the sound puts
+every later word after the mouth that says it, by the total of every overlap so
+far. This is an A/V sync defect that plays fine for the first scene and gets
+worse all the way down.
+
+The offset arithmetic: after `k` joins the timeline is the sum of the first `k+1`
+segments less the `k` overlaps already spent, so the k-th xfade starts that far
+in, minus its own duration. Getting it wrong does not error — it drifts.
+
+### ✅ The security boundary, which this field now crosses
+
+`VideoScene.transition` is a plain `string` a customer sets through the API, and
+it now selects a name that goes **inside a filtergraph**. Two independent guards:
+the route refuses anything not in `TRANSITION_KINDS` with a 400, and `xfadeFor`
+returns null for everything it does not recognise — so even a value written
+straight into the store degrades to a cut rather than becoming filter syntax.
+Driven against `fade;drawtext=text=pwned`, `fade'`, `$(id)`, `` `id` ``,
+`../../etc/passwd`, `FADE`, `"crossfade "`, `null`, `7`, `{}` and `[]`.
+
+### ❌ AND THE DOOR THAT MATTERED WAS DROPPING THE FIELD
+
+Caught before shipping, by checking the second path rather than assuming it. The
+**scene-patch** route was validated — while the **storyboard** write builds each
+scene explicitly and **left `transition` out altogether**. The picker added to
+the page would have been silently discarded, and every customer who chose a
+crossfade would have been given a cut. One door guarded, the other open: this
+repository's oldest defect class, and the storyboard is the door the product
+actually uses.
+
+### ✅ The surface
+
+A per-scene picker on the storyboard editor, disabled on the last row (nothing
+to join to), defaulting to **cut** — a transition on every join is the look of a
+template. A test keeps the page's list and `TRANSITION_KINDS` in step, in both
+directions.
+
+### Verification — measured, not asserted
+
+`drive:video-studio` renders a real four-scene production with one of each
+family plus a deliberate cut:
+
+| | |
+|---|---|
+| Scenes | 2.70 × 4 = **10.80s** |
+| Plan | crossfade, fade-through-black, wipe (the 4th scene's cut dropped) |
+| Predicted after overlaps | **9.6s** |
+| **The file** | **9.637s**, within the derived 0.119s tolerance |
+| Not a concat | 9.637s is **not** 10.80s — only an xfade chain lands there |
+| Audio | container is 9.637s, so the sound was crossfaded too |
+| Quality gate | **passed** the shortened video |
+
+### ✅ Mutation-proven, five ways
+
+| Mutation | Result |
+|---|---|
+| The director stops passing the plan (pre-fix behaviour) | **the quality gate fails the production on duration** |
+| `assembledSeconds` forgets the shortening | gate fails it |
+| The picture crossfades but the sound is butt-joined | gate fails it — the A/V sync claim is real |
+| The storyboard drops the field again | the boundary test fails by name |
+| The picker offers a seventh kind | the parity test fails |
+
+An all-cut production renders **byte-identical** args to the previous version —
+asserted, because the additive law means nothing already delivered may change.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED |
+| `npm run drive:render-node` | 69 proven, 0 broken |
+| `tests/video-studio.test.mjs` | **103 pass, 0 fail** (90 → 103) |
+| Full `npm test` | **2,709 tests, 12 fail — IDENTICAL to the DNS baseline** |

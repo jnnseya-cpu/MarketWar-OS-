@@ -23,7 +23,8 @@ import { renderCapability, probeFile } from "../src/backend/video-render-local.t
 import { sceneSecondsFromAudio } from "../src/backend/video-compose.ts";
 import { durationTolerance } from "../src/backend/video-qc.ts";
 import { routeProduction } from "../src/shared/animation-router.ts";
-import { validateTimeline } from "../src/shared/video-timeline.ts";
+import { validateTimeline, TRANSITION_KINDS } from "../src/shared/video-timeline.ts";
+import { transitionPlan, assembledSeconds, xfadeFor } from "../src/backend/video-compose.ts";
 
 let failures = 0;
 const ok = (cond, label, detail = "") => {
@@ -415,6 +416,113 @@ async function main() {
     delete process.env.ELEVENLABS_BASE_URL;
     delete process.env.ELEVENLABS_API_KEY;
     await rm(dirN, { recursive: true, force: true });
+  }
+
+  // -------------------------------------------------------------------------
+  head("Transitions — the field that was stored on every scene and rendered on none");
+  // -------------------------------------------------------------------------
+  {
+    // WHAT WAS WRONG. Every scene has carried a `transition` since Phase 1, the
+    // timeline schema validated six kinds, and the scene-patch route accepted
+    // them — while the assembler emitted a hard `concat` whatever the field
+    // said. A customer could set `crossfade`, have it stored, and get a cut.
+    //
+    // The proof that a transition really happened is the RUNNING TIME. Two shots
+    // overlapped by 0.4s are 0.4s shorter than the same two butt-joined, and
+    // nothing else about the pipeline shortens a video. A concat would come out
+    // at the full sum; this must not.
+    const dirT = await mkdtemp(join(tmpdir(), "mw-drive-xfade-"));
+    try {
+      const { creditAcus } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const TB = "brand_drive_xfade";
+      await creditAcus(await walletIdForBrand(TB), 20_000);
+      const made = await createProject({
+        brandId: TB, orgId: "org_drive_xfade", title: "Transitions", mode: "marketing_video",
+        brief: "Four scenes, three different joins and one deliberate cut.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 8, qualityMode: "economy",
+      });
+      ok(Boolean(made.ok && made.project), "a production was created for the transition case", made.error || "");
+
+      if (made.ok && made.project) {
+        const pid = made.project.id;
+        // One of each family, plus a cut, so a single hard-coded filter name
+        // cannot satisfy this section.
+        const kinds = ["crossfade", "fade-through-black", "wipe", "cut"];
+        await putScenes(pid, TB, [0, 1, 2, 3].map((i) => ({
+          order: i, objective: `P${i}`, description: `P${i}`,
+          narration: `This is scene number ${i + 1}.`, visualPrompt: `card ${i}`,
+          cameraMove: "hold", cameraMoveWanted: false, motion: "none", characters: 0,
+          speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: 2, estimatedAcu: 0, assetIds: [], transition: kinds[i],
+        })));
+        await authorise(pid, TB, 8000);
+        await patchProject(pid, TB, { state: "PLANNING" });
+        await patchProject(pid, TB, { state: "QUEUED" });
+
+        let out = null;
+        for (let i = 0; i < 12; i++) {
+          out = await produce({ brandId: TB, projectId: pid, workDir: dirT, maxScenes: 2 });
+          if (out.status !== "rendered_scenes") break;
+        }
+        ok(out?.status === "completed", "the transitioned production finished",
+          `${out?.status} — ${String(out?.message || "").slice(0, 90)}`);
+
+        const scenes = await listScenes(pid, TB);
+        const segs = scenes.map((sc) => sc.actualSeconds ?? sc.targetSeconds);
+        const plan = transitionPlan(scenes.map((sc) => sc.transition), segs);
+        const raw = segs.reduce((a, b) => a + b, 0);
+        const expect = assembledSeconds(segs, plan);
+
+        ok(plan.filter((t) => t.kind !== "cut").length === 3,
+          "three real joins were planned and the fourth scene's cut was dropped",
+          plan.map((t) => t.kind).join(", "));
+        ok(expect < raw - 1,
+          "the plan predicts a SHORTER video than the sum of its scenes",
+          `${expect}s against ${raw.toFixed(2)}s of scenes`);
+
+        // THE EVIDENCE. A concat would land on `raw`; only an xfade chain that
+        // actually ran lands on `expect`.
+        const got = Number(out?.seconds || 0);
+        const tol = durationTolerance({ segments: segs.length, fps: 30 });
+        ok(Math.abs(got - expect) <= tol,
+          "AND THE FILE IS THAT LENGTH — the overlaps really happened",
+          `${got}s against ${expect}s expected, tolerance ${tol.toFixed(3)}s`);
+        ok(Math.abs(got - raw) > tol,
+          "and it is NOT the length a hard concat would have produced",
+          `${got}s against ${raw.toFixed(2)}s`);
+
+        // A/V SYNC, which is the thing a half-done transition breaks. The video
+        // is crossfaded and the audio must be crossfaded by the SAME amount: if
+        // the sound were butt-joined instead, the audio stream would still run
+        // the full `raw` length and every later word would sit after the mouth
+        // that says it, by the total of every overlap so far.
+        const probe = await probeFile(out?.outputPath || "");
+        ok(Boolean(probe), "the finished file probes", probe ? "" : "unreadable");
+        if (probe) {
+          ok(Math.abs(probe.durationSec - expect) <= tol,
+            "THE AUDIO WAS CROSSFADED TOO — the container is not the un-overlapped length",
+            `${probe.durationSec}s against ${expect}s`);
+        }
+        ok(out?.qc?.pass === true,
+          "and the quality gate PASSED the shortened video rather than failing it for being short",
+          `pass=${out?.qc?.pass} notes=${JSON.stringify(out?.qc?.notes || [])}`);
+      }
+    } finally {
+      await rm(dirT, { recursive: true, force: true });
+    }
+
+    // The security boundary. This value is a customer-settable string that now
+    // selects an ffmpeg filter name, so nothing outside the list may map.
+    ok(xfadeFor("crossfade") === "fade", "a known kind maps to its filter");
+    ok(xfadeFor("cut") === null, "a cut maps to no filter at all");
+    for (const hostile of ["fade;drawtext=text=x", "../../etc/passwd", "fade'", "", null, 7, {}]) {
+      ok(xfadeFor(hostile) === null, `and ${JSON.stringify(hostile)} maps to NOTHING`);
+    }
+    ok(TRANSITION_KINDS.every((k) => k === "cut" || typeof xfadeFor(k) === "string"),
+      "every kind the schema advertises is actually renderable",
+      TRANSITION_KINDS.join(", "));
   }
 
   await rm(dir, { recursive: true, force: true });

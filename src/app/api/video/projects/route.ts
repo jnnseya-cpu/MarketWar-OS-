@@ -16,6 +16,8 @@ import { rateLimit, clientKey } from "@/backend/guard";
 import { voiceConfigured } from "@/backend/voice";
 import { enqueueStudioProduction } from "@/backend/video-jobs";
 import { ACTION_COST_ACU } from "@/backend/wallet";
+import { isTransitionKind } from "@/backend/video-compose";
+import { TRANSITION_KINDS } from "@/shared/video-timeline";
 
 // THE VIDEO STUDIO — the customer-facing contract.
 //
@@ -152,6 +154,15 @@ export async function POST(req: NextRequest) {
       }
       // The scene fields are CUSTOMER TEXT. They are stored as data and reach the
       // renderer only as a file path or subtitle text — never a command line.
+      //
+      // WITH ONE EXCEPTION, AND IT IS CHECKED: `transition` selects an ffmpeg
+      // `xfade` name, so it is the one scene field that becomes part of a
+      // filtergraph. It is validated against `TRANSITION_KINDS` here, exactly as
+      // on the scene-patch path — and this door was the one that mattered,
+      // because the storyboard mapping builds each scene explicitly and
+      // DROPPED the field altogether: the picker on the page would have been
+      // silently discarded and every customer who chose a crossfade would have
+      // been given a cut.
       const written = await putScenes(p.id, brandId, raw.map((r, i) => {
         const o = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
         const str = (k: string) => (typeof o[k] === "string" ? (o[k] as string) : "");
@@ -170,6 +181,7 @@ export async function POST(req: NextRequest) {
           graphics: o.graphics === true,
           physicalInteraction: o.physicalInteraction === true,
           targetSeconds: num("targetSeconds", 4),
+          transition: isTransitionKind(o.transition) ? o.transition : "cut",
           estimatedAcu: 0,
           assetIds: Array.isArray(o.assetIds) ? (o.assetIds as unknown[]).filter((a): a is string => typeof a === "string") : [],
         };
@@ -185,6 +197,22 @@ export async function POST(req: NextRequest) {
       const allowed = ["objective", "description", "narration", "visualPrompt", "cameraMove", "captionInstruction", "targetSeconds", "transition"];
       const patch: Record<string, unknown> = {};
       for (const k of allowed) if (k in patchRaw) patch[k] = patchRaw[k];
+
+      // THE TRANSITION IS CHECKED AGAINST THE LIST, NOT STORED AS TYPED.
+      // It used to be accepted as any string at all, which was harmless only
+      // while nothing rendered it: the assembler emitted a hard cut whatever the
+      // field said. Now that a transition really is rendered, this value picks an
+      // `xfade` name that goes INSIDE a filtergraph, so an unrecognised string is
+      // refused here — and `xfadeFor` independently maps only known kinds, so
+      // even a value written straight into the store degrades to a cut rather
+      // than becoming filter syntax.
+      if ("transition" in patch && !isTransitionKind(patch.transition)) {
+        return NextResponse.json(
+          { error: `"${String(patch.transition)}" is not a transition. Choose one of: ${TRANSITION_KINDS.join(", ")}.` },
+          { status: 400 },
+        );
+      }
+
       const r = await patchScene(s("projectId"), s("sceneId"), brandId, patch);
       if (!r.ok) return NextResponse.json({ error: r.error }, { status: 404 });
       return NextResponse.json({ scene: r.scene, invalidated: r.invalidated });

@@ -51,6 +51,7 @@ if (typeof window !== "undefined") {
 //     cuts, and `CAMERA_MOVES` below is the complete list of what works today.
 
 import { VIDEO_ENCODE, AUDIO_ENCODE, escapeFilterPath } from "@/backend/ffmpeg-recipes";
+import { TRANSITION_KINDS, type TransitionKind } from "@/shared/video-timeline";
 
 export class ComposeError extends Error {}
 
@@ -287,7 +288,126 @@ export type Assembly = {
   /** Burn these captions into the frame. SRT text, written to disk by the caller. */
   subtitlePath?: string;
   outputPath: string;
+  /**
+   * How each JOIN is made, in order: `transitions[i]` is the join between
+   * segment i and segment i+1, so there is one fewer of these than there are
+   * segments. Omitted, or all `cut`, and the joins are hard cuts.
+   */
+  transitions?: SceneTransition[];
+  /**
+   * Each segment's measured duration, in seconds, in order. REQUIRED for any
+   * non-cut transition: `xfade` is positioned by an absolute offset into the
+   * timeline, so the chain cannot be built without knowing how long each piece
+   * is. The caller has these already — the assembler probes every segment
+   * before joining.
+   */
+  segmentSeconds?: number[];
 };
+
+// ------------------------------------------------------------- transitions
+//
+// A transition is stored on every scene and, until now, rendered on none of
+// them: the schema validated six kinds, the API accepted them as a scene patch,
+// and the assembler emitted a hard `concat` whatever was asked for. A promise
+// made and not kept is worse than a field that does not exist, so this is the
+// upgrade rather than a removal of the field.
+//
+// TWO THINGS DECIDE WHETHER THIS IS SAFE.
+//
+//  1. THE STRING REACHES FFMPEG. `VideoScene.transition` is a plain `string`
+//     that a customer sets through the scene-patch route, and an xfade name
+//     goes INTO a filtergraph. Nothing but a member of `TRANSITION_KINDS` may
+//     ever be mapped, and `xfadeFor` returns null for everything else — so an
+//     unknown value degrades to a cut instead of becoming filter syntax.
+//  2. A TRANSITION SHORTENS THE VIDEO. Overlapping two shots by `d` seconds
+//     removes `d` from the running time, once per join. Video and audio are
+//     crossfaded together with the SAME duration so they cannot drift apart,
+//     and `assembledSeconds()` is the single function both the renderer and the
+//     quality gate use to say how long the result should be. Two independent
+//     calculations of that number is precisely how a correct video gets failed
+//     by its own instrument.
+
+/** What a scene's `transition` means at the join after it. */
+export type SceneTransition = { kind: TransitionKind; seconds: number };
+
+/** The default overlap: long enough to read as deliberate, short enough to keep pace. */
+export const DEFAULT_TRANSITION_SECONDS = 0.4;
+
+/**
+ * The ffmpeg `xfade` name for a kind, or null for a hard cut.
+ *
+ * An unknown string returns null. That is the security boundary: this is the
+ * only place a stored transition becomes filter syntax, and it cannot pass
+ * through anything it does not recognise.
+ */
+export function xfadeFor(kind: unknown): string | null {
+  switch (kind) {
+    case "crossfade": return "fade";
+    case "fade-through-black": return "fadeblack";
+    case "dip-to-white": return "fadewhite";
+    case "wipe": return "wiperight";
+    case "slide": return "slideleft";
+    case "cut": return null;
+    default: return null;
+  }
+}
+
+/** True when a stored value is one of the kinds the schema allows. */
+export function isTransitionKind(v: unknown): v is TransitionKind {
+  return typeof v === "string" && (TRANSITION_KINDS as string[]).includes(v);
+}
+
+/**
+ * Turn the scenes' stored transitions into one entry per JOIN, clamped so the
+ * overlap cannot eat the shots it joins.
+ *
+ * The last scene's transition is dropped: there is nothing after it to join to.
+ * An overlap is capped at a third of the shorter of the two adjacent segments,
+ * because an xfade as long as its own input produces a shot that is never on
+ * screen alone — and ffmpeg does not refuse it, it just renders mush.
+ */
+export function transitionPlan(
+  kinds: readonly unknown[],
+  segmentSeconds: readonly number[],
+  seconds = DEFAULT_TRANSITION_SECONDS,
+): SceneTransition[] {
+  const joins = Math.max(0, segmentSeconds.length - 1);
+  const want = Math.max(0, Number(seconds) || 0);
+  const out: SceneTransition[] = [];
+  for (let i = 0; i < joins; i++) {
+    const raw = kinds[i];
+    const kind: TransitionKind = isTransitionKind(raw) ? raw : "cut";
+    if (kind === "cut" || !xfadeFor(kind)) { out.push({ kind: "cut", seconds: 0 }); continue; }
+    const shorter = Math.min(Number(segmentSeconds[i]) || 0, Number(segmentSeconds[i + 1]) || 0);
+    const cap = Math.max(0, shorter / 3);
+    const d = Math.min(want, cap);
+    // Below a couple of frames it is not a transition, it is a glitch.
+    out.push(d >= 0.08 ? { kind, seconds: r2(d) } : { kind: "cut", seconds: 0 });
+  }
+  return out;
+}
+
+/** True when any join is something other than a hard cut. */
+export function hasRealTransition(ts: readonly SceneTransition[] | undefined): boolean {
+  return Boolean(ts && ts.some((t) => t.kind !== "cut" && t.seconds > 0));
+}
+
+/**
+ * How long the assembled video will be.
+ *
+ * THE ONE FUNCTION BOTH SIDES USE. The renderer overlaps the shots and the
+ * quality gate checks the running time; if each worked the length out for
+ * itself, every transitioned video would be failed by the gate for being
+ * exactly as short as it was asked to be.
+ */
+export function assembledSeconds(
+  segmentSeconds: readonly number[],
+  transitions?: readonly SceneTransition[],
+): number {
+  const total = segmentSeconds.reduce((n, v) => n + (Number(v) || 0), 0);
+  const lost = (transitions || []).reduce((n, t) => n + (t.kind === "cut" ? 0 : Number(t.seconds) || 0), 0);
+  return Math.max(0, r2(total - lost));
+}
 
 /**
  * Concatenate scenes into the finished video, normalising every input first.
@@ -326,7 +446,54 @@ export function assembleArgs(a: Assembly): { args: string[]; label: string } {
     parts.push(`[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a${i}]`);
     concatIn.push(`[v${i}][a${i}]`);
   });
-  parts.push(`${concatIn.join("")}concat=n=${segs.length}:v=1:a=1[vcat][acat]`);
+  // ---- the joins. A hard concat unless a real transition was asked for.
+  const plan = (a.transitions || []).slice(0, Math.max(0, segs.length - 1));
+  if (hasRealTransition(plan)) {
+    const durs = a.segmentSeconds || [];
+    if (durs.length < segs.length) {
+      throw new ComposeError(
+        "A transition needs every segment's measured duration — an xfade is placed at an absolute offset, so the chain cannot be built without them.",
+      );
+    }
+
+    // THE OFFSET ARITHMETIC, which is the whole of this. After k joins the
+    // timeline is (sum of the first k+1 segments) minus (the k overlaps already
+    // spent), so the k-th xfade starts that far in, less its own duration.
+    // Getting this wrong does not error — it renders a video that drifts further
+    // out of step with every join, which is why §N below measures the result.
+    let vPrev = "[v0]";
+    let aPrev = "[a0]";
+    let timeline = Number(durs[0]) || 0;
+    for (let i = 1; i < segs.length; i++) {
+      const t = plan[i - 1] || { kind: "cut" as TransitionKind, seconds: 0 };
+      const name = t.kind === "cut" ? null : xfadeFor(t.kind);
+      const d = name ? Math.max(0, Number(t.seconds) || 0) : 0;
+      const vNext = `[vx${i}]`;
+      const aNext = `[ax${i}]`;
+
+      if (!name || d <= 0) {
+        // A cut inside an otherwise transitioned production: a two-input concat
+        // keeps the chain in one shape rather than branching the graph.
+        parts.push(`${vPrev}[v${i}]concat=n=2:v=1:a=0${vNext}`);
+        parts.push(`${aPrev}[a${i}]concat=n=2:v=0:a=1${aNext}`);
+        timeline += Number(durs[i]) || 0;
+      } else {
+        const offset = Math.max(0, r2(timeline - d));
+        parts.push(`${vPrev}[v${i}]xfade=transition=${name}:duration=${r2(d)}:offset=${offset}${vNext}`);
+        // The audio is crossfaded with THE SAME duration. Fading the picture
+        // while butt-joining the sound would put every later word out of step
+        // with the mouth that says it, by the total of every overlap so far.
+        parts.push(`${aPrev}[a${i}]acrossfade=d=${r2(d)}:c1=tri:c2=tri${aNext}`);
+        timeline = r2(timeline + (Number(durs[i]) || 0) - d);
+      }
+      vPrev = vNext;
+      aPrev = aNext;
+    }
+    parts.push(`${vPrev}null[vcat]`);
+    parts.push(`${aPrev}anull[acat]`);
+  } else {
+    parts.push(`${concatIn.join("")}concat=n=${segs.length}:v=1:a=1[vcat][acat]`);
+  }
 
   let vOut = "[vcat]";
   let aOut = "[acat]";
@@ -379,7 +546,11 @@ export function assembleArgs(a: Assembly): { args: string[]; label: string } {
 
   return {
     args,
-    label: `Assembling ${segs.length} scene(s)${a.music?.path ? " with a music bed" : ""}${a.subtitlePath ? " and burnt-in captions" : ""}`,
+    label:
+      `Assembling ${segs.length} scene(s)` +
+      (hasRealTransition(plan) ? ` with ${plan.filter((t) => t.kind !== "cut").length} transition(s)` : "") +
+      (a.music?.path ? " with a music bed" : "") +
+      (a.subtitlePath ? " and burnt-in captions" : ""),
   };
 }
 
