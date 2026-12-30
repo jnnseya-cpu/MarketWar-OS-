@@ -1783,3 +1783,129 @@ test("audio uploads go through the EXISTING brand-assets route, not a second one
   assert.match(page, /\/api\/brand-assets/, "and the page must use it rather than a new endpoint");
   assert.match(page, /musicUrl: musicUrl \|\| undefined/);
 });
+
+// ---------------------------------------------------------------------------
+// §218 — the brand's own colours, on its own videos. The FOURTH module found in
+// this state: `produce()` has taken a `palette` since Phase 2, the frame
+// renderer derives the entire picture from it, and the product's only caller
+// never set it — so every video came out in a hardcoded blue.
+// ---------------------------------------------------------------------------
+
+test("normaliseHex accepts the two real shapes and nothing else", async () => {
+  const { normaliseHex } = await import("../src/shared/video-palette.ts");
+  assert.equal(normaliseHex("#A1B2C3"), "#a1b2c3");
+  assert.equal(normaliseHex("a1b2c3"), "#a1b2c3");
+  // Brand documents use the shorthand freely.
+  assert.equal(normaliseHex("#abc"), "#aabbcc");
+  // These strings end up inside SVG markup, and this repository has already
+  // shipped a stored XSS through an SVG canvas once.
+  for (const junk of [
+    "red", "rgb(1,2,3)", "#12345", "#1234567", "#gggggg",
+    "</svg><script>alert(1)</script>", "#fff onload=x", "", "   ",
+    null, undefined, 7, {}, [],
+  ]) {
+    assert.equal(normaliseHex(junk), null, `${JSON.stringify(junk)} must not be read as a colour`);
+  }
+});
+
+test("saturation is measured RELATIVE to brightness, so a navy is not a neutral", async () => {
+  const { saturation, usableAsPrimary } = await import("../src/shared/video-palette.ts");
+  // THE DEFECT THE DRIVER CAUGHT. The first version divided the channel spread
+  // by 255, which penalises dark colours because their spread is inherently
+  // small: #0f172a scored 0.106, fell under the threshold, and a brand whose
+  // colour is navy would have been painted in the hardcoded blue exactly as
+  // before — the defect this whole section exists to remove, surviving the fix.
+  assert.ok(saturation("#0f172a") > 0.5, `navy scored ${saturation("#0f172a")}`);
+  assert.equal(usableAsPrimary("#0f172a").ok, true, "a deep navy is a brand colour");
+  // And the neutrals still go.
+  assert.equal(saturation("#ffffff"), 0);
+  assert.equal(saturation("#808080"), 0);
+  assert.equal(saturation("#000000"), 0, "pure black has no hue to measure, and must not divide by zero");
+  assert.ok(saturation("#f8fafc") < 0.05);
+});
+
+test("a frame's primary is the first USABLE colour, not the first listed", async () => {
+  const { paletteFromColours } = await import("../src/shared/video-palette.ts");
+  // A brand palette very often lists its background white first. Taking
+  // colours[0] would paint a white video.
+  const c = paletteFromColours(["#ffffff", "#f1f5f9", "#e11d48", "#0f766e"], "#f59e0b", "measured");
+  assert.equal(c?.palette.primary, "#e11d48");
+  assert.equal(c?.palette.secondary, "#0f766e");
+  assert.equal(c?.palette.accent, "#f59e0b");
+  assert.equal(c?.skipped.length, 2, "and the neutrals are reported, not silently dropped");
+  assert.ok(c?.skipped.every((s) => s.why), "each with a reason");
+});
+
+test("nothing usable means the director KEEPS ITS DEFAULT", async () => {
+  const { paletteFromColours, paletteFromIdentity } = await import("../src/shared/video-palette.ts");
+  // A brand with no colours on file is not a reason to render a white video.
+  assert.equal(paletteFromColours(["#ffffff", "#000000", "#808080"], undefined, "measured"), null);
+  assert.equal(paletteFromColours([], undefined, "measured"), null);
+  assert.equal(paletteFromColours(undefined, undefined, "measured"), null);
+  assert.equal(paletteFromIdentity(null), null);
+  assert.equal(paletteFromIdentity({ brandId: "b", updatedAt: "" }), null);
+});
+
+test("an accent stands in when it is the brand's only real colour", async () => {
+  const { paletteFromColours } = await import("../src/shared/video-palette.ts");
+  const c = paletteFromColours(["#ffffff", "#9ca3af"], "#ea580c", "supplied");
+  assert.equal(c?.palette.primary, "#ea580c");
+});
+
+test("mood is derived from the colour, not assumed", async () => {
+  const { paletteFromColours } = await import("../src/shared/video-palette.ts");
+  // The frame builds its ground by shifting the primary towards black in a dark
+  // mood and towards white in a light one, so a pale brand colour on a dark
+  // ground reads as a mistake.
+  assert.equal(paletteFromColours(["#0f172a"], undefined, "measured")?.palette.mood, "dark");
+  assert.equal(paletteFromColours(["#fde047"], undefined, "measured")?.palette.mood, "light");
+});
+
+test("provenance is reported at its WEAKEST", async () => {
+  const { paletteFromIdentity } = await import("../src/shared/video-palette.ts");
+  // brand-identity's own rule: a generated value is "a proposal, not a fact
+  // about the business". A report that overstates it is worse than one that
+  // understates it.
+  const mixed = paletteFromIdentity({
+    brandId: "b", updatedAt: "",
+    colours: { value: ["#e11d48"], source: "measured" },
+    accent: { value: "#f59e0b", source: "generated" },
+  });
+  assert.equal(mixed?.source, "generated");
+  const measured = paletteFromIdentity({
+    brandId: "b", updatedAt: "", colours: { value: ["#e11d48"], source: "measured" },
+  });
+  assert.equal(measured?.source, "measured");
+});
+
+test("the director resolves the brand palette ITSELF, so the render node gets it too", async () => {
+  // Resolving at the API door would leave a render that happens on a worker
+  // container generic — the §211 shape, working everywhere except where it
+  // ships.
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /paletteFromIdentity\(await getIdentity\(project\.brandId\)\)/);
+  // And the hardcoded default survives ONLY as the last resort.
+  assert.match(src, /brandPalette\?\.palette[\s\S]{0,400}primary: "#1d4ed8"/);
+});
+
+test("the production reports the colours it painted with, and their standing", async () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /palette: brandPalette[\s\S]{0,160}source: brandPalette\.source/);
+  assert.match(src, /paletteNote\(brandPalette\)/, "and it must reach the message a customer reads");
+});
+
+test("a hostile colour from the identity store cannot reach the SVG", async () => {
+  // The frame renderer validates on its own side and falls back — that is the
+  // layer that actually closes the injection path. This asserts it is still
+  // there, because the palette now carries customer-influenced data into it.
+  const src = readFileSync(new URL("../src/backend/video-scene-image.ts", import.meta.url), "utf8");
+  assert.match(src, /function hex\(v: string \| undefined, fallback: string\)[\s\S]{0,200}HEX\.exec/);
+  const { renderSceneFrame } = await import("../src/backend/video-scene-image.ts");
+  const svg = await renderSceneFrame({
+    width: 64, height: 36, seed: 1,
+    palette: { primary: '"/><script>alert(1)</script>', mood: "dark" },
+  }).catch(() => null);
+  if (svg && typeof svg === "object" && "svg" in svg) {
+    assert.ok(!String(svg.svg).includes("<script>"), "no markup from a colour field may survive");
+  }
+});

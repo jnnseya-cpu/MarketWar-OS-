@@ -63,6 +63,9 @@ import type { StudioQuality } from "@/shared/video-timeline";
 import { narrateScenes, type NarrationSettings } from "@/backend/video-narration";
 import type { Spender } from "@/backend/wallet";
 import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
+import { paletteFromIdentity, paletteNote, type VideoPalette, type PaletteChoice } from "@/shared/video-palette";
+import type { IdentitySource } from "@/shared/brand-identity";
+import { getIdentity } from "@/backend/brand-identity";
 import { renderSceneFrame } from "@/backend/video-scene-image";
 import { framesFor, type Timeline } from "@/shared/video-timeline";
 
@@ -137,6 +140,8 @@ export type DirectorOutcome =
       captions?: number;
       /** True when a music bed was really mixed in. */
       music?: true;
+      /** The brand colours the frames were actually painted with. */
+      palette?: VideoPalette & { source: IdentitySource; skipped: { hex: string; why: string }[] };
       /** Why there is no music bed, when one was asked for and not used. */
       musicNote?: string;
     }
@@ -419,7 +424,20 @@ async function runStages(
 ): Promise<DirectorOutcome> {
   const frame = projectFrame(project);
   const fps = project.fps;
-  const palette = opts.palette || { primary: "#1d4ed8", mood: "dark" as const };
+  // THE BRAND'S OWN COLOURS. This read `opts.palette || <hardcoded blue>` and
+  // the product's only caller never set `opts.palette`, so every video this
+  // platform made came out in the same blue while the brand's colours sat in the
+  // identity store — measured out of its own logo, in many cases.
+  //
+  // Resolved HERE rather than at the door, so the worker container gets it too:
+  // a render that happens on a node would otherwise still be generic, and that
+  // is the §211 shape (working everywhere except where it ships).
+  const brandPalette = opts.palette ? null : paletteFromIdentity(await getIdentity(project.brandId));
+  const palette = opts.palette
+    || brandPalette?.palette
+    // Only when the brand has no usable colour on file. A brand with nothing
+    // stored is not a reason to render a white video.
+    || { primary: "#1d4ed8", mood: "dark" as const };
 
   // ---- scenes whose rendered file is GONE. Recover before deciding what is left.
   //
@@ -546,7 +564,7 @@ async function runStages(
   }
 
   // ---- every scene is rendered. Assemble.
-  const finished = await assembleFinished(project, dir, opts);
+  const finished = await assembleFinished(project, dir, opts, brandPalette);
   return finished.status === "completed"
     ? { ...finished, narration: narrationReport, recovered: lost.sceneIds.length ? lost : undefined }
     : finished;
@@ -635,7 +653,15 @@ async function renderOneScene(
   return { ok: true, path: outPath, seconds, acu: costAcu };
 }
 
-async function assembleFinished(project: VideoProject, dir: string, opts: ProduceOptions): Promise<DirectorOutcome> {
+async function assembleFinished(
+  project: VideoProject,
+  dir: string,
+  opts: ProduceOptions,
+  // Passed in rather than read again: the identity is resolved once per
+  // production, in `runStages`, and a second read could disagree with the one
+  // the frames were actually painted with.
+  brandPalette: PaletteChoice | null = null,
+): Promise<DirectorOutcome> {
   const scenes = (await listScenes(project.id, project.brandId)).filter((s) => s.segmentUrl);
   if (!scenes.length) return { status: "failed", reason: "no_segments", message: "No rendered scenes to assemble." };
 
@@ -801,6 +827,9 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
     seconds: outcome.probe.durationSec,
     captions: cueCount || undefined,
     music: musicPath ? true : undefined,
+    palette: brandPalette
+      ? { ...brandPalette.palette, source: brandPalette.source, skipped: brandPalette.skipped }
+      : undefined,
     // A refused or unreachable track is SAID, not swallowed. A customer who
     // uploaded music and got a silent bed with no explanation has no way to tell
     // a rejected host from a broken file.
@@ -810,6 +839,7 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
       (cueCount ? `, ${cueCount} caption(s) burnt in` : "") +
       (musicPath ? ", music bed mixed under the voice" : "") +
       `. ${qc.summary}` +
+      (brandPalette ? ` ${paletteNote(brandPalette)}` : "") +
       (musicNote ? ` ${musicNote}` : ""),
   };
 }
