@@ -317,7 +317,17 @@ export function methodCostAcu(method: AnimationMethod, ctx: RouterContext): numb
 const MODE_MAX_TIER: Record<QualityMode, number> = {
   economy: 1,    // reuse, stills, camera motion, motion graphics — nothing generative
   standard: 4,   // adds parallax, rigged characters, talking characters
-  cinematic: 5,  // adds local generative motion
+  // ⚠️ MEASURED (§226): THIS CEILING CURRENTLY BUYS NOTHING. It admits tier 5,
+  // whose only method is LOCAL_GENERATIVE — self-hosted image-to-video, which
+  // exists as a tier, a price and a name in three files and has NO IMPLEMENTATION
+  // anywhere in `src/`. With every provider key set, `executableMethods()` returns
+  // STILL, CAMERA_MOTION, REUSED_ANIMATION, TALKING_CHARACTER and
+  // PREMIUM_GENERATIVE, so a customer at `cinematic` gets exactly what `standard`
+  // gets. The ceiling is kept rather than removed because it is the correct
+  // ordering for the method when it is built, and raising it to 6 instead would
+  // quietly hand premium renders to a cheaper setting. Recorded as outstanding in
+  // docs/STATE.md; the honest ceiling for generated footage today is `premium`.
+  cinematic: 5,  // reserved for local generative motion — not yet implemented
   premium: 6,    // adds third-party generative video, still subject to authorisation
 };
 

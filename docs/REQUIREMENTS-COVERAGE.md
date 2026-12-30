@@ -18134,3 +18134,152 @@ What that leaves unverified: a real provider accepting the request, the returned
 video URL, and its download into a scene — the same declared gap as the generated
 clip in §221. Everything either side of that call is proven, including both gates,
 the budget hold and its release, the routing and the fallback.
+
+---
+
+## §226 — Phase 5: the last three modes, and a ceiling that buys nothing
+
+The catalogue is complete. `cinematic_story` (C), `documentary` (G) and
+`premium_hybrid` (K) are the last of §04's twelve.
+
+### The find: tier 5 has no implementation
+
+```
+grep -rn LOCAL_GENERATIVE src/
+  animation-router.ts  (priority list, a case, a label)
+  video-timeline.ts    ("Tier 5 — self-hosted image-to-video")
+  video-budget.ts      (a price)
+```
+
+**A tier, a price and a name in three files, and no implementation anywhere.**
+Measured with every provider key set, `executableMethods()` returns `STILL`,
+`CAMERA_MOTION`, `REUSED_ANIMATION`, `TALKING_CHARACTER`, `PREMIUM_GENERATIVE`.
+
+| Quality | Ceiling | Usable above standard |
+|---|---|---|
+| economy | 1 | nothing |
+| standard | 4 | nothing |
+| **cinematic** | **5** | **nothing** |
+| premium | 6 | PREMIUM_GENERATIVE |
+
+**So `cinematic` quality currently delivers exactly what `standard` delivers.** No
+public page promises otherwise, so there was no false claim to retract — but the
+code comment said "adds local generative motion", which described a method that
+does not exist. The ceiling is **kept** (it is the right ordering for the method
+when it is built) and annotated; raising it to 6 instead would quietly hand
+premium renders to a cheaper setting. Recorded as outstanding in `STATE.md`.
+
+### ✅ Three modes, three different productions
+
+The §223 lesson applies hardest here: three names without shapes of their own
+would have been three more ways to make one video.
+
+- **cinematic_story** — 30–180s, ideal 60, narration **optional** (the one mode
+  where silence is a choice: a cinematic piece can carry on image and music).
+  Five beats: The world · The disturbance · The pursuit · **The turn** · What it
+  leaves. Floors 25s inside a 30s minimum.
+- **documentary** — 60–600s, ideal 150, narration required. Six beats: The
+  question · The context · The evidence · **The counter-point** · What it means ·
+  Where to look. The counter-point beat, whose purpose says *"stated as its holder
+  would state it. Fairly, or the whole piece is an advert"*, is what makes this a
+  documentary rather than an advert in a serious voice. Floors 47s inside 60s.
+- **premium_hybrid** — freeform **on purpose**. Its identity is per-scene choice,
+  so imposing beats would impose the one thing it exists not to have.
+
+Every length in both ranges totals exactly what was asked: **692 lengths, zero
+drift** (the §223 rounding defect only showed at the ends of a range).
+
+### ✅ Two doors, both naming the reason
+
+1. **No provider, no mode.** All three are generated footage by definition — a
+   short film of stills is a slideshow — so `modeBuildable()` follows
+   `videoGatewayConfigured()`, exactly as mode J follows the avatar gateway.
+   `BUILDABLE_MODES` is the catalogue; `modeBuildable()` is the answer.
+2. **Premium quality, or no generation.** PREMIUM_GENERATIVE is tier 6, so only
+   `premium` admits it. At any lower setting every scene routes away from
+   generation (measured: `cannot_meet` at standard and at cinematic) and the film
+   comes back as the slideshow the mode exists not to be. Refused at the door
+   rather than silently upgraded, because a production that quietly changed
+   quality quietly changed price.
+
+### ❗ The same lie, in two places, both found by reading the output
+
+The keyless refusal said:
+
+> cinematic story is not available yet — **it is planned for Phase 5**. Available
+> now: …, **cinematic story**, …
+
+Two defects in one sentence. The mode is **built** and waiting on a key, so
+"planned for Phase 5" tells a customer to wait for something already here — a lie
+in the reassuring direction. And the "available now" list was read off the
+catalogue, so **it named the very mode it had just refused**.
+
+The same lie lived in `modePhase()`, which is served to the studio as `phase`: a
+built mode waiting on a key was shown to a customer as "Phase 5". Both now follow
+`modeBuildable`, and a built-but-unconfigured mode reports `needs a provider`.
+
+### ✅ Measured, not reported
+
+Each mode produced a real file, probed with **ffprobe directly** rather than
+through the studio's own helper — a check that reads `produce()`'s own `seconds`
+proves only that the director agrees with itself.
+
+| Mode | Scenes | Asked | **Frames @30fps** | ACU | Wall |
+|---|---|---|---|---|---|
+| cinematic_story | 5 (its own beats) | 30s | **900 = 30.00s** | 63 | 14.0s |
+| documentary | 6 (its own beats) | 60s | **1800 = 60.00s** | 79 | 23.4s |
+| premium_hybrid | 1 | 20s | **600 = 20.00s** | 15 | 6.1s |
+
+All 1280×720. One instrument error en route, fixed rather than shrugged at: the
+first probe swallowed its own exception and printed `?`, which is the
+report-success-regardless defect in its purest form.
+
+### Mutations run, all five biting
+
+| Mutation | Failing checks |
+|---|---|
+| The generative modes stop being gated on the provider | **14** |
+| The quality door stops refusing | 4 |
+| The refusal goes back to claiming the mode is unbuilt | 1 |
+| A documentary loses the beat that argues against itself | 2 |
+| A short film's minimum drops below its own beat floors | **5** |
+
+### ✅ The public count stopped overselling
+
+The catalogue reached twelve, and twelve is not what a fresh account can make.
+`videoModesSentence()` now splits it and **names** the four that need a key rather
+than counting them:
+
+> 12 kinds of video — 8 of them with no keys at all. Freeform and ready now: toon
+> story, image motion, image slideshow, marketing video, educational, repurpose
+> video. With a structure of their own: a cinematic story (5 beats, 30–180s), a
+> documentary (6 beats, 60–600s), a business explainer (8 beats, 45–240s) and a
+> product advert (6 beats, 15–60s). Needing a provider key: talking characters,
+> premium hybrid, cinematic story, documentary.
+
+A test asserts both directions: every provider-dependent mode is named as such,
+and none appears in the "ready now" clause.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 20.3s |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **384 proven, 0 broken** (328 → 384) |
+| `npm run verify:drivers` | **900 behaviours across 19 drivers, 0 broken** (846 → 900) |
+| `tests/video-studio.test.mjs` | **181 pass** (178 → 181) |
+| `tests/public-claims.test.mjs` | **18 pass** (16 → 18) |
+| Full `npm test` | **2,793 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### ⚠️ Not verified here
+
+No generated clip has ever come back from a real provider — no Veo, no Sora. The
+driver sets a stand-in key, which is how the gating and the routing were proven
+honestly; the scenes in the table above were composed locally after generation was
+declined, which is the §221 fallback working as designed. What remains unverified
+is unchanged from §221: a real provider accepting the request, the returned clip,
+and its download. **And LOCAL_GENERATIVE is not merely unverified — it is
+unimplemented**, which is why `cinematic` quality is recorded as outstanding
+rather than described as working.

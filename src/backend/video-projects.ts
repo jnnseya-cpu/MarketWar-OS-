@@ -48,6 +48,7 @@ import {
 import { type AnimationMethod, type Keyframe, normaliseKeyframes } from "@/shared/video-timeline";
 import { lengthFits, shapeFor } from "@/shared/video-modes";
 import { avatarGatewayConfigured } from "@/backend/avatar-gateway";
+import { videoGatewayConfigured } from "@/backend/video-gateway";
 import { musicHostAllowed } from "@/shared/video-music";
 import { type QualityMode, type MotionDemand } from "@/shared/animation-router";
 import { type CameraMove } from "@/backend/video-compose";
@@ -177,6 +178,14 @@ export const BUILDABLE_MODES: ProductionMode[] = [
   // needs a provider to exist at all, so the door below refuses it when none is
   // configured instead of producing a silent slideshow.
   "talking_characters",   // J
+  // §226 — Phase 5, the last three. Each needs GENERATED FOOTAGE to be the thing
+  // it claims: a short film, a documentary and a deliberately mixed production
+  // are all slideshows without it, which is §43's placeholder with an ambitious
+  // name. So like mode J they are catalogued here and `modeBuildable` follows the
+  // gateway that delivers them — §221's, which already works.
+  "cinematic_story",      // C
+  "documentary",          // G
+  "premium_hybrid",       // K
   "image_motion",         // one image, camera motion
   "toon_story",           // generated images + narration + camera motion
   "marketing_video",      // the above, from a brand/campaign
@@ -199,11 +208,32 @@ export function modeBuildable(m: ProductionMode): boolean {
   // the public-claims gate, and the public copy describes the presenter as a
   // real capability that needs a key — the same way it describes narration.
   if (m === "talking_characters") return avatarGatewayConfigured();
+  // §226: the three Phase 5 modes are generated footage by definition.
+  if (GENERATIVE_MODES.has(m)) return videoGatewayConfigured();
   return true;
 }
 
+/**
+ * The modes that are nothing without generated footage.
+ *
+ * Not "would be better with" — a short film of stills is a slideshow, and a
+ * documentary of stills is a slide deck with a voiceover. Offering either
+ * without the gateway is the placeholder §43 forbids, and the existing invariant
+ * "a mode nothing can produce is refused, not created as a dead project" is what
+ * holds this honest.
+ */
+export const GENERATIVE_MODES: ReadonlySet<string> = new Set([
+  "cinematic_story", "documentary", "premium_hybrid",
+]);
+
 export function modePhase(m: ProductionMode): string {
   if (modeBuildable(m)) return "available";
+  // THE SAME LIE, IN A SECOND PLACE (§226). This value is served to the studio as
+  // `phase`, so a mode that is BUILT and waiting on a provider key was being shown
+  // to a customer as "Phase 5" — telling them to wait for something already here.
+  // The catalogue is the test: if the mode is in it, the phase is done and what is
+  // missing is configuration.
+  if (BUILDABLE_MODES.includes(m)) return "needs a provider";
   switch (m) {
     case "business_explainer": case "product_advert": case "repurpose_video": return "Phase 3";
     case "talking_characters": return "Phase 4";
@@ -643,6 +673,18 @@ export async function createProject(input: {
   // scene away from the presenter and delivers stills of nobody — the mode's own
   // identity blocked by its own quality setting. Found by routing a scene rather
   // than by reading the table.
+  // AND THE SAME CONTRADICTION, FOR THE SAME REASON (§226). PREMIUM_GENERATIVE is
+  // tier 6, so only `premium` quality admits it: a generative mode at any lower
+  // setting routes every scene away from generation and comes back as the
+  // slideshow the mode exists not to be. Refused with the reason rather than
+  // silently raised, because a production that quietly changed quality is a
+  // production that quietly changed price.
+  if (GENERATIVE_MODES.has(input.mode) && input.qualityMode && input.qualityMode !== "premium") {
+    return {
+      ok: false,
+      error: `${input.mode.replace(/_/g, " ")} is built from generated footage, which is a tier-6 render that only premium quality admits — at ${input.qualityMode} every scene would route away from generation and come back as stills. Choose premium for this mode.`,
+    };
+  }
   if (input.mode === "talking_characters" && input.qualityMode === "economy") {
     return {
       ok: false,
@@ -652,9 +694,20 @@ export async function createProject(input: {
   if (!modeBuildable(input.mode)) {
     // Refusing is the honest answer. Creating a project in a mode nothing can
     // produce would leave a customer with a production that never moves.
+    //
+    // TWO DIFFERENT REASONS, AND THEY WERE BOTH SAYING THE FIRST ONE (§226).
+    // Once a mode is built but needs a provider, "planned for Phase 5" is a lie
+    // in the customer's favour-sounding direction: it tells them to wait for
+    // something that is already here and needs a key. And the list of what IS
+    // available was read off the catalogue, so it named the very mode just
+    // refused. Both now follow `modeBuildable`, which is the honest answer.
+    const name = input.mode.replace(/_/g, " ");
+    const now = PRODUCTION_MODES.filter(modeBuildable).map((m) => m.replace(/_/g, " ")).join(", ");
     return {
       ok: false,
-      error: `${input.mode.replace(/_/g, " ")} is not available yet — it is planned for ${modePhase(input.mode)}. Available now: ${BUILDABLE_MODES.map((m) => m.replace(/_/g, " ")).join(", ")}.`,
+      error: BUILDABLE_MODES.includes(input.mode)
+        ? `${name} is built and needs a generated-footage provider, which is not configured. It is the one thing a ${name} cannot be made without — every other mode here finishes without it. Available now: ${now}.`
+        : `${name} is not available yet — it is planned for ${modePhase(input.mode)}. Available now: ${now}.`,
     };
   }
   const brief = String(input.brief || "").trim();

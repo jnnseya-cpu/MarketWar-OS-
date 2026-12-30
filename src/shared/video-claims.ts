@@ -75,6 +75,25 @@ export function buildableVideoCount(): number {
 }
 
 /**
+ * The four modes that need a provider key, and the eight that need nothing.
+ *
+ * §226: the catalogue reached twelve, and twelve is NOT what a customer can make
+ * on a fresh account. A presenter needs an avatar provider; a short film, a
+ * documentary and a hybrid need a generated-footage provider. Saying "twelve"
+ * without saying that is the §43 placeholder dressed as a count, so every public
+ * sentence that uses the number uses this split instead of the bare total.
+ */
+export const MODES_NEEDING_A_PROVIDER = [
+  "talking_characters", "cinematic_story", "documentary", "premium_hybrid",
+] as const;
+
+export function keylessVideoCount(): number {
+  return Object.keys(MODE_SHAPES).filter(
+    (m) => !(MODES_NEEDING_A_PROVIDER as readonly string[]).includes(m),
+  ).length;
+}
+
+/**
  * The one sentence a marketing page may use for the list of productions.
  *
  * Derived so that shipping a mode updates the page and retiring one cannot leave
@@ -84,9 +103,24 @@ export function videoModesSentence(): string {
   const claims = videoModeClaims();
   const structured = claims.filter((c) => c.beats);
   const free = claims.filter((c) => !c.beats);
-  return `${claims.length} kinds of video: ${free.map((c) => c.label).join(", ")}, plus ${
-    structured.map((c) => `a ${c.label} (${(c.beats ?? []).length} beats, ${c.lengthNote.split(",")[0]})`).join(" and ")
-  }.`;
+  // Read aloud, four structured modes joined by "and" four times was a list that
+  // had stopped being a sentence. The structured ones are a clause of their own.
+  const shapes = structured.map(
+    (c) => `a ${c.label} (${(c.beats ?? []).length} beats, ${c.lengthNote.split(",")[0]})`,
+  );
+  const last = shapes.pop();
+  const shapeList = shapes.length ? `${shapes.join(", ")} and ${last}` : String(last);
+  // AND THE SPLIT HAS TO BE VISIBLE, not just counted. Listing a presenter and a
+  // hybrid among the freeform modes after saying "8 with no keys" leaves the
+  // reader to work out which two are which; naming them is the honest shape.
+  const needsKey = (c: { mode: string }) =>
+    (MODES_NEEDING_A_PROVIDER as readonly string[]).includes(c.mode);
+  const freeKeyless = free.filter((c) => !needsKey(c)).map((c) => c.label);
+  const provider = claims.filter(needsKey).map((c) => c.label);
+  return `${claims.length} kinds of video — ${keylessVideoCount()} of them with no keys at all. `
+    + `Freeform and ready now: ${freeKeyless.join(", ")}. `
+    + `With a structure of their own: ${shapeList}. `
+    + `Needing a provider key: ${provider.join(", ")}.`;
 }
 
 /**

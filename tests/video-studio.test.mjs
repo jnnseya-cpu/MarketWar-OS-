@@ -21,7 +21,7 @@ import { routeScene, routeProduction, methodMeets } from "../src/shared/animatio
 import { TRANSITION_KINDS } from "../src/shared/video-timeline.ts";
 import {
   createProject, putScenes, listScenes, getProject, patchScene, patchProject,
-  putTimeline, getTimeline, deleteProject, canTransition, modeBuildable,
+  putTimeline, getTimeline, deleteProject, canTransition, modeBuildable, BUILDABLE_MODES,
   projectFromStored, sceneFromStored, __resetVideoProjects, PRODUCTION_MODES,
 } from "../src/backend/video-projects.ts";
 import {
@@ -2332,9 +2332,21 @@ test("repurpose_video is buildable, and the modes that are not stay refused", as
   // UPDATED, NOT DELETED (§225): this named `talking_characters` while it was
   // Phase 4, and that mode shipped. The rule is unchanged, so the assertion now
   // names modes that genuinely still cannot run.
-  assert.equal(modeBuildable("cinematic_story"), false);
-  assert.equal(modePhase("cinematic_story"), "Phase 5");
-  assert.equal(modePhase("premium_hybrid"), "Phase 5");
+  // UPDATED (§226): cinematic_story shipped. Every mode in PRODUCTION_MODES is
+  // now in the catalogue, so the phase fallback is asserted on a mode that is
+  // not one at all — the branch still exists and must still answer.
+  assert.equal(modeBuildable("holographic_opera"), false);
+  // modePhase still answers for anything outside the catalogue, which is the
+  // branch's remaining job now that every real mode is buildable.
+  assert.equal(modePhase("holographic_opera"), "planned");
+  // AND THE SECOND PLACE THE SAME LIE LIVED (§226): `phase` is served straight to
+  // the studio, so a built mode waiting on a key was shown as "Phase 5" — telling
+  // a customer to wait for something already here.
+  for (const m of BUILDABLE_MODES) {
+    const ph = modePhase(m);
+    assert.ok(ph === "available" || ph === "needs a provider", `${m} reports a phase: ${ph}`);
+    assert.ok(!/^Phase /.test(ph), `${m} is built and must not be reported as a future phase`);
+  }
 });
 
 test("a source video is host-guarded everywhere it is accepted", async () => {
@@ -2437,7 +2449,7 @@ test("the length bound is a real consequence, and only where a shape imposes one
     assert.equal(lengthFits(m, 5000).ok, true, m);
   }
   // A mode with no shape is not this function's question.
-  assert.equal(lengthFits("cinematic_story", 1).ok, true);
+  assert.equal(lengthFits("premium_hybrid", 11).ok, true);
 });
 
 test("the two modes differ as productions, not as names", async () => {
@@ -2461,8 +2473,13 @@ test("the two modes differ as productions, not as names", async () => {
   assert.equal(shapeFor("product_advert").narration, "expected");
   assert.equal(shapeFor("business_explainer").narration, "required");
   // A mode that cannot run publishes no structure a customer could start into.
-  assert.equal(shapeFor("documentary"), null);
-  assert.equal(shapeFor("cinematic_story"), null);
+  // UPDATED, NOT DELETED (§226): documentary shipped, and the catalogue is now
+  // complete, so the rule is asserted against the catalogue itself.
+  assert.equal(shapeFor("holographic_opera"), null);
+  assert.equal(shapeFor(""), null);
+  // And the positive half of the same rule: every mode the catalogue knows has a
+  // shape, so no buildable mode is left without one to write into.
+  for (const m of BUILDABLE_MODES) assert.ok(shapeFor(m), `${m} has no shape`);
 });
 
 test("the door enforces the bound and keeps every older default", async () => {
@@ -2678,4 +2695,145 @@ test("one checkbox expresses a presenter scene, and the gates run before the wal
   // And the presenter is chosen before generated footage, because they are
   // different scenes rather than different qualities of one.
   assert.ok(src.indexOf('routed === "TALKING_CHARACTER"') < src.indexOf("isPremiumMethod(routed)"));
+});
+
+// ---------------------------------------------------------------------------
+// §226 — PHASE 5, the last three modes. A short film, a documentary and a
+// deliberately mixed production. The §223 lesson applies hardest here: three
+// names with no shapes of their own would have been three more ways to make the
+// same video, which is what `mode` was for the whole of Phases 1–2.
+// ---------------------------------------------------------------------------
+
+test("the last three modes are generated footage by definition", async () => {
+  const { createProject, __resetVideoProjects, modeBuildable, modePhase, GENERATIVE_MODES } =
+    await import("../src/backend/video-projects.ts");
+  const { videoGatewayConfigured } = await import("../src/backend/video-gateway.ts");
+  assert.deepEqual([...GENERATIVE_MODES].sort(), ["cinematic_story", "documentary", "premium_hybrid"]);
+
+  const mk = (mode, qualityMode, targetSeconds) => createProject({
+    brandId: "b_p5", orgId: "o_p5", title: "T", mode, brief: "x",
+    aspect: "16:9", quality: "720p", fps: 30, targetSeconds, qualityMode,
+  });
+
+  if (!videoGatewayConfigured()) {
+    for (const m of GENERATIVE_MODES) {
+      __resetVideoProjects();
+      assert.equal(modeBuildable(m), false, `${m} must not be offered without a provider`);
+      const r = await mk(m, "premium", 60);
+      assert.equal(r.ok, false);
+      // THE REFUSAL WAS A LIE IN THE REASSURING DIRECTION. These three are built,
+      // so "planned for Phase 5" told a customer to wait for something already
+      // here — and the "available now" list was read straight off the catalogue,
+      // so it named the very mode it had just refused.
+      assert.match(r.error, /provider/i);
+      assert.doesNotMatch(r.error, /planned for Phase/i);
+      const available = String(r.error).split("Available now:")[1] || "";
+      assert.ok(!available.includes(m.replace(/_/g, " ")), `${m} listed as available in its own refusal`);
+      // And the same lie lived in `phase`, which is served straight to the studio.
+      assert.equal(modePhase(m), "needs a provider");
+    }
+  }
+
+  process.env.GEMINI_API_KEY = "unit-stand-in";
+  try {
+    for (const m of GENERATIVE_MODES) {
+      assert.equal(modeBuildable(m), true, `${m} becomes buildable with a provider`);
+      assert.equal(modePhase(m), "available");
+    }
+    // THE TIER CONTRADICTION, same shape as §225's economy presenter but found by
+    // routing rather than by reading: PREMIUM_GENERATIVE is tier 6, so only
+    // `premium` admits it. At any lower setting every scene routes away from
+    // generation and the film comes back as the slideshow the mode exists not to
+    // be — refused at the door rather than silently delivered or silently upgraded,
+    // because a production that quietly changed quality quietly changed price.
+    for (const q of ["economy", "standard", "cinematic"]) {
+      __resetVideoProjects();
+      const r = await mk("documentary", q, 90);
+      assert.equal(r.ok, false, `documentary at ${q} should be refused`);
+      assert.match(r.error, /tier-6|premium/i);
+    }
+    __resetVideoProjects();
+    assert.equal((await mk("documentary", "premium", 90)).ok, true);
+  } finally {
+    delete process.env.GEMINI_API_KEY;
+  }
+});
+
+test("a short film and a documentary are different productions, not different names", async () => {
+  const { shapeFor, beatPlan, beatFloor, lengthFits } = await import("../src/shared/video-modes.ts");
+
+  const cin = shapeFor("cinematic_story");
+  const doc = shapeFor("documentary");
+  assert.equal(cin.kind, "structured");
+  assert.equal(doc.kind, "structured");
+
+  // A story SHOWS a change; a documentary EARNS belief from a sceptic. The beat
+  // that makes the second one a documentary rather than an advert in a serious
+  // voice is the one that argues against itself.
+  assert.ok(doc.beats.some((b) => /counter-point/i.test(b.name)), "a documentary must state the objection");
+  assert.ok(/fairly/i.test(doc.beats.find((b) => /counter-point/i.test(b.name)).purpose));
+  assert.ok(cin.beats.some((b) => /the turn/i.test(b.name)), "a story must have a turn");
+  // Narration is the one real difference in requirement: a cinematic piece can
+  // carry on image and music alone, a documentary cannot.
+  assert.equal(cin.narration, "optional");
+  assert.equal(doc.narration, "required");
+  assert.notDeepEqual(cin.beats.map((b) => b.name), doc.beats.map((b) => b.name));
+
+  // THE §223 RULE, learnt by shipping a 10-second advert that came back as
+  // sixteen: the beat floors govern the minimum, never the other way round.
+  for (const m of ["cinematic_story", "documentary"]) {
+    const sh = shapeFor(m);
+    assert.ok(beatFloor(m) <= sh.minSeconds, `${m}: floors ${beatFloor(m)}s exceed its minimum ${sh.minSeconds}s`);
+    assert.equal(Math.round(sh.beats.reduce((a, b) => a + b.sharePct, 0)), 100);
+    // Every length in the whole range totals exactly what was asked — the
+    // rounding defect in §223 only showed at the ends of a range.
+    for (let w = sh.minSeconds; w <= sh.maxSeconds; w++) {
+      const plan = beatPlan(m, w);
+      const total = Math.round(plan.reduce((a, b) => a + b.targetSeconds, 0) * 10) / 10;
+      assert.ok(Math.abs(total - w) < 0.001, `${m} at ${w}s totalled ${total}s`);
+      for (const b of plan) assert.ok(b.targetSeconds >= 0.1, `${m} at ${w}s produced an empty beat`);
+    }
+    assert.equal(lengthFits(m, sh.minSeconds - 1).ok, false);
+    assert.equal(lengthFits(m, sh.maxSeconds + 1).ok, false);
+    assert.equal(lengthFits(m, sh.idealSeconds).ok, true);
+  }
+
+  // A mode whose identity IS per-scene choice gets no beats imposed on it:
+  // imposing a structure on the hybrid would impose the one thing it exists not
+  // to have.
+  const hyb = shapeFor("premium_hybrid");
+  assert.equal(hyb.kind, "freeform");
+  assert.equal(hyb.beats.length, 0);
+  assert.equal(lengthFits("premium_hybrid", 11).ok, true);
+});
+
+test("the tier-5 ceiling currently buys nothing, and says so", async () => {
+  // ⚠️ MEASURED, NOT ASSUMED. `cinematic` quality raises the ceiling to tier 5,
+  // whose only method is LOCAL_GENERATIVE — self-hosted image-to-video, which
+  // exists as a tier, a price and a name in three files and has NO implementation
+  // anywhere in src/. So a customer choosing `cinematic` over `standard` gets
+  // exactly the same video. The ceiling is KEPT because it is the right ordering
+  // for the method when it is built, and raising it to 6 instead would quietly
+  // hand premium renders to a cheaper setting.
+  const { executableMethods } = await import("../src/backend/video-director.ts");
+  const { ANIMATION_TIER } = await import("../src/shared/video-timeline.ts");
+
+  process.env.GEMINI_API_KEY = "unit-stand-in";
+  process.env.HEYGEN_API_KEY = "unit-stand-in";
+  try {
+    const all = executableMethods();
+    assert.ok(!all.includes("LOCAL_GENERATIVE"), "tier 5 has no implementation — if this fails, the comment is stale");
+    const atStandard = all.filter((m) => ANIMATION_TIER[m] <= 4).sort();
+    const atCinematic = all.filter((m) => ANIMATION_TIER[m] <= 5).sort();
+    assert.deepEqual(atCinematic, atStandard, "cinematic must be documented as delivering what standard delivers");
+    assert.ok(all.filter((m) => ANIMATION_TIER[m] <= 6).length > atCinematic.length,
+      "and premium must really add something, or generated footage is unreachable too");
+  } finally {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.HEYGEN_API_KEY;
+  }
+
+  // The reserved tier is annotated rather than silently wrong.
+  const src = readFileSync(new URL("../src/shared/animation-router.ts", import.meta.url), "utf8");
+  assert.match(src, /cinematic: 5,\s*\/\/ reserved for local generative motion — not yet implemented/);
 });
