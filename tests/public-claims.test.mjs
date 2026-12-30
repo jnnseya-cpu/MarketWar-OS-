@@ -258,3 +258,109 @@ test("no public pricing page promises inbox delivery", () => {
     assert.doesNotMatch(src, /guaranteed deliver|inbox guarantee|99(\.\d)?% deliver|delivery guarantee/i, page);
   }
 });
+
+// ---------------------------------------------------------------------------
+// §224 — WHAT THE PUBLIC PAGES MAY SAY ABOUT THE VIDEO STUDIO.
+//
+// The same risk as the plan claims above, for the same reason. Which videos a
+// customer can make is decided by `BUILDABLE_MODES` and by whether a mode has a
+// shape, and both changed four times across §219–§223. A sentence typed onto a
+// marketing page goes stale the next time a mode ships, and it always drifts the
+// same way: the page keeps selling what was removed and stays silent about what
+// was added. §222 and §223 each shipped with nothing public saying so.
+// ---------------------------------------------------------------------------
+
+test("the modes a page may advertise are exactly the modes that can be built", async () => {
+  const { MODE_SHAPES } = await import("../src/shared/video-modes.ts");
+  const { BUILDABLE_MODES } = await import("../src/backend/video-projects.ts");
+  const { videoModeClaims, buildableVideoCount } = await import("../src/shared/video-claims.ts");
+
+  // TWO LISTS THAT MUST AGREE, held to each other in both directions. A mode
+  // with a shape but no buildability would be advertised and refused; a mode
+  // buildable with no shape would be sellable and undescribed.
+  assert.deepEqual([...Object.keys(MODE_SHAPES)].sort(), [...BUILDABLE_MODES].sort());
+  assert.equal(buildableVideoCount(), BUILDABLE_MODES.length);
+  assert.equal(videoModeClaims().length, BUILDABLE_MODES.length);
+
+  // And nothing that cannot run publishes a structure to start writing into.
+  for (const claim of videoModeClaims()) {
+    assert.ok(BUILDABLE_MODES.includes(claim.mode), claim.mode);
+    assert.ok(claim.purpose.length > 20, `${claim.mode} has no purpose worth publishing`);
+  }
+});
+
+test("no public page states a savings percentage", async () => {
+  const { noSavingsClaim, PROVEN_WITHOUT_KEYS, NEEDS_CONFIGURING } = await import("../src/shared/video-claims.ts");
+
+  // §41 of the brief: 80–95% is an engineering target to be validated, not a
+  // guaranteed commercial claim, and unverified savings figures are not
+  // published. The guard first has to be able to FAIL, or it proves nothing.
+  assert.equal(noSavingsClaim("Save up to 90% on video production"), false);
+  assert.equal(noSavingsClaim("95% cheaper than an agency"), false);
+  assert.equal(noSavingsClaim("80 % cheaper"), false);
+  assert.equal(noSavingsClaim("80–95% cheaper"), false);
+  assert.equal(noSavingsClaim("saves 90%"), false);
+  // And it must NOT fire on a customer's own discounting, which is what the
+  // first version did on a page asking why 20% off hurts so much.
+  assert.equal(noSavingsClaim("Why does 20% off hurt so much?"), true);
+  assert.equal(noSavingsClaim("Take 20% off: you now sell at £80"), true);
+  assert.equal(noSavingsClaim("Cheaper because it reuses what it already made"), true);
+
+  for (const s of PROVEN_WITHOUT_KEYS) assert.ok(noSavingsClaim(s), s);
+  for (const n of NEEDS_CONFIGURING) assert.ok(noSavingsClaim(n.claim), n.claim);
+
+  for (const page of [
+    "src/app/page.tsx",
+    "src/app/how-it-works/page.tsx",
+    "src/shared/engine-registry.ts",
+    "src/shared/feature-pages.ts",
+    "src/shared/video-claims.ts",
+  ]) {
+    const text = rendered((page));
+    assert.ok(noSavingsClaim(text), `${page} publishes a savings percentage`);
+  }
+});
+
+test("what needs a key is never listed as though it were included", async () => {
+  const { NEEDS_CONFIGURING, PROVEN_WITHOUT_KEYS } = await import("../src/shared/video-claims.ts");
+
+  // A capability table that lists a gated row beside an included one is offering
+  // the wrong thing — the §43 failure in its most expensive form, where somebody
+  // buys for a row that was never switched on.
+  for (const n of NEEDS_CONFIGURING) {
+    assert.ok(n.needs.length > 20, `${n.claim} does not say what it needs`);
+  }
+  const gated = NEEDS_CONFIGURING.map((n) => n.claim.toLowerCase());
+  for (const p of PROVEN_WITHOUT_KEYS) {
+    assert.ok(!gated.some((g) => p.toLowerCase().includes(g)),
+      `"${p}" is listed as proven while also being gated`);
+  }
+  // Generated footage is the one that must never read as a result anyone saw.
+  const footage = NEEDS_CONFIGURING.find((n) => /generated footage/i.test(n.claim));
+  assert.ok(footage, "generated footage must be listed as needing configuration");
+  assert.match(footage.needs, /authoris/i);
+  assert.match(footage.needs, /per second/i);
+});
+
+test("the public pages describe the studio as it is now, not as it was", () => {
+  // The specific drift this locks out: §222 and §223 shipped and every public
+  // page still described a Phase 2 studio. Each assertion names a capability
+  // that a customer can use today and that no page mentioned.
+  const landing = rendered(("src/app/page.tsx"));
+  assert.match(landing, /re-cut at its own shot changes/i, "landing is silent about Repurpose");
+  assert.match(landing, /own beats/i, "landing is silent about the mode structures");
+
+  const how = rendered(("src/app/how-it-works/page.tsx"));
+  assert.match(how, /shot changes/i);
+  assert.match(how, /refused with the reason/i, "the length bound is a selling point, not a footnote");
+
+  const registry = rendered(("src/shared/engine-registry.ts"));
+  assert.match(registry, /eight beats and an advert six/i);
+  assert.match(registry, /brand's own colours/i, "the palette shipped in §218 and nothing said so");
+
+  // And the limit sentence must no longer claim composed artwork is the only
+  // option, because it has not been since §221 and §222.
+  const features = read("src/shared/feature-pages.ts");
+  assert.match(features, /two honest ways past that/i);
+  assert.match(features, /costs no AI at all/i);
+});
