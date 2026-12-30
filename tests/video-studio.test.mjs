@@ -3035,3 +3035,53 @@ test("the director renders planes only for artwork it drew itself", () => {
   assert.match(branch, /catch/);
   assert.ok(branch.indexOf("parallaxArgs(") > 0 && branch.indexOf("return { ok: true") > branch.indexOf("parallaxArgs("));
 });
+
+// ---------------------------------------------------------------------------
+// §229: EXECUTABLE AND REACHABLE ARE DIFFERENT QUESTIONS.
+//
+// `check:producers` found that four of the router's asset fields have NO
+// PRODUCER ANYWHERE in the repository — `existingVideoId`, `reusableAnimationId`,
+// `depthLayers`, `riggedCharacterIds` — because `routingInputFor`, the only thing
+// that builds a SceneAssets in production, supplies exactly three fields:
+// stillImageId, canGenerateStill and presenterProvider.
+//
+// So a method gated on one of those can never be selected, however the customer
+// configures a scene. REUSED_ANIMATION is in EXECUTABLE_METHODS and was published
+// on /api/health/video-studio as something this build "can actually execute, end
+// to end, today" — and no scene a customer can describe could ever route to it.
+// ---------------------------------------------------------------------------
+test("a method whose assets nothing produces is reported unreachable, not advertised as working", async () => {
+  const { methodReachability, EXECUTABLE_METHODS } = await import("@/backend/video-director");
+  const r = methodReachability();
+
+  // Reachability is DERIVED from the real scorer, so it must be a subset of what
+  // the build can render — never a wider claim.
+  for (const m of r.reachable) {
+    assert.ok(EXECUTABLE_METHODS.includes(m) || ["PREMIUM_GENERATIVE", "TALKING_CHARACTER"].includes(m),
+      `${m} is reported reachable but is not an executable method`);
+  }
+
+  // The three that genuinely work with nothing but our own renderer.
+  for (const m of ["STILL", "CAMERA_MOTION", "LOCAL_GENERATIVE"]) {
+    assert.ok(r.reachable.includes(m), `${m} should be reachable with no key at all`);
+  }
+
+  // And the one that cannot be, with the router's OWN reason rather than a
+  // sentence written here that could drift from it.
+  const reused = r.unreachable.find((u) => u.method === "REUSED_ANIMATION");
+  assert.ok(reused, "REUSED_ANIMATION is advertised as executable, so it must appear in exactly one of the two lists");
+  assert.match(reused.why, /animation loop/i);
+  assert.ok(!r.reachable.includes("REUSED_ANIMATION"), "REUSED_ANIMATION cannot be reachable while nothing supplies reusableAnimationId");
+});
+
+test("the four asset fields with no producer are still the four, so the next one is noticed", async () => {
+  const { analyse } = await import("../scripts/check-producers.mjs");
+  const r = analyse();
+  const assetFields = r.broken.filter((b) => b.startsWith("/shared/animation-router.ts SceneAssets."));
+  assert.deepEqual(assetFields.sort(), [
+    "/shared/animation-router.ts SceneAssets.depthLayers?",
+    "/shared/animation-router.ts SceneAssets.existingVideoId?",
+    "/shared/animation-router.ts SceneAssets.reusableAnimationId?",
+    "/shared/animation-router.ts SceneAssets.riggedCharacterIds?",
+  ], "the set of router assets nothing produces has changed — give the new one a producer, or declare it");
+});

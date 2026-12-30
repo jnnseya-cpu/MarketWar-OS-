@@ -18561,3 +18561,144 @@ not the same deployment. Nothing here proves the deployed project has these rule
 installed; `npm run deploy:rules` is still the owner's step. And the 73-collection
 proof covers the collections the code uses **today**: the gate is what keeps that
 true tomorrow.
+
+---
+
+## §229 — Follow the value, not the ends
+
+### The class this closes
+
+`docs/STATE.md` §6 records **one** defect class **thirty-four times**, more than
+every other class in this repository put together: *a value that exists on one
+side of a boundary and is never carried across.* Its purest instance (§165) was
+`EnrichInput.socialUrl` — a finished, tested, driven module whose only input
+**nothing in the platform could supply**. Both ends passed their own tests and
+the chain did nothing, which is precisely why no unit test of either end can see
+it: each end is correct.
+
+STATE states the remedy in one line — *"the test for this class is to follow the
+VALUE, not to test the ends"* — and until now nothing did. None of the fourteen
+gates follows a value from producer to consumer.
+
+### ❗ Three of my own instruments were wrong first, all toward looking finished
+
+| Attempt | What it reported | Why it was wrong |
+|---|---|---|
+| Regex, `field:` | **215** no-producer | Required a colon, so it missed ES6 **shorthand** (`return { lines, widestEm, overflowed }`) — how most of this codebase builds objects |
+| Same | — | Missed **destructuring** as a read |
+| AST, src/ only | **81** broken | Every **test seam** looked broken — `sleep?`, `sleepFn?`, `lookup?`, `skipDns?` are produced by the tests that inject them, and `tests/` was never read |
+
+Verified by hand each time rather than believed: `widestEm`, `addOnAcus` and
+`brandMentioned` were all produced at a line the regex could not see. The final
+number is **41**, and `Edit.toIndex` is still a false positive of a fourth kind —
+a field populated from a parsed request body, which has no in-repo producer by
+design.
+
+### ✅ `check:producers` — the fifteenth structural gate
+
+Classifies every occurrence of a field name by **AST node kind** across `src/`,
+`tests/`, `scripts/` and `infra/`, and separates three populations:
+
+| | Count | Treatment |
+|---|---|---|
+| **BROKEN CHAIN** — read somewhere, produced nowhere | **41** | **enforced** against a frozen baseline |
+| DEAD FIELD — neither produced nor read | 40 | reported |
+| NO CONSUMER — produced, read nowhere | 379 | reported |
+
+Only the first is enforced, and the reason is precision: a field produced and
+never read is usually a value in a JSON response that an **HTTP client** reads —
+consumed outside this repository entirely. A broken chain is different in kind,
+because *our own code* reads it.
+
+**Syntax, not the type checker.** No `ts.Program`: parsing 857 files takes
+**1.8s** where a type-checked program takes minutes and would make `npm run
+verify` painful. The cost is that two types with a same-named field are
+conflated — which errs toward calling a field **produced**, i.e. toward FEWER
+alarms. A gate that cries wolf gets switched off.
+
+**The baseline is frozen, and honest about itself.** 4 of the 41 carry a reason
+established by reading the code; **37 say "not yet triaged"** rather than
+carrying a plausible-sounding guess. A comment that asserts what the code does
+not do is worse than none, because it stops the next reader looking (§155). The
+gate's value is that anything **new** fails immediately.
+
+### ✅ What it found on its first run — in code shipped two commits earlier
+
+`routingInputFor` is the **only** producer of a `SceneAssets` in production, and
+it supplies exactly three fields: `stillImageId`, `canGenerateStill` and
+`presenterProvider`. Four of the router's asset fields therefore have no producer
+anywhere, so **four methods can never be selected**, however a customer
+configures a scene:
+
+| Method | Needs | Why it cannot be reached |
+|---|---|---|
+| `EXISTING_VIDEO` | `existingVideoId` | there is no footage library |
+| **`REUSED_ANIMATION`** | `reusableAnimationId` | **nothing stores a rendered loop** |
+| `LAYERED_2_5D` (tier 2) | `depthLayers` | no renderer; §227 delivers the same separation at tier 5 |
+| `RIGGED_CHARACTER` | `riggedCharacterIds` | there is no Character Studio |
+
+Three are declared futures and each names the missing feature in its own
+`unblockedBy`. **`REUSED_ANIMATION` was not** — it is in `EXECUTABLE_METHODS`,
+published on `/api/health/video-studio` under a doc comment reading *"the methods
+this build can actually execute, end to end, today."* It cannot be reached end to
+end, because the route to it is closed.
+
+The same file already records this disease for `TALKING_CHARACTER` — *"assets
+nothing in this platform builds, so the method was unreachable by construction"*
+— which §225 cured by routing it through `presenterProvider` instead. The
+diagnosis was written down and the neighbouring instance was never checked.
+
+### ✅ The fix: executable and reachable are different questions
+
+`methodReachability()` enumerates the **whole requirement space** a scene can
+express (motion × characters × speaks × graphics × interaction × camera move) and
+asks `methodMeets` — the real scorer — whether any combination admits the method
+with the assets a production actually has.
+
+**Derived, never listed.** A hand-written list of unreachable methods is the same
+comment-that-drifts: it would have said "three" while the code said four. Give
+`reusableAnimationId` a producer tomorrow and the answer changes by itself.
+
+Measured:
+
+```
+ADVERTISED executable: STILL, CAMERA_MOTION, REUSED_ANIMATION, LOCAL_GENERATIVE
+REACHABLE            : STILL, CAMERA_MOTION, LOCAL_GENERATIVE
+UNREACHABLE: REUSED_ANIMATION — No animation loop has been rendered for this action yet.
+```
+
+`/api/health/video-studio` now publishes `reachableMethods` and
+`unreachableMethods` beside `executableMethods`, so the gap is **visible rather
+than hidden**, with the router's own reason rather than a sentence that could
+drift from it.
+
+### Mutations run, both biting
+
+| Mutation | Result |
+|---|---|
+| Give `reusableAnimationId` a producer | gate fails — the baseline entry is now stale |
+| Reachability claims a method the build cannot render | test 189 fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| **15** structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 24.6s |
+| `tests/video-studio.test.mjs` | **190 pass** (188 → 190) |
+| `tests/gate-wall.test.mjs` | 8 pass |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,803 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1546 items |
+
+### What this does NOT claim
+
+The gate is **syntactic**: it conflates same-named fields on different types, so
+a field produced for type A and read on type B reads as produced. That is the
+deliberate direction of the error. It cannot see a value dropped *mid-chain* —
+§217's `transactional`, which reached the mailer and stopped — only one that has
+no producer at all. **`REUSED_ANIMATION` is still unreachable**: it is now
+reported as such instead of advertised as working, and the animation-reuse
+library that would make it real is a feature, not a wiring fix. 37 of the 41
+baseline entries remain untriaged and are frozen, not resolved.
