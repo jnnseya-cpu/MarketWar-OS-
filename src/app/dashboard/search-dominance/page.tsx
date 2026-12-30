@@ -12,6 +12,9 @@ import { Loader2, Radar, Search, Gauge, ArrowRight, ShieldCheck, RefreshCcw, Wre
 import { PageHeader, Pill, HowToUse } from "@/components/ui";
 import { useActiveBrand } from "@/frontend/brand-context";
 import { authedFetch } from "@/frontend/api-client";
+// §232: the ten factors come from the one list the scorer also reads, so the
+// form can never offer a factor the score ignores, or miss one it counts.
+import { OPPORTUNITY_FACTORS } from "@/shared/opportunity-factors";
 
 type SeoArtifact = { key: string; label: string; format: string; content: string; note: string };
 
@@ -42,18 +45,6 @@ type Info = { honestPromise: string; positioning: { what: string; promise: strin
 const STATUS_TONE: Record<string, "good" | "info" | "warn" | "neutral"> = { live: "good", foundation: "info", connect: "warn", blueprint: "neutral" };
 const STATUS_LABEL: Record<string, string> = { live: "live", foundation: "ready", connect: "connect a source", blueprint: "blueprint" };
 
-const SCORE_FIELDS: { key: string; label: string; kind: "pos" | "neg" }[] = [
-  { key: "demand", label: "Search demand", kind: "pos" },
-  { key: "purchaseIntent", label: "Purchase intent", kind: "pos" },
-  { key: "conversionProbability", label: "Conversion probability", kind: "pos" },
-  { key: "lifetimeValue", label: "Lifetime value", kind: "pos" },
-  { key: "rankingFeasibility", label: "Ranking feasibility", kind: "pos" },
-  { key: "authorityPotential", label: "Authority potential", kind: "pos" },
-  { key: "strategicImportance", label: "Strategic importance", kind: "pos" },
-  { key: "competition", label: "Competition", kind: "neg" },
-  { key: "cost", label: "Cost", kind: "neg" },
-  { key: "timeToImpact", label: "Time to impact", kind: "neg" },
-];
 
 export default function SearchDominancePage() {
   const [info, setInfo] = useState<Info | null>(null);
@@ -363,9 +354,9 @@ export default function SearchDominancePage() {
           <div className="mb-2 flex items-center gap-2"><Gauge className="h-4 w-4 text-emerald-400" /><h2 className="font-display font-bold text-white">Opportunity Score</h2></div>
           <p className="mb-3 text-xs text-slate-500">Rate each driver 0–100 (leave blank for neutral). A transparent priority score — revenue drivers up, difficulty down. It&rsquo;s a heuristic, never a ranking promise.</p>
           <div className="grid grid-cols-2 gap-2">
-            {SCORE_FIELDS.map((f) => (
+            {OPPORTUNITY_FACTORS.map((f) => (
               <label key={f.key} className="text-[11px] text-slate-400">
-                <span className={f.kind === "neg" ? "text-amber-300/80" : ""}>{f.label}{f.kind === "neg" ? " (harder)" : ""}</span>
+                <span className={f.kind === "negative" ? "text-amber-300/80" : ""}>{f.label}{f.kind === "negative" ? " (harder)" : ""}</span>
                 <input type="number" min={0} max={100} className="input mt-0.5 w-full" placeholder="50"
                   onChange={(e) => setInputs((s) => { const v = e.target.value; const n = { ...s }; if (v === "") delete n[f.key]; else n[f.key] = Number(v); return n; })} />
               </label>
