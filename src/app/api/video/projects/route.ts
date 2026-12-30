@@ -18,6 +18,7 @@ import { enqueueStudioProduction } from "@/backend/video-jobs";
 import { ACTION_COST_ACU } from "@/backend/wallet";
 import { isTransitionKind } from "@/backend/video-compose";
 import { TRANSITION_KINDS } from "@/shared/video-timeline";
+import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
 
 // THE VIDEO STUDIO — the customer-facing contract.
 //
@@ -127,6 +128,7 @@ export async function POST(req: NextRequest) {
         // Opt OUT, matching the model: only an explicit `false` turns captions
         // off, so a caller that does not know about the field still gets them.
         captions: body.captions !== false,
+        musicUrl: typeof body.musicUrl === "string" ? body.musicUrl : undefined,
         authorisedAcu: n("authorisedAcu"),
       });
       if (!created.ok) return NextResponse.json({ error: created.error }, { status: 400 });
@@ -351,6 +353,14 @@ export async function POST(req: NextRequest) {
       if (s("title")) patch.title = s("title");
       if (typeof body.autoApprove === "boolean") patch.autoApprove = body.autoApprove;
       if (typeof body.captions === "boolean") patch.captions = body.captions;
+      if ("musicUrl" in body) {
+        // Refused AT THE DOOR with a reason, not stored and silently dropped at
+        // render time. An empty string is how a customer removes the bed.
+        const m = body.musicUrl;
+        if (m === "" || m === null) patch.musicUrl = undefined;
+        else if (!musicHostAllowed(m)) return NextResponse.json({ error: musicRefusal(m) }, { status: 400 });
+        else patch.musicUrl = String(m);
+      }
       // Turning premium ON is an explicit act and nothing else here may do it.
       if (typeof body.premiumAuthorised === "boolean") patch.premiumAuthorised = body.premiumAuthorised;
       const r = await patchProject(p.id, brandId, patch);

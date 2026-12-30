@@ -44,8 +44,9 @@ import { validateTimeline, TRANSITION_KINDS } from "../src/shared/video-timeline
 import { transitionPlan, assembledSeconds, xfadeFor } from "../src/backend/video-compose.ts";
 
 let failures = 0;
+let proven = 0;
 const ok = (cond, label, detail = "") => {
-  if (cond) console.log(`  PASS  ${label}${detail ? ` — ${detail}` : ""}`);
+  if (cond) { proven += 1; console.log(`  PASS  ${label}${detail ? ` — ${detail}` : ""}`); }
   else { failures += 1; console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ""}`); }
 };
 const head = (t) => console.log(`\n=== ${t}`);
@@ -436,6 +437,193 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
+  head("The music bed — mixed under the voice, and proven to duck");
+  // -------------------------------------------------------------------------
+  {
+    // WHAT WAS WRONG, and it is the third time: the ducking chain
+    // (aloop → volume → asplit → sidechaincompress → amix → alimiter) has
+    // existed since Phase 2, `produce()` has taken a `musicPath`, and NOTHING IN
+    // THE PRODUCT EVER SET ONE.
+    //
+    // Proving a bed exists is easy. Proving it DUCKS is the claim that matters,
+    // because a bed that does not duck buries the voice — worse than no music.
+    // The trick is the same one the captions used: hold everything else constant
+    // and SUBTRACT. The same segments assembled twice, once with the bed and
+    // once without, leaves a difference signal that IS the music and can be
+    // nothing else. Then compare its energy while someone is speaking against
+    // its energy in the silence.
+    const dirM = await mkdtemp(join(tmpdir(), "mw-drive-music-"));
+    try {
+      const { musicHostAllowed, musicRefusal, MUSIC_HOST } = await import("../src/shared/video-music.ts");
+
+      // ---- the host guard, first, because it is the security boundary
+      ok(musicHostAllowed(`https://${MUSIC_HOST}/v0/b/x/o/track.mp3?alt=media&token=t`),
+        "a track on our own storage is allowed", "");
+      for (const bad of [
+        "http://169.254.169.254/latest/meta-data/",      // the cloud metadata service
+        "http://127.0.0.1:8080/x.mp3",
+        "https://firebasestorage.googleapis.com.evil.net/x.mp3", // the endsWith trap
+        "https://evil.firebasestorage.googleapis.com/x.mp3",     // the subdomain trap
+        `http://${MUSIC_HOST}/x.mp3`,                    // the downgrade
+        "file:///etc/passwd",
+        "ftp://example.com/x.mp3",
+        "//firebasestorage.googleapis.com/x.mp3",
+        "", null, undefined, 7, {},
+      ]) {
+        ok(!musicHostAllowed(bad), `refused: ${JSON.stringify(bad)}`, "");
+      }
+      ok(musicRefusal("http://127.0.0.1/x").includes(MUSIC_HOST),
+        "and the refusal names the only host a track may come from", "");
+
+      const { creditAcus } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const { assembleArgs } = await import("../src/backend/video-compose.ts");
+      const MB = "brand_drive_music";
+      await creditAcus(await walletIdForBrand(MB), 20_000);
+
+      // ---- a narration that SPEAKS then STOPS, which is what makes ducking
+      // measurable: one second of voice, two seconds of silence, per scene.
+      const narrationPaths = {};
+      const musicFile = join(dirM, "bed.wav");
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "sine=frequency=220:duration=12",
+        "-ar", "48000", "-ac", "2", musicFile], 120_000);
+
+      const made = await createProject({
+        brandId: MB, orgId: "org_drive_music", title: "Music bed", mode: "marketing_video",
+        brief: "Two scenes with a bed that has to duck when the voice comes in.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 6, qualityMode: "economy",
+        captions: false,
+      });
+      ok(Boolean(made.ok && made.project), "a production was created for the music case", made.error || "");
+      ok(made.ok && made.project?.musicUrl === undefined,
+        "music is OFF by default — the platform ships no track and licences none", `${made.project?.musicUrl}`);
+
+      if (made.ok && made.project) {
+        const pid = made.project.id;
+        await putScenes(pid, MB, [0, 1].map((i) => ({
+          order: i, objective: `M${i}`, description: `M${i}`,
+          narration: `Scene ${i + 1}.`, visualPrompt: `card ${i}`,
+          cameraMove: "hold", cameraMoveWanted: false, motion: "none", characters: 0,
+          speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: 3, estimatedAcu: 0, assetIds: [], transition: "cut",
+        })));
+        const rows = await listScenes(pid, MB);
+        for (const sc of rows) {
+          const ap = join(dirM, `n_${sc.id}.m4a`);
+          // 1s of tone, then 2s of silence — a real speech envelope in miniature.
+          await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=700:duration=1",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+            "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[a]", "-map", "[a]",
+            "-ar", "48000", "-ac", "2", "-c:a", "aac", ap], 120_000);
+          narrationPaths[sc.id] = ap;
+        }
+        await authorise(pid, MB, 8000);
+        await patchProject(pid, MB, { state: "PLANNING" });
+        await patchProject(pid, MB, { state: "QUEUED" });
+
+        let out = null;
+        for (let i = 0; i < 12; i++) {
+          out = await produce({ brandId: MB, projectId: pid, workDir: dirM, narrationPaths, musicPath: musicFile, maxScenes: 2 });
+          if (out.status !== "rendered_scenes") break;
+        }
+        ok(out?.status === "completed", "the production with a bed finished",
+          `${out?.status} — ${String(out?.message || "").slice(0, 90)}`);
+        ok(out?.music === true, "and it REPORTS that a bed was mixed", `${out?.music}`);
+        ok(/music bed mixed under the voice/.test(String(out?.message || "")), "the message says so", "");
+        ok(out?.qc?.pass === true, "the quality gate passes with a bed under the voice",
+          String(out?.qc?.summary || "").slice(0, 80));
+
+        // ---- THE SUBTRACTION. Same segments, assembled again with no bed.
+        // Re-read AFTER producing: `rows` above was fetched to build the
+        // narration files, before any scene had a segment on disk.
+        const done = await listScenes(pid, MB);
+        const segs = done.map((sc) => sc.segmentUrl).filter(Boolean);
+        ok(segs.length === 2, "both segments are on disk to re-assemble", `${segs.length}`);
+
+        if (segs.length === 2 && out?.outputPath) {
+          const noBed = join(dirM, "nobed.mp4");
+          const built = assembleArgs({
+            segmentPaths: segs, outputPath: noBed,
+            width: 854, height: 480, fps: 30,
+          });
+          await run(FFMPEG, built.args, 240_000);
+
+          const pcmOf = async (file, label) => {
+            const raw = join(dirM, `${label}.pcm`);
+            await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-i", file,
+              "-ac", "1", "-ar", "48000", "-f", "s16le", raw], 180_000);
+            const buf = readFileSync(raw);
+            const n = Math.floor(buf.length / 2);
+            const out = new Int16Array(n);
+            for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(i * 2);
+            return out;
+          };
+          const withBed = await pcmOf(out.outputPath, "with");
+          const without = await pcmOf(noBed, "without");
+          ok(Math.abs(withBed.length - without.length) < 48_000 * 0.1,
+            "both mixes are the same length, so the samples line up", `${withBed.length} vs ${without.length}`);
+
+          // THE DEFECT THIS SECTION FOUND. A bed used to cost a quarter-second
+          // of sound off the END: two 3.000s segments came out as 6.000s of
+          // video with 6.016s of audio and no bed, and 6.000s / 5.781s with one,
+          // so the last words of a narration were simply missing. Not the
+          // ducking — `duck: false` lost the identical 0.235s.
+          const streams = async (file) => {
+            const txt = await new Promise((res, rej) => {
+              const cp = spawn("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "default=nw=1", file]);
+              let o = ""; cp.stdout.on("data", (d) => { o += d; });
+              cp.on("close", (c) => (c === 0 ? res(o) : rej(new Error(`ffprobe ${c}`))));
+            });
+            const got = {};
+            let kind = "";
+            for (const line of txt.split("\n")) {
+              const [k, v] = line.split("=");
+              if (k === "codec_type") kind = v;
+              if (k === "duration" && kind) got[kind] = Number(v);
+            }
+            return got;
+          };
+          const st = await streams(out.outputPath);
+          const gap = Math.abs((st.audio || 0) - (st.video || 0));
+          ok(gap < 0.05,
+            "the sound runs the WHOLE length of the picture — a bed costs no audio off the end",
+            `video ${st.video}s, audio ${st.audio}s, gap ${gap.toFixed(3)}s`);
+
+          // The DIFFERENCE is the bed. Nothing else about the two files differs.
+          const rmsOfDiff = (fromSec, toSec) => {
+            const a = Math.floor(fromSec * 48_000), b = Math.min(Math.floor(toSec * 48_000), withBed.length, without.length);
+            let acc = 0, n = 0;
+            for (let i = a; i < b; i++) { const d = withBed[i] - without[i]; acc += d * d; n++; }
+            return Math.sqrt(acc / Math.max(1, n));
+          };
+          const speaking = rmsOfDiff(0.15, 0.85);   // the voice is running
+          const silent = rmsOfDiff(1.40, 2.85);     // nothing but the bed
+          ok(silent > 50, "the bed is physically in the audio — the difference signal is real", `RMS ${silent.toFixed(1)} in the silence`);
+          ok(silent > speaking * 1.5,
+            "AND IT DUCKS — the bed is materially quieter while someone is speaking",
+            `RMS ${speaking.toFixed(1)} under the voice vs ${silent.toFixed(1)} in the silence`);
+          console.log(`       measured: bed RMS ${speaking.toFixed(1)} under the voice, ${silent.toFixed(1)} in the silence (${(silent / Math.max(1, speaking)).toFixed(2)}x)`);
+        }
+      }
+
+      // ---- a refused host does not fail the production, it EXPLAINS itself
+      const bad = await createProject({
+        brandId: MB, orgId: "org_drive_music", title: "Bad host", mode: "marketing_video",
+        brief: "A track from somewhere we will not fetch.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 4, qualityMode: "economy",
+        musicUrl: "http://169.254.169.254/latest/meta-data/",
+      });
+      ok(bad.ok && bad.project?.musicUrl === undefined,
+        "a track from a host we do not serve is never even stored", `${bad.project?.musicUrl}`);
+    } finally {
+      await rm(dirM, { recursive: true, force: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   head("Captions — burnt into the picture, and proven in the pixels");
   // -------------------------------------------------------------------------
   {
@@ -727,6 +915,13 @@ async function main() {
   await rm(dir, { recursive: true, force: true });
 
   console.log(`\n${failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`}`);
+  // THE TALLY THE SWEEP READS, and the reason it is here: `verify:drivers`
+  // counted this driver as "exit 0, no tally printed" and added ZERO to its
+  // headline, so the largest driver in the repository — every scene, every
+  // transition, every caption and the whole music bed — had never once been
+  // counted in "N behaviours re-proven". The sweep was not wrong; it said
+  // exactly what it saw. Nothing was printing a number for it to see.
+  console.log(`${proven} proven, ${failures} broken`);
   process.exit(failures === 0 ? 0 : 1);
 }
 

@@ -144,6 +144,10 @@ export default function VideoStudioPage() {
   // ON by default, because a marketing video is watched muted in a feed more
   // often than not and captions cost nothing to burn in.
   const [captions, setCaptions] = useState(true);
+  // OFF by default, unlike captions: a bed under a corporate explainer that did
+  // not ask for one is a defect, and the platform ships no track to default to.
+  const [musicUrl, setMusicUrl] = useState("");
+  const [musicName, setMusicName] = useState("");
   const [authoriseAcu, setAuthoriseAcu] = useState("");
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -201,15 +205,40 @@ export default function VideoStudioPage() {
     try { await fn(); } catch (e) { setError((e as Error).message); } finally { setBusy(null); }
   };
 
+  // Uploaded through the EXISTING brand-assets route, which already
+  // authenticates the brand, caps the size and hosts the result. No second
+  // upload path — the studio spec forbids a duplicate asset system.
+  const uploadMusic = (file: File) => guard("music", async () => {
+    if (file.size > 8 * 1024 * 1024) throw new Error("A music track has to be under 8 MB. Trim it or export at a lower bitrate.");
+    const dataUrl = await new Promise<string>((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result));
+      r.onerror = () => rej(new Error("That file could not be read."));
+      r.readAsDataURL(file);
+    });
+    const res = await authedFetch("/api/brand-assets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ brandId, assetType: "music", dataUrl, fileName: file.name }),
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) throw new Error(String(body.error || "That track could not be uploaded."));
+    const hosted = typeof body.hostedUrl === "string" ? body.hostedUrl : "";
+    if (!hosted) throw new Error("The track uploaded but storage is not configured, so there is no hosted URL to use.");
+    setMusicUrl(hosted);
+    setMusicName(file.name);
+  });
+
   const createProduction = () => guard("create", async () => {
     const d = await call("create", {
       title, brief, mode, aspect, quality, fps: 30,
       qualityMode: "economy", targetSeconds: 45, captions,
+      musicUrl: musicUrl || undefined,
     });
     const p = d.project as Project;
     await refreshList();
     await openProject(p.id);
-    setTitle(""); setBrief("");
+    setTitle(""); setBrief(""); setMusicUrl(""); setMusicName("");
   });
 
   const saveStoryboard = () => guard("storyboard", async () => {
@@ -372,6 +401,27 @@ export default function VideoStudioPage() {
                 </span>
               </span>
             </label>
+
+            <div className="mt-3">
+              <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-500" htmlFor="vs-music">
+                Music bed <span className="font-normal normal-case tracking-normal text-slate-400">— your own licensed track, optional</span>
+              </label>
+              <input
+                id="vs-music"
+                type="file"
+                accept="audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/ogg,.mp3,.m4a,.wav,.ogg"
+                disabled={busy === "music"}
+                onChange={(e) => { const f = e.target.files?.[0]; if (f) void uploadMusic(f); }}
+                className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200 dark:text-slate-300 dark:file:bg-slate-700 dark:file:text-slate-100"
+              />
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                {busy === "music"
+                  ? "Uploading…"
+                  : musicName
+                    ? `${musicName} will sit under the voice and duck when anyone speaks.`
+                    : "Leave empty for no music. We host your track; we never supply one, because we have no licence to pass music on."}
+              </p>
+            </div>
 
             <button type="button" onClick={createProduction} disabled={busy === "create" || !brief.trim()} className="btn-primary inline-flex w-full items-center justify-center gap-2 text-sm disabled:opacity-40">
               {busy === "create" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clapperboard className="h-4 w-4" />} Start production

@@ -526,7 +526,28 @@ export function assembleArgs(a: Assembly): { args: string[]; label: string } {
   // (`loudnessArgs`) and reported, while clipping is prevented here. Claiming a
   // broadcast loudness target we have not measured would be the same class of
   // false statement this platform keeps having to undo.
-  parts.push(`${aOut}alimiter=limit=0.95:level=disabled[aout]`);
+  // `apad` + `-shortest`: the audio is extended with silence without end, and
+  // the FINITE VIDEO decides where the file stops, so the two tracks are exactly
+  // the same length by construction.
+  //
+  // MEASURED, not guessed. Two 3.000s segments came out as 6.000s of video and
+  // 6.016s of audio with no bed, and 6.000s / 5.781s WITH one — a bed cost a
+  // quarter-second of sound off the end, so the last words of a narration would
+  // simply be missing. It is not the ducking: `duck: false` loses the identical
+  // 0.235s, which leaves `amix=duration=first` reading the end of an
+  // infinitely-looped input early. Rather than tune ffmpeg's buffering, this
+  // removes the question — and it also closes the 16ms overhang the no-bed path
+  // always had.
+  // PADDED TO AN EXACT LENGTH, not to infinity. The first attempt was a bare
+  // `apad` with `-shortest`, which stalls: the padded stream never ends and
+  // `-shortest` did not cut it, so ffmpeg sat there producing silence — it never
+  // finished even the no-bed case. `whole_dur` is deterministic and bounded, and
+  // the length is known because the director measures every segment.
+  const totalSeconds = a.segmentSeconds && a.segmentSeconds.length >= segs.length
+    ? assembledSeconds(a.segmentSeconds.slice(0, segs.length), hasRealTransition(plan) ? plan : undefined)
+    : 0;
+  const pad = totalSeconds > 0 ? `,apad=whole_dur=${r2(totalSeconds)}` : "";
+  parts.push(`${aOut}alimiter=limit=0.95:level=disabled${pad}[aout]`);
   aOut = "[aout]";
 
   if (a.subtitlePath) {

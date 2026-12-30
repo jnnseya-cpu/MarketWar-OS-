@@ -172,6 +172,11 @@ if (mode === "none") {
     "No STRIPE_SECRET_KEY in this environment, so Stripe cannot be asked to emit anything. That is demo mode, not a "
     + "fault — but the money path is unproven here and this run does not claim otherwise.");
   console.log("\n0 proven · 1 could not be exercised here · 0 broken");
+  // THE BRANCH THAT ACTUALLY RUNS WITHOUT A KEY, and the one the tally was
+  // missing from. The summary at the foot of this file was given a
+  // sweep-readable tally first and it changed nothing, because this early exit
+  // never reaches it — a fix applied to the path that was not being taken.
+  console.log("0 proven, 0 broken");
   process.exit(0);
 }
 console.log(`Key mode: ${mode.toUpperCase()}${mode === "test" ? " (no real money exists in test mode)" : ""}`);
@@ -420,6 +425,11 @@ const fails = steps.filter((s) => s.state === "fail");
 const skips = steps.filter((s) => s.state === "skip");
 const passes = steps.filter((s) => s.state === "pass");
 console.log(`\n${passes.length} proven · ${skips.length} could not be exercised here · ${fails.length} broken`);
+// The same line again in the shape `verify:drivers` parses. The informative one
+// above keeps its middle term — the skips are the honest part of it — but the
+// sweep's regex wants `N proven, M broken` adjacent, so it read this driver as
+// printing no tally at all and counted it as zero.
+console.log(`${passes.length} proven, ${fails.length} broken`);
 if (skips.length) {
   console.log("\nNOT PROVEN BY THIS RUN, and not claimed:");
   for (const s of skips) console.log(`  · ${s.name} — ${s.detail}`);

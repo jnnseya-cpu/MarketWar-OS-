@@ -1334,10 +1334,18 @@ test("assembleArgs: all cuts render EXACTLY as before — nothing is downgraded"
     segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"],
     width: 854, height: 480, fps: 30, outputPath: "/tmp/out.mp4",
   };
-  const before = assembleArgs(base);
+  // LIKE FOR LIKE: both sides carry the measured durations, so the only
+  // variable is the transition plan. Comparing a plan against NO durations at
+  // all stopped being the right comparison in §217, when measured durations
+  // started enabling the audio pad that keeps the sound as long as the picture —
+  // a fix, not a downgrade, and one this test was briefly reading as a change in
+  // the cut path.
+  const before = assembleArgs({ ...base, segmentSeconds: [3, 3] });
   const withCuts = assembleArgs({ ...base, segmentSeconds: [3, 3], transitions: [{ kind: "cut", seconds: 0 }] });
   assert.deepEqual(withCuts.args, before.args, "an all-cut plan must change nothing");
   assert.match(before.args[before.args.indexOf("-filter_complex") + 1], /concat=n=2:v=1:a=1/);
+  // And a production that supplies nothing new still assembles.
+  assert.match(assembleArgs(base).args[assembleArgs(base).args.indexOf("-filter_complex") + 1], /concat=n=2:v=1:a=1/);
 });
 
 test("assembleArgs: a transition without measured durations is REFUSED, not guessed", async () => {
@@ -1602,7 +1610,9 @@ test("the reported caption count is read back out of what ffmpeg was given", asy
 
 test("burning captions forces the re-encode path — a stream copy cannot burn text", async () => {
   const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
-  assert.match(src, /if \(subtitlePath\) needsFilter = true;/);
+  // §217 widened this to cover the music bed, which is a re-encode for the same
+  // reason; the point of this test is unchanged — captions cannot stream-copy.
+  assert.match(src, /if \(subtitlePath \|\| musicPath\) needsFilter = true;/);
 });
 
 test("both doors carry the captions flag", () => {
@@ -1629,4 +1639,147 @@ test("assembleArgs really emits the subtitles filter, and escapes the path", asy
   });
   const fgPlain = plain[plain.indexOf("-filter_complex") + 1] || "";
   assert.ok(!/subtitles=/.test(fgPlain));
+});
+
+// ---------------------------------------------------------------------------
+// §217 — the music bed. Third module in the same state: the ducking chain has
+// existed since Phase 2, `produce()` took a `musicPath`, nothing ever set one.
+// ---------------------------------------------------------------------------
+
+test("a music bed may come from ONE host — ours — and nothing else", async () => {
+  const { musicHostAllowed, MUSIC_HOST } = await import("../src/shared/video-music.ts");
+  assert.equal(musicHostAllowed(`https://${MUSIC_HOST}/v0/b/x/o/t.mp3?alt=media&token=t`), true);
+  // The director has to READ the track's bytes to mix it, so a customer-supplied
+  // URL is a server-side fetch: SSRF in its plainest form.
+  for (const bad of [
+    "http://169.254.169.254/latest/meta-data/",          // the cloud metadata service
+    "http://127.0.0.1:8080/x.mp3",
+    "http://[::1]/x.mp3",
+    "https://firebasestorage.googleapis.com.evil.net/x.mp3", // the endsWith trap
+    "https://evil.firebasestorage.googleapis.com/x.mp3",     // the subdomain trap
+    `http://${MUSIC_HOST}/x.mp3`,                        // the downgrade
+    "file:///etc/passwd",
+    "ftp://example.com/x.mp3",
+    "//firebasestorage.googleapis.com/x.mp3",
+    "javascript:alert(1)",
+    "", "   ", null, undefined, 7, {}, [],
+  ]) {
+    assert.equal(musicHostAllowed(bad), false, `${JSON.stringify(bad)} must be refused`);
+  }
+});
+
+test("the host check is an EXACT match, not a suffix test", async () => {
+  // COMMENTS STRIPPED FIRST. The first version of this scan read the whole file
+  // and failed on the comment that EXPLAINS why `endsWith` is wrong — a check
+  // failing for a reason unrelated to what it tests, from the other direction.
+  const src = readFileSync(new URL("../src/shared/video-music.ts", import.meta.url), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+  assert.ok(!/endsWith/.test(src), "a suffix test is the classic bypass");
+  assert.match(src, /hostname\.toLowerCase\(\) === MUSIC_HOST/);
+});
+
+test("the fetch refuses to follow a redirect", async () => {
+  // A 302 from our own bucket to anywhere else is the whole SSRF bypass in one
+  // line, host allowlist or not.
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("async function fetchMusic"));
+  assert.match(fn.slice(0, 900), /redirect:\s*"error"/);
+  assert.match(fn.slice(0, 1600), /randomUUID/, "and the filename must never come from the URL");
+});
+
+test("a refused track is stored as nothing at all", async () => {
+  const { __resetVideoProjects, createProject } = await import("../src/backend/video-projects.ts");
+  __resetVideoProjects();
+  const made = await createProject({
+    brandId: "brand_mus", orgId: "org_mus", title: "m", mode: "marketing_video",
+    brief: "music", aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 10,
+    qualityMode: "economy", musicUrl: "http://169.254.169.254/latest/meta-data/",
+  });
+  assert.equal(made.project?.musicUrl, undefined);
+});
+
+test("music is OFF by default — the platform licences no track to supply", async () => {
+  const { __resetVideoProjects, createProject } = await import("../src/backend/video-projects.ts");
+  __resetVideoProjects();
+  const made = await createProject({
+    brandId: "brand_mus2", orgId: "org_mus2", title: "m", mode: "marketing_video",
+    brief: "music", aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 10, qualityMode: "economy",
+  });
+  assert.equal(made.project?.musicUrl, undefined);
+  // And the opposite direction to captions, deliberately: a bed under an
+  // explainer that did not ask for one is a defect, a caption never is.
+  assert.equal(made.project?.captions, true);
+});
+
+test("the mixed audio is padded to an EXACT length, never to infinity", async () => {
+  // The first attempt was a bare `apad` with `-shortest`. It STALLS: the padded
+  // stream never ends and `-shortest` did not cut it, so ffmpeg sat producing
+  // silence and never finished even the no-bed case.
+  const src = readFileSync(new URL("../src/backend/video-compose.ts", import.meta.url), "utf8");
+  assert.match(src, /apad=whole_dur=/, "the pad must be bounded");
+  assert.ok(!/"-shortest"/.test(src), "and -shortest must not be how the file is ended");
+});
+
+test("a bed costs no audio off the end — the pad closes a measured 0.235s gap", async () => {
+  const { assembleArgs } = await import("../src/backend/video-compose.ts");
+  const withBed = assembleArgs({
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"], outputPath: "/tmp/o.mp4",
+    width: 854, height: 480, fps: 30, segmentSeconds: [3, 3],
+    music: { path: "/tmp/bed.wav", volume: 0.18, duck: true },
+  });
+  const fg = withBed.args[withBed.args.indexOf("-filter_complex") + 1];
+  assert.match(fg, /apad=whole_dur=6/, "padded to the real total, 3 + 3");
+  // Without measured durations there is nothing to pad TO, and padding to a
+  // guess would be worse than not padding.
+  const noDurs = assembleArgs({
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"], outputPath: "/tmp/o.mp4",
+    width: 854, height: 480, fps: 30,
+    music: { path: "/tmp/bed.wav", volume: 0.18, duck: true },
+  });
+  const fg2 = noDurs.args[noDurs.args.indexOf("-filter_complex") + 1];
+  assert.ok(!/apad/.test(fg2));
+});
+
+test("the pad accounts for transitions shortening the timeline", async () => {
+  const { assembleArgs } = await import("../src/backend/video-compose.ts");
+  const { args } = assembleArgs({
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"], outputPath: "/tmp/o.mp4",
+    width: 854, height: 480, fps: 30, segmentSeconds: [3, 3],
+    transitions: [{ kind: "crossfade", seconds: 0.4 }],
+    music: { path: "/tmp/bed.wav", volume: 0.18, duck: true },
+  });
+  const fg = args[args.indexOf("-filter_complex") + 1];
+  // 3 + 3 - 0.4 = 5.6, not 6. Padding to 6 would put 0.4s of silence on the end.
+  assert.match(fg, /apad=whole_dur=5\.6/);
+});
+
+test("mixing a bed forces the re-encode path", async () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /if \(subtitlePath \|\| musicPath\) needsFilter = true;/);
+});
+
+test("a refused or unreachable track is explained, not swallowed", async () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(src, /musicNote = musicRefusal\(project\.musicUrl\)/);
+  assert.match(src, /musicNote: musicNote \|\| undefined/, "and it must reach the outcome");
+});
+
+test("the music door refuses a bad host WITH A REASON, at the door", async () => {
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  assert.match(route, /musicHostAllowed\(m\)/);
+  assert.match(route, /musicRefusal\(m\)[\s\S]{0,60}status: 400/);
+  // An empty string is how a customer removes the bed, not an error.
+  assert.match(route, /m === "" \|\| m === null\) patch\.musicUrl = undefined/);
+});
+
+test("audio uploads go through the EXISTING brand-assets route, not a second one", async () => {
+  const route = readFileSync(new URL("../src/app/api/brand-assets/route.ts", import.meta.url), "utf8");
+  assert.match(route, /audio\\\/\(mpeg/, "the existing route must accept audio");
+  assert.match(route, /"audio\/mpeg": "mp3"/);
+  // SVG stays excluded — it was a stored-XSS vector and audio does not change that.
+  assert.ok(!/image\\\/svg/.test(route.slice(route.indexOf("const ALLOWED"), route.indexOf("const EXT"))));
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /\/api\/brand-assets/, "and the page must use it rather than a new endpoint");
+  assert.match(page, /musicUrl: musicUrl \|\| undefined/);
 });
