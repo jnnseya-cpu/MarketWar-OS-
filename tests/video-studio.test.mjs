@@ -18,6 +18,7 @@ import {
   ANIMATION_METHODS, isPremiumMethod, ANIMATION_TIER, TIMELINE_SCHEMA_VERSION,
 } from "../src/shared/video-timeline.ts";
 import { routeScene, routeProduction, methodMeets } from "../src/shared/animation-router.ts";
+import { TRANSITION_KINDS } from "../src/shared/video-timeline.ts";
 import {
   createProject, putScenes, listScenes, getProject, patchScene, patchProject,
   putTimeline, getTimeline, deleteProject, canTransition, modeBuildable,
@@ -1220,4 +1221,171 @@ test("the recovery reverses the LEDGER ONLY — crediting the wallet would mint 
   assert.ok(/refundSpend\(/.test(body), "the recovery must reverse the production's ledger");
   assert.ok(!/creditAcus\(/.test(body), "the recovery must NOT credit the wallet — that mints ACUs");
   assert.ok(!/debitAcus\(/.test(body), "and it must not debit it either");
+});
+
+// ---------------------------------------------------------------------------
+// §214 — transitions: the field that was stored on every scene and rendered on
+// none of them. The schema validated six kinds, the scene-patch route accepted
+// them, and the assembler emitted a hard concat whatever the field said.
+// ---------------------------------------------------------------------------
+
+test("xfadeFor: only a known kind becomes a filter name", async () => {
+  const { xfadeFor } = await import("../src/backend/video-compose.ts");
+  assert.equal(xfadeFor("crossfade"), "fade");
+  assert.equal(xfadeFor("fade-through-black"), "fadeblack");
+  assert.equal(xfadeFor("dip-to-white"), "fadewhite");
+  assert.equal(xfadeFor("wipe"), "wiperight");
+  assert.equal(xfadeFor("slide"), "slideleft");
+  assert.equal(xfadeFor("cut"), null, "a cut is the absence of a filter");
+});
+
+test("xfadeFor: a customer-set string cannot become filter syntax", async () => {
+  // THE SECURITY BOUNDARY. `VideoScene.transition` is a plain string a customer
+  // sets through the scene-patch route, and this value goes INSIDE a
+  // filtergraph. Anything not on the list must map to nothing at all.
+  const { xfadeFor } = await import("../src/backend/video-compose.ts");
+  for (const hostile of [
+    "fade;drawtext=text=pwned", "fade'", 'fade"', "fade:duration=99", "fade[v]",
+    "../../etc/passwd", "$(id)", "`id`", "", " ", "FADE", "crossfade ", null, undefined, 7, {}, [],
+  ]) {
+    assert.equal(xfadeFor(hostile), null, `${JSON.stringify(hostile)} must map to nothing`);
+  }
+});
+
+test("every transition the schema advertises is actually renderable", async () => {
+  // A kind the schema accepts but the renderer cannot make is a promise the
+  // product does not keep — which is exactly what the whole field was.
+  const { xfadeFor } = await import("../src/backend/video-compose.ts");
+  const { TRANSITION_KINDS } = await import("../src/shared/video-timeline.ts");
+  for (const k of TRANSITION_KINDS) {
+    if (k === "cut") continue;
+    assert.equal(typeof xfadeFor(k), "string", `${k} is advertised but has no filter`);
+  }
+});
+
+test("transitionPlan: one entry per JOIN, and the last scene's is dropped", async () => {
+  const { transitionPlan } = await import("../src/backend/video-compose.ts");
+  const plan = transitionPlan(["crossfade", "wipe", "slide", "crossfade"], [3, 3, 3, 3]);
+  assert.equal(plan.length, 3, "four scenes have three joins");
+  assert.deepEqual(plan.map((t) => t.kind), ["crossfade", "wipe", "slide"]);
+});
+
+test("transitionPlan: an overlap cannot eat the shots it joins", async () => {
+  // ffmpeg does NOT refuse an xfade as long as its own input — it renders a shot
+  // that is never on screen by itself. Capped at a third of the shorter side.
+  const { transitionPlan } = await import("../src/backend/video-compose.ts");
+  const plan = transitionPlan(["crossfade"], [0.9, 10], 5);
+  assert.equal(plan[0].kind, "crossfade");
+  assert.ok(plan[0].seconds <= 0.3 + 1e-9, `0.9s shot capped the overlap, got ${plan[0].seconds}`);
+
+  // And below a couple of frames it is a glitch, not a transition.
+  const tiny = transitionPlan(["crossfade"], [0.1, 0.1]);
+  assert.equal(tiny[0].kind, "cut", "an overlap too short to see degrades to a cut");
+  assert.equal(tiny[0].seconds, 0);
+});
+
+test("transitionPlan: an unknown stored value degrades to a cut, it does not throw", async () => {
+  const { transitionPlan } = await import("../src/backend/video-compose.ts");
+  const plan = transitionPlan(["fade;rm -rf", undefined, 42], [3, 3, 3, 3]);
+  assert.deepEqual(plan.map((t) => t.kind), ["cut", "cut", "cut"]);
+  assert.deepEqual(plan.map((t) => t.seconds), [0, 0, 0]);
+});
+
+test("assembledSeconds: ONE function, because two would disagree", async () => {
+  // The renderer overlaps the shots and the quality gate checks the running
+  // time. If each worked the length out separately, every transitioned video
+  // would be failed by the gate for being exactly as short as it was asked to be
+  // — and three mutations of this function prove the gate really does catch it.
+  const { assembledSeconds } = await import("../src/backend/video-compose.ts");
+  assert.equal(assembledSeconds([3, 3, 3]), 9, "no transitions means no shortening");
+  assert.equal(
+    assembledSeconds([3, 3, 3], [{ kind: "crossfade", seconds: 0.4 }, { kind: "crossfade", seconds: 0.4 }]),
+    8.2,
+    "each join removes its own length, once",
+  );
+  assert.equal(
+    assembledSeconds([3, 3, 3], [{ kind: "cut", seconds: 0 }, { kind: "crossfade", seconds: 0.5 }]),
+    8.5,
+    "a cut in the middle removes nothing",
+  );
+  assert.equal(assembledSeconds([]), 0);
+});
+
+test("assembleArgs: a transition builds an xfade chain, not a concat", async () => {
+  const { assembleArgs } = await import("../src/backend/video-compose.ts");
+  const { args } = assembleArgs({
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"],
+    width: 854, height: 480, fps: 30, outputPath: "/tmp/out.mp4",
+    segmentSeconds: [3, 3, 3],
+    transitions: [{ kind: "crossfade", seconds: 0.4 }, { kind: "fade-through-black", seconds: 0.4 }],
+  });
+  const graph = args[args.indexOf("-filter_complex") + 1];
+  assert.match(graph, /xfade=transition=fade:duration=0\.4:offset=2\.6/, "the first join starts 0.4s before the first shot ends");
+  assert.match(graph, /xfade=transition=fadeblack:duration=0\.4:offset=5\.2/, "and the second accounts for the overlap already spent");
+  assert.match(graph, /acrossfade=d=0\.4/, "the sound is crossfaded by the same amount");
+  assert.ok(!/concat=n=3/.test(graph), "the flat three-way concat must be gone");
+});
+
+test("assembleArgs: all cuts render EXACTLY as before — nothing is downgraded", async () => {
+  // The additive law: a production that asked for nothing new must come out
+  // byte-identical to the one the previous version produced.
+  const { assembleArgs } = await import("../src/backend/video-compose.ts");
+  const base = {
+    segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"],
+    width: 854, height: 480, fps: 30, outputPath: "/tmp/out.mp4",
+  };
+  const before = assembleArgs(base);
+  const withCuts = assembleArgs({ ...base, segmentSeconds: [3, 3], transitions: [{ kind: "cut", seconds: 0 }] });
+  assert.deepEqual(withCuts.args, before.args, "an all-cut plan must change nothing");
+  assert.match(before.args[before.args.indexOf("-filter_complex") + 1], /concat=n=2:v=1:a=1/);
+});
+
+test("assembleArgs: a transition without measured durations is REFUSED, not guessed", async () => {
+  // An xfade is placed at an absolute offset. Guessing the durations would
+  // render a video that drifts further out of step with every join — which
+  // plays, and is wrong, and nothing would say so.
+  const { assembleArgs } = await import("../src/backend/video-compose.ts");
+  assert.throws(
+    () => assembleArgs({
+      segmentPaths: ["/tmp/a.mp4", "/tmp/b.mp4"],
+      width: 854, height: 480, fps: 30, outputPath: "/tmp/out.mp4",
+      transitions: [{ kind: "crossfade", seconds: 0.4 }],
+    }),
+    /measured duration/i,
+  );
+});
+
+test("the scene-patch route refuses a transition that is not a kind", () => {
+  // It used to accept any string at all, which was harmless only while nothing
+  // rendered it.
+  const src = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  assert.match(src, /isTransitionKind\(patch\.transition\)/, "the route must check the value against the list");
+  assert.match(src, /status:\s*400/, "and refuse it rather than storing it");
+});
+
+test("the page's transition picker offers exactly what the renderer can make", () => {
+  // A picker offering a seventh kind is a promise the renderer breaks; one
+  // offering five hides a feature that exists. The page's list is a literal
+  // because it is a client component, so this is what keeps the two in step.
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  const m = /const TRANSITIONS = \[([^\]]*)\]/.exec(page);
+  assert.ok(m, "the page must declare its transition list");
+  const offered = m[1].split(",").map((x) => x.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  assert.deepEqual(
+    [...offered].sort(),
+    [...TRANSITION_KINDS].sort(),
+    "the picker and the schema must offer the same set",
+  );
+});
+
+test("the storyboard write CARRIES the transition — the door that was dropping it", () => {
+  // THE DEFECT THIS PINS, caught before it shipped. The scene-patch path was
+  // validated while the storyboard path built each scene explicitly and left
+  // `transition` out entirely — so the picker on the page would have been
+  // silently discarded and a customer who chose a crossfade would have been
+  // given a cut, with nothing anywhere saying so.
+  const src = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  const sb = src.slice(src.indexOf('case "storyboard"'), src.indexOf('case "plan"'));
+  assert.match(sb, /transition:\s*isTransitionKind\(o\.transition\)/, "the storyboard write must carry a checked transition");
+  assert.match(sb, /:\s*"cut"/, "and fall back to a cut rather than storing something unrenderable");
 });

@@ -53,6 +53,7 @@ import { routeProduction, type SceneRequirement, type SceneAssets } from "@/shar
 import { type AnimationMethod } from "@/shared/video-timeline";
 import {
   sceneArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
+  transitionPlan, hasRealTransition, assembledSeconds,
   sceneSecondsFromAudio, estimateSceneSeconds, isCameraMove, type CameraMove, type ProbeResult,
 } from "@/backend/video-compose";
 import { renderTo, probeFile, measureLoudness, measureBlack, renderCapability } from "@/backend/video-render-local";
@@ -609,8 +610,18 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
     probes.push(pr);
   }
 
+  // ---- the joins the scenes asked for. Stored on every scene since Phase 1 and
+  // rendered on none of them until now: a hard cut was emitted whatever the
+  // field said. Clamped by `transitionPlan` against the MEASURED durations, so
+  // an overlap can never eat the shots it joins.
+  const segmentSeconds = probes.map((pr) => pr.durationSec);
+  const plan = transitionPlan(scenes.map((sc) => sc.transition), segmentSeconds);
+  const transitioned = hasRealTransition(plan);
+
   const match = segmentsMatch(probes);
-  const needsFilter = Boolean(opts.musicPath || opts.subtitlePath) || !match.ok;
+  // A transition CANNOT be stream-copied — overlapping two shots is re-encoding
+  // by definition, so asking for one takes the fast path off the table.
+  const needsFilter = Boolean(opts.musicPath || opts.subtitlePath) || !match.ok || transitioned;
   const outPath = join(dir, `final_${randomUUID()}.mp4`);
 
   let outcome;
@@ -629,6 +640,8 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
       fps: project.fps,
       music: opts.musicPath ? { path: opts.musicPath, volume: opts.musicVolume ?? 0.18, duck: true } : undefined,
       subtitlePath: opts.subtitlePath,
+      transitions: plan,
+      segmentSeconds,
     });
     outcome = await renderTo(args, outPath);
   }
@@ -641,7 +654,14 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
   // ---- the quality gate. §19, and the only thing that decides COMPLETED.
   const qcErr = await setStage(project, "QUALITY_CHECK");
   if (qcErr) return { status: "blocked", reason: "bad_state", message: qcErr };
-  const expected = scenes.reduce((n, s) => n + (s.actualSeconds ?? s.targetSeconds), 0);
+  // THE SAME FUNCTION THE RENDERER USED. A transition removes its own length
+  // from the running time, once per join; working that out separately here is
+  // how a correct video gets failed by its own quality gate for being exactly
+  // as short as it was asked to be.
+  const expected = assembledSeconds(
+    scenes.map((s) => s.actualSeconds ?? s.targetSeconds),
+    transitioned ? plan : undefined,
+  );
   const loud = await measureLoudness(outPath);
   const black = await measureBlack(outPath);
   const qc = runQc({

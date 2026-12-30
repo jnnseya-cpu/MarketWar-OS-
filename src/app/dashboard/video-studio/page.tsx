@@ -98,6 +98,10 @@ const CAMERA_MOVES = [
   "tilt_up", "tilt_down", "dolly_in", "dolly_out", "shake", "cinematic_crop", "hold",
 ];
 
+// The six the renderer can actually make. Kept in step with TRANSITION_KINDS by
+// a test, because a picker offering a seventh is a promise the renderer breaks.
+const TRANSITIONS = ["cut", "crossfade", "fade-through-black", "dip-to-white", "wipe", "slide"];
+
 const STATE_TONE: Record<string, "good" | "bad" | "warn" | "info" | "neutral"> = {
   COMPLETED: "good", FAILED: "bad", CANCELLED: "bad",
   PAUSED: "warn", AWAITING_APPROVAL: "warn",
@@ -112,6 +116,9 @@ const prettyMode = (m: string) => m.replace(/_/g, " ").replace(/^\w/, (c) => c.t
 const blankScene = (order: number) => ({
   order, objective: "", narration: "", visualPrompt: "",
   cameraMove: "ken_burns", cameraMoveWanted: true, motion: "camera",
+  // How this scene joins the NEXT one. A cut by default: a transition on every
+  // join is the look of a template, and the last scene's is ignored anyway.
+  transition: "cut",
   characters: 0, speaks: false, graphics: false, physicalInteraction: false,
   targetSeconds: 4, assetIds: [] as string[],
 });
@@ -456,6 +463,18 @@ export default function VideoStudioPage() {
                         className="input w-full text-xs"
                       >
                         {CAMERA_MOVES.map((m) => <option key={m} value={m}>{m.replace(/_/g, " ")}</option>)}
+                      </select>
+                      <select
+                        value={d.transition}
+                        onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, transition: e.target.value } : x)))}
+                        aria-label={`How scene ${i + 1} joins the next`}
+                        className="input w-full text-xs"
+                        disabled={i === drafts.length - 1}
+                        title={i === drafts.length - 1 ? "The last scene has nothing to join to." : "How this scene joins the next one."}
+                      >
+                        {TRANSITIONS.map((t) => (
+                          <option key={t} value={t}>{t === "cut" ? "cut to next" : t.replace(/-/g, " ")}</option>
+                        ))}
                       </select>
                     </div>
                   ))}
