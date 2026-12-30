@@ -18830,3 +18830,110 @@ six signals remain permanently unmeasurable until something meters seats,
 campaigns and storage; they are now reported as such rather than silently absent.
 The `POST action: "upgrade"` path is left exactly as it was — it is documented on
 `/developers` and removing it would drop a published API.
+
+---
+
+## §231 — Public information brought up to date, and the claims amplified
+
+Owner instruction: *"Update all public information and amplifier marketing."*
+
+### What was actually stale
+
+Checked every public copy surface rather than assuming. Two real gaps, and three
+false alarms worth recording so they are not re-investigated:
+
+| Surface | Finding |
+|---|---|
+| `feature-pages.ts` — video page | **STALE.** Zero mention of §227's depth planes. The capability shipped and the page that sells it never heard about it. |
+| `site-faq.ts` — the home-page FAQ | **GAP.** Eight questions, and neither video nor data security was one of them — the two a buyer asks before paying. |
+| `/security` page "25 checks" | Already correct. A historical comment recording the FIFTH instance of the derived-from-the-wrong-set defect; the page derives 16 anonymous / 25 total properly. |
+| `feature-pages.ts` "ten agents" | Illustrative prose about how a guess launders through a chain, not a count. |
+| `feature-coverage.ts` "32 checks" | A comment recording §151's published error. |
+
+### ✅ The video page now says what §227 built
+
+The `limit` already said "colour, depth and camera movement" while the proof said
+nothing about depth at all. Added the measurement, not an adjective:
+
+> the far plane travelled 11.6 pixels where the near one travelled 88: a ratio of
+> 7.6 to one, which is a depth cue no zoom or pan across a single flat picture can
+> produce, however it is written.
+
+And a new FAQ answering what cinematic quality actually changes, with the reason
+the no-extra-cost claim is honest attached to it: **the work runs on our own
+machines rather than a provider's.** A price claim separated from its reason is
+the kind that survives until the reason stops being true.
+
+### ✅ The data-security page answers its own hardest question
+
+That page already ended with *"Can you show me which protections are active on my
+deployment right now? This is the one that separates a security posture from a
+security page."* — and had no answer to it beyond the key design. §228 produced
+one, so it is now on the page: a new section, **"The third failure: a rule that
+reads correctly"**, explaining that a browser signing in holds the platform's
+public configuration by necessity, so for a request that addresses the database
+directly the rules are not a second layer of defence — they are the only layer.
+
+With the concrete reason reading them is insufficient: the size cap on a combined
+read-and-write rule, where on a read the thing being measured does not exist yet,
+which denied every customer their own files **while reading perfectly sensibly to
+three different people**.
+
+### ✅ Two questions added to the FAQ a model quotes from
+
+The home-page FAQ is also the `FAQPage` markup. Our own GEO report failed
+"Answerable content" at weight 20 for having no question headings; both new
+entries flow into the rendered page **and** the JSON-LD through the existing
+array, with no new wiring.
+
+Both numbers are **derived** (`buildableVideoCount()`, `keylessVideoCount()`) for
+the reason that module already states: "32 checks" against a code that said 31
+was published and wrong within a month.
+
+### ❗ A pinned count that punished growth as hard as deletion
+
+`tests/ai-findability.test.mjs` pinned `SITE_FAQ.length === 8` — reason given:
+*"so a trim cannot quietly take the page back under the threshold"*. It was
+guarding a FLOOR and asserting EQUALITY, so adding the two questions it exists to
+encourage failed it. Converted to `>= 8`: the measured eight cannot be reduced,
+every question is still held to the counting regex, and growth is no longer a
+regression. A guard whose failure mode includes "someone improved the thing"
+reports the wrong thing.
+
+### Mutations run, all three biting
+
+| Mutation | Result |
+|---|---|
+| Type the video count (`"fifteen"`) instead of deriving it | test 19 fails |
+| Add "We are SOC 2 certified." to the security answer | test 20 fails |
+| Drop the reason the no-extra-cost depth claim is honest | test 21 fails |
+
+The third was initially recorded as NOT biting. That was wrong, and the way it was
+wrong is worth keeping: the mutation script's second replacement silently failed
+on an escaped apostrophe, so one anchor survived and the test passed **for a
+reason unrelated to what it tested** — recurring defect #2 and #3 together, in my
+own instrument. Caught by the anchor count printed beside the result, which is why
+it is printed. Re-run with both anchors asserted: it bites.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 15 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 26.5s |
+| `tests/public-claims.test.mjs` | **21 pass** (18 → 21) |
+| `tests/ai-findability.test.mjs` | 17 pass |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,810 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1546 items |
+
+### What is NOT claimed
+
+No savings percentage appears anywhere (the gate forbids it). No certification is
+implied, and a test now fails if one ever is — this platform holds none, and the
+feature page argues at length that a certificate describes a process on the day of
+the audit rather than the behaviour of a system today. The 78/100 grade B our own
+scanner gave `marketwaros.com` is **not** fixed by this section: DMARC `p=none`
+and the CSP `'unsafe-inline'` remain owner-side DNS and header work, so nothing
+added here claims we pass our own scan.

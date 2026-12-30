@@ -21,6 +21,9 @@
 // 31), so it is read from the list and a test holds the two together.
 
 import { INCLUDED_TOOLS } from "@/shared/included-tools";
+// §231: the video numbers are DERIVED for the same reason the tool count is —
+// "32 checks" where the code said 31 was published and wrong within a month.
+import { buildableVideoCount, keylessVideoCount } from "@/shared/video-claims";
 
 export type SiteFaqItem = { q: string; a: string };
 
@@ -31,6 +34,10 @@ const spell = (n: number): string => WORDS[n] ?? String(n);
 
 /** How many tools the platform replaces, as a word. Counted, never typed. */
 const TOOL_COUNT = spell(INCLUDED_TOOLS.length);
+
+/** Kinds of video that can be built, and how many need no provider key. Counted. */
+const VIDEO_COUNT = spell(buildableVideoCount());
+const VIDEO_KEYLESS = spell(keylessVideoCount());
 
 export const SITE_FAQ: SiteFaqItem[] = [
   {
@@ -60,6 +67,14 @@ export const SITE_FAQ: SiteFaqItem[] = [
   {
     q: "Can you get me more reviews and followers?",
     a: "More reviews, yes — from people you actually served. The platform reads your customer list, works out who is eligible (a real order, finished long enough ago to have an opinion, not asked recently, consent intact), builds the correct review link for the platform you choose, and paces the sending so a sudden burst does not trip the filters. Everyone eligible gets the same link, because screening for the happy ones first is illegal under the UK DMCC Act 2024 and the US FTC rule. Supplied reviews and bought followers are not available here at any price: the penalty for them lands on your page, not ours, and bought followers make your reach worse because every feed ranks by engagement rate.",
+  },
+  {
+    q: "Can it actually make the video, or just write the script?",
+    a: `It makes the video. ${VIDEO_COUNT.charAt(0).toUpperCase() + VIDEO_COUNT.slice(1)} kinds of video, and ${VIDEO_KEYLESS} of them need no provider key and no card at all \u2014 the scenes are composed, the narration is timed from the audio rather than guessed from the word count, and the file is rendered here. Scene length is measured, not estimated: on a real run, narration of 1.0, 2.5 and 6.0 seconds produced 1.70, 3.20 and 6.70 seconds on screen against a storyboard that said four seconds for all three. Choosing cinematic quality cuts every scene into depth planes that move at different rates, so the foreground travels further than the background \u2014 real parallax, on our own machines, at the same price as a flat camera move. What it will not do without a key is invent photoreal footage of a real place, and it says so before you start rather than after.`,
+  },
+  {
+    q: "Is my data safe on software other businesses use too?",
+    a: "The honest version: shared software means your data and somebody else's are in the same database, and what keeps them apart is a design decision you are entitled to interrogate. Here the brand is part of every key rather than a filter applied by each query, because a filter works until one query forgets and that query is always the newest one. Underneath that, the database rules are not reviewed by eye \u2014 they are executed against Google's own rules engine before release, as a signed-out visitor, as the owner, and as a second signed-in tenant trying to read the first one's data. That matters because a browser signing in holds the platform's public configuration by necessity, so those rules are the only thing standing in front of a customer who addresses the database directly. We can also show you which protections are active on your own deployment right now, which is the question that separates a security posture from a security page.",
   },
   {
     q: "Which AI powers the agents, and do I need my own account?",

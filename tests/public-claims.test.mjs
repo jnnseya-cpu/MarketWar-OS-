@@ -412,3 +412,68 @@ test("a mode that needs a provider says so wherever it is sold", async () => {
   assert.match(blurb, /provider key/i);
   assert.match(blurb, /premium quality/i);
 });
+
+// ---------------------------------------------------------------------------
+// §231: THE TWO QUESTIONS A BUYER ASKS THAT THE FAQ DID NOT ANSWER.
+//
+// The home-page FAQ is also the FAQPage markup, which is the format an assistant
+// lifts when asked a question about this platform — our own GEO report failed
+// "Answerable content" at weight 20 for having no question headings at all. It
+// had eight entries and neither video nor data security was one of them, which
+// are the two things a buyer asks before paying.
+//
+// Both new answers state measured facts, so both are held to the code.
+// ---------------------------------------------------------------------------
+test("the video answer on the home page counts the modes, never types them", async () => {
+  const { SITE_FAQ } = await import("@/shared/site-faq");
+  const { buildableVideoCount, keylessVideoCount } = await import("@/shared/video-claims");
+  const item = SITE_FAQ.find((f) => /make the video/i.test(f.q));
+  assert.ok(item, "the home page must answer whether it actually makes the video");
+
+  // Spelled, because the module writes small numbers as words — the figures must
+  // still BE the registry's figures. "32 checks" against a code that said 31 is
+  // the defect this guards, and it was published.
+  const words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+  assert.match(item.a, new RegExp(`\\b${words[buildableVideoCount()]}\\b`, "i"),
+    `the answer must name ${buildableVideoCount()} buildable kinds of video`);
+  assert.match(item.a, new RegExp(`\\b${words[keylessVideoCount()]}\\b`, "i"),
+    `the answer must name ${keylessVideoCount()} that need no key`);
+
+  // And it must keep saying what it will NOT do, which is the half that makes
+  // the rest believable.
+  assert.match(item.a, /without a key|no provider key/i);
+});
+
+test("the data-security answer promises a demonstration, never a certificate", async () => {
+  const { SITE_FAQ } = await import("@/shared/site-faq");
+  const item = SITE_FAQ.find((f) => /data safe/i.test(f.q));
+  assert.ok(item, "the home page must answer whether data is safe on shared software");
+  // The feature page argues at length that a certificate describes a process on
+  // the day of the audit rather than the behaviour of a system today. Selling one
+  // on the home page would contradict our own argument.
+  assert.doesNotMatch(item.a, /\b(ISO ?27001|SOC ?2|certified|certification|accredited)\b/i,
+    "this platform holds no security certification and must never imply one");
+  // It claims the rules are EXECUTED. That claim is only true while the suite
+  // that executes them exists.
+  assert.match(item.a, /executed against/i);
+  const { readFileSync } = await import("node:fs");
+  const suite = readFileSync(new URL("./security-rules.test.mjs", import.meta.url), "utf8");
+  assert.match(suite, /rules-unit-testing/, "the claim that rules are executed needs the suite that executes them");
+  assert.match(suite, /second signed-in tenant/, "the answer names this caller specifically");
+});
+
+test("no public claim about depth outruns what the renderer does", async () => {
+  const { FEATURE_PAGES } = await import("@/shared/feature-pages");
+  const page = FEATURE_PAGES.find((p) => p.slug === "why-your-marketing-video-takes-a-week");
+  assert.ok(page, "the video feature page must exist");
+  const text = `${page.proof} ${page.limit} ${page.faq.map((f) => f.a).join(" ")}`;
+  if (/parallax|depth plane/i.test(text)) {
+    // The platform composes depth planes from artwork it drew. It does not
+    // ESTIMATE depth from a photograph, and must never be read as doing so.
+    assert.doesNotMatch(text, /depth (estimation|from your photo|from a photograph)/i);
+    // And the price claim must stay joined to the reason it is true.
+    assert.match(text, /our own machines|own processing/i,
+      "the no-extra-cost claim is only honest because the work runs on our own hardware");
+  }
+});
