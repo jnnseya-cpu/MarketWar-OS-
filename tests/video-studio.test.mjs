@@ -2368,3 +2368,143 @@ test("the director cuts from one copy and never overwrites the customer's footag
   // spending money to throw their footage away.
   assert.match(src, /!videoPath && routed && isPremiumMethod/);
 });
+
+// ---------------------------------------------------------------------------
+// §223 — what a production mode actually IS.
+//
+// `mode` was stored on every production since Phase 1, validated against the
+// twelve of §04 and refused when not buildable — and it changed NOTHING. Every
+// buildable mode produced an identical video. So the last two Phase 3 modes
+// could have been shipped by adding two strings to an array, and the result
+// would have been two more names for the same thing.
+// ---------------------------------------------------------------------------
+
+test("a structured mode's beats fit inside its own stated minimum", async () => {
+  const { MODE_SHAPES, beatFloor } = await import("../src/shared/video-modes.ts");
+  for (const [mode, shape] of Object.entries(MODE_SHAPES)) {
+    if (shape.kind !== "structured") continue;
+    // THE RULE THAT CAUGHT A REAL DEFECT: `product_advert` first declared a 10s
+    // minimum against beat floors adding to 16s, and a 10-second advert came
+    // back as SIXTEEN seconds — longer than the length that was asked for.
+    assert.ok(beatFloor(mode) <= shape.minSeconds,
+      `${mode}: floors ${beatFloor(mode)}s exceed its stated minimum ${shape.minSeconds}s`);
+    assert.equal(Math.round(shape.beats.reduce((n, b) => n + b.sharePct, 0)), 100, mode);
+    assert.ok(shape.beats.length >= 3, `${mode} has too few beats to be a structure`);
+    assert.ok(shape.minSeconds < shape.maxSeconds, mode);
+  }
+});
+
+test("every length a structured mode accepts totals exactly what was asked", async () => {
+  const { MODE_SHAPES, beatPlan } = await import("../src/shared/video-modes.ts");
+  let checked = 0;
+  for (const [mode, shape] of Object.entries(MODE_SHAPES)) {
+    if (shape.kind !== "structured") continue;
+    for (let want = shape.minSeconds; want <= shape.maxSeconds; want += 1) {
+      const plan = beatPlan(mode, want);
+      const total = Math.round(plan.reduce((n, b) => n + b.targetSeconds, 0) * 10) / 10;
+      // Not one example — every whole second in range. §222's lesson: a planner
+      // that loses a second off the end will one day lose a shot. A 45s
+      // explainer came back as 45.1s because the last beat's own floor beat the
+      // remainder, which is the defect this exhaustive check exists to catch.
+      assert.equal(total, want, `${mode} @${want}s produced ${total}s`);
+      assert.ok(plan.every((b) => b.targetSeconds >= 0.1), `${mode} @${want}s squeezed a beat to nothing`);
+      assert.equal(plan.length, shape.beats.length);
+      checked++;
+    }
+  }
+  assert.ok(checked > 200, `only ${checked} lengths checked`);
+});
+
+test("the length bound is a real consequence, and only where a shape imposes one", async () => {
+  const { lengthFits } = await import("../src/shared/video-modes.ts");
+  assert.equal(lengthFits("business_explainer", 10).ok, false);
+  assert.match(lengthFits("business_explainer", 10).why, /no room to show a method/);
+  assert.equal(lengthFits("business_explainer", 90).ok, true);
+  assert.equal(lengthFits("product_advert", 300).ok, false);
+  assert.match(lengthFits("product_advert", 300).why, /no feed will carry it/);
+  assert.equal(lengthFits("product_advert", 30).ok, true);
+
+  // A FREEFORM MODE IS NEVER REFUSED FOR ITS LENGTH. Its promise is "you build
+  // the scenes; nothing is imposed". The first version bounded these too and
+  // refused a 3-second branded production and a 4-second settings production
+  // that had worked since Phase 2 — six driver checks caught it.
+  for (const m of ["marketing_video", "image_slideshow", "toon_story", "educational", "repurpose_video", "image_motion"]) {
+    assert.equal(lengthFits(m, 3).ok, true, m);
+    assert.equal(lengthFits(m, 4).ok, true, m);
+    assert.equal(lengthFits(m, 5000).ok, true, m);
+  }
+  // A mode with no shape is not this function's question.
+  assert.equal(lengthFits("talking_characters", 1).ok, true);
+});
+
+test("the two modes differ as productions, not as names", async () => {
+  const { beatPlan, shapeFor } = await import("../src/shared/video-modes.ts");
+  const advert = beatPlan("product_advert", 30);
+  const explainer = beatPlan("business_explainer", 90);
+
+  assert.equal(advert.length, 6);
+  assert.equal(explainer.length, 8);
+  assert.equal(advert[0].objective, "The hook");
+  assert.ok(advert[0].targetSeconds <= 4, "the hook is short because the first seconds decide the rest");
+
+  // Pacing is the studio's OWN §220 keyframed framing, not a second mechanism.
+  assert.ok(advert.every((b) => b.toPct === 112), "an advert pushes in");
+  assert.ok(explainer.every((b) => b.toPct === 100), "an explainer holds");
+  assert.ok(advert.slice(0, -1).every((b) => b.transition === "crossfade"));
+  assert.ok(explainer.every((b) => b.transition === "cut"));
+  assert.ok(explainer.filter((b) => /How it works/.test(b.objective)).length === 3,
+    "three steps is the fewest that reads as a method rather than an assertion");
+
+  assert.equal(shapeFor("product_advert").narration, "expected");
+  assert.equal(shapeFor("business_explainer").narration, "required");
+  // A mode that cannot run publishes no structure a customer could start into.
+  assert.equal(shapeFor("talking_characters"), null);
+  assert.equal(shapeFor("cinematic_story"), null);
+});
+
+test("the door enforces the bound and keeps every older default", async () => {
+  const { createProject, __resetVideoProjects, modeBuildable } = await import("../src/backend/video-projects.ts");
+  __resetVideoProjects();
+  const mk = (mode, targetSeconds) => createProject({
+    brandId: "b_shape", orgId: "o_shape", title: "T", mode, brief: "x",
+    aspect: "16:9", quality: "720p", fps: 30, qualityMode: "economy",
+    ...(targetSeconds === undefined ? {} : { targetSeconds }),
+  });
+
+  assert.ok(modeBuildable("business_explainer"));
+  assert.ok(modeBuildable("product_advert"));
+  assert.equal((await mk("business_explainer", 10)).ok, false);
+  assert.equal((await mk("product_advert", 300)).ok, false);
+  assert.equal((await mk("product_advert", 30)).ok, true);
+
+  // OMITTING THE LENGTH HAS ALWAYS BEEN LEGAL — the store falls back to a
+  // default — so a guard reading the RAW input refused a call that had worked
+  // since Phase 1. The bound is checked against the length actually stored.
+  const slideshow = await mk("image_slideshow", undefined);
+  assert.equal(slideshow.ok, true);
+  assert.equal(slideshow.project.targetSeconds, 60, "the pre-§223 default is untouched");
+  const advert = await mk("product_advert", undefined);
+  assert.equal(advert.project.targetSeconds, 30, "and a structured mode gets its own ideal");
+  // A 3-second branded production still works, exactly as before §223.
+  assert.equal((await mk("marketing_video", 3)).ok, true);
+});
+
+test("the shape door writes a skeleton and never the customer's words", () => {
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  const act = route.slice(route.indexOf('case "shape"'), route.indexOf('case "repurpose"'));
+
+  // Inventing words and presenting them as the customer's message would be the
+  // faked content the directive forbids. A skeleton labelled as one is honest.
+  assert.match(act, /narration: ""/);
+  assert.match(act, /visualPrompt: ""/);
+  assert.match(act, /kind !== "structured"/, "a freeform mode is refused, not given a structure");
+  assert.match(act, /body\.replace !== true/, "it will not overwrite filled-in work unsent");
+  assert.match(act, /lengthFits\(p\.mode, want\)/);
+  // Laying out beats is arithmetic — nothing reaches a provider.
+  const noComments = act.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.ok(!/\b(spendAcus|debitAcus)\(/.test(noComments));
+
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /call\("shape"/, "the page can actually start from the structure");
+  assert.match(page, /activeShape\?\.structured/, "and only where the mode has one");
+});

@@ -48,12 +48,26 @@ type Capability = {
   /** Whether pressing Produce leads anywhere — locally OR on a worker. */
   canProduce?: boolean;
   why: string;
-  modes: { mode: string; available: boolean; phase: string }[];
+  modes: {
+    mode: string; available: boolean; phase: string;
+    /** What this mode IS. Absent for one that has no shape yet. */
+    purpose?: string;
+    structured?: boolean;
+    minSeconds?: number; maxSeconds?: number; idealSeconds?: number;
+    narration?: "required" | "expected" | "optional";
+    pacing?: "calm" | "punchy";
+    beats?: { name: string; purpose: string }[];
+  }[];
   executableMethods: string[];
   prices: { acu: { image: number; llmCall: number; voicePer1000Chars: number; renderPerProcessingMinute: number } };
   narration: { available: boolean; why: string; acuPer1000Chars: number };
   /** Whether generated footage can run at all, and why — read, never assumed. */
   premium?: { available: boolean; why: string };
+};
+
+type ShapeResult = {
+  ok: boolean; mode: string; purpose: string; seconds: number; scenes: number; summary: string;
+  beats: { objective: string; purpose: string; seconds: number }[];
 };
 
 type RepurposeResult = {
@@ -167,6 +181,7 @@ export default function VideoStudioPage() {
   // not ask for one is a defect, and the platform ships no track to default to.
   const [musicUrl, setMusicUrl] = useState("");
   const [repurposed, setRepurposed] = useState<RepurposeResult | null>(null);
+  const [shaped, setShaped] = useState<ShapeResult | null>(null);
   const [musicName, setMusicName] = useState("");
   const [authoriseAcu, setAuthoriseAcu] = useState("");
 
@@ -328,6 +343,15 @@ export default function VideoStudioPage() {
     await openProject(active.id);
   });
 
+  // Start from the mode's own structure. The beats come from the server, which
+  // owns the shape — the page does not keep a second copy of what an advert is.
+  const startFromShape = (replace: boolean) => guard("shape", async () => {
+    if (!active) return;
+    const r = await call("shape", { projectId: active.id, targetSeconds: active.targetSeconds, replace });
+    setShaped(r as ShapeResult);
+    await openProject(active.id);
+  });
+
   const saveStoryboard = () => guard("storyboard", async () => {
     if (!active) return;
     const usable = drafts.filter((d) => d.narration.trim() || d.objective.trim());
@@ -399,6 +423,8 @@ export default function VideoStudioPage() {
   const canProduce = Boolean(cap?.canProduce ?? cap?.canRender);
   const rendersOnWorker = cap?.renderVia === "worker";
   const buildable = cap?.modes.filter((m) => m.available) ?? [];
+  const chosenShape = cap?.modes.find((m) => m.mode === mode);
+  const activeShape = active ? cap?.modes.find((m) => m.mode === active.mode) : undefined;
   const planned = cap?.modes.filter((m) => !m.available) ?? [];
 
   return (
@@ -471,6 +497,17 @@ export default function VideoStudioPage() {
             <select id="vs-mode" value={mode} onChange={(e) => setMode(e.target.value)} className="input mb-1 w-full text-sm">
               {buildable.map((m) => <option key={m.mode} value={m.mode}>{prettyMode(m.mode)}</option>)}
             </select>
+            {chosenShape?.purpose ? (
+              <p className="mb-1 text-[11px] text-slate-600 dark:text-slate-300">{chosenShape.purpose}</p>
+            ) : null}
+            {chosenShape?.structured && chosenShape.beats?.length ? (
+              <p className="mb-3 text-[11px] text-slate-500 dark:text-slate-400">
+                {chosenShape.beats.length} beats, {chosenShape.minSeconds}–{chosenShape.maxSeconds}s
+                {chosenShape.narration === "required" ? ", narration needed" : ""}
+                {chosenShape.pacing === "punchy" ? ", paced tight" : ""}
+                {" — "}{chosenShape.beats.map((b) => b.name).join(" · ")}.
+              </p>
+            ) : null}
             {planned.length > 0 && (
               <p className="mb-3 text-[11px] text-slate-500">
                 Not yet available: {planned.map((m) => `${prettyMode(m.mode)} (${m.phase})`).join(", ")}.
@@ -591,6 +628,37 @@ export default function VideoStudioPage() {
                   tone={cap?.premium?.available === false ? "neutral" : active.premiumAuthorised ? "warn" : "good"}
                 />
               </div>
+
+              {activeShape?.structured ? (
+                <div className="mb-4 rounded-xl border border-slate-200/60 p-4 dark:border-slate-700/60">
+                  <h3 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    The {prettyMode(active.mode).toLowerCase()} structure
+                  </h3>
+                  <p className="mb-3 text-[11px] text-slate-500 dark:text-slate-400">
+                    {activeShape.purpose} Start from its beats and you get a scene per beat, each with what it is
+                    for and how long it runs — the words are yours to write.
+                  </p>
+                  <ol className="mb-3 space-y-1">
+                    {(activeShape.beats ?? []).map((b, i) => (
+                      <li key={b.name} className="text-[11px] text-slate-600 dark:text-slate-300">
+                        <span className="font-semibold">{i + 1}. {b.name}</span>
+                        <span className="text-slate-500 dark:text-slate-400"> — {b.purpose}</span>
+                      </li>
+                    ))}
+                  </ol>
+                  <button
+                    type="button"
+                    onClick={() => startFromShape(scenes.some((sc) => sc.narration.trim() || sc.visualPrompt.trim()))}
+                    disabled={busy === "shape"}
+                    className="btn-secondary inline-flex items-center gap-2 text-xs disabled:opacity-40"
+                  >
+                    {busy === "shape" ? "Laying out the beats…" : "Start from this structure"}
+                  </button>
+                  {shaped ? (
+                    <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">{shaped.summary}</p>
+                  ) : null}
+                </div>
+              ) : null}
 
               {active.mode === "repurpose_video" ? (
                 <div className="rounded-xl border border-slate-200/60 p-4 dark:border-slate-700/60">

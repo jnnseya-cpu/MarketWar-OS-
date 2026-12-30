@@ -1713,6 +1713,149 @@ async function main() {
       TRANSITION_KINDS.join(", "));
   }
 
+  // =========================================================================
+  // §223 — A MODE THAT MEANS SOMETHING.
+  //
+  // `mode` was stored, validated and refused since Phase 1 and changed NOTHING:
+  // every buildable mode produced an identical video. So the two modes left in
+  // Phase 3 could have been shipped by adding two strings to an array. These
+  // checks are what makes that not the case.
+  // =========================================================================
+  {
+    console.log("\n--- §223 what a production mode actually is");
+    const { MODE_SHAPES, beatPlan, beatFloor, lengthFits, shapeFor } = await import("@/shared/video-modes");
+    const { sceneArgs } = await import("@/backend/video-compose");
+
+    // 1. THE RULE THAT CAUGHT MY OWN DEFECT. A declared minimum below the sum of
+    //    the beats' own floors produces a production LONGER than the one asked
+    //    for: the first `product_advert` declared 10s against floors of 16s, and
+    //    a 10-second advert came back as 16 seconds.
+    for (const [m, sh] of Object.entries(MODE_SHAPES)) {
+      if (sh.kind !== "structured") continue;
+      ok(beatFloor(m) <= sh.minSeconds,
+        `${m}: its beats fit inside its own stated minimum`,
+        `floors ${beatFloor(m)}s vs min ${sh.minSeconds}s`);
+      ok(Math.round(sh.beats.reduce((n, b) => n + b.sharePct, 0)) === 100,
+        `${m}: its shares are a whole production`,
+        `${sh.beats.reduce((n, b) => n + b.sharePct, 0)}%`);
+    }
+
+    // 2. EVERY LENGTH IN RANGE TOTALS EXACTLY WHAT WAS ASKED. Not one example —
+    //    every whole second from the minimum to the maximum. §222's lesson: a
+    //    planner that loses a second off the end will one day lose a shot.
+    let drift = 0, zero = 0, lengths = 0;
+    for (const [m, sh] of Object.entries(MODE_SHAPES)) {
+      if (sh.kind !== "structured") continue;
+      for (let want = sh.minSeconds; want <= sh.maxSeconds; want += 1) {
+        const plan = beatPlan(m, want);
+        const total = Math.round(plan.reduce((n, b) => n + b.targetSeconds, 0) * 10) / 10;
+        if (Math.abs(total - want) > 0.001) drift++;
+        if (plan.some((b) => b.targetSeconds < 0.1)) zero++;
+        lengths++;
+      }
+    }
+    ok(drift === 0, "every length from minimum to maximum totals exactly what was asked",
+      `${lengths} lengths checked, ${drift} drifted`);
+    ok(zero === 0, "and no beat is ever squeezed to nothing", `${zero} zero-length beats`);
+
+    // 3. THE LENGTH BOUND IS A REAL CONSEQUENCE, which is the whole point.
+    ok(lengthFits("business_explainer", 10).ok === false, "a 10-second explainer is refused");
+    ok(lengthFits("product_advert", 300).ok === false, "a five-minute advert is refused");
+    ok(lengthFits("product_advert", 30).ok === true, "a 30-second advert is fine");
+    ok(lengthFits("marketing_video", 5).ok === true,
+      "and a freeform mode is not refused — nothing that worked before is refused now");
+
+    // 4. THE DOOR ENFORCES IT. Not just the pure function.
+    const bad = await createProject({
+      brandId: BRAND, orgId: ORG, title: "Too short", mode: "business_explainer",
+      brief: "x", aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 10, qualityMode: "economy",
+    });
+    ok(bad.ok === false && /too short/i.test(bad.error || ""),
+      "the door refuses it too, with the reason", bad.error || "accepted");
+
+    // 5. AND IT REACHES PIXELS. A beat structure that produced no video would be
+    //    a prettier label. The advert's own pacing is the studio's §220 keyframed
+    //    framing, so the picture must MOVE across each beat.
+    const adv = await createProject({
+      brandId: BRAND, orgId: ORG, title: "Advert shape", mode: "product_advert",
+      brief: "a real advert", aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 30,
+      qualityMode: "economy",
+    });
+    ok(adv.ok === true, "a 30-second advert is accepted", adv.ok ? adv.project.id : adv.error);
+    if (adv.ok) {
+      const plan = beatPlan("product_advert", 30);
+      ok(plan.length === 6, "and it lays out six beats", plan.map((b) => b.objective).join(" · "));
+      ok(plan[0].objective === "The hook" && plan[0].targetSeconds <= 4,
+        "opening on the hook, which is short because the first seconds decide the rest",
+        `${plan[0].targetSeconds}s`);
+      ok(plan.every((b) => b.toPct === 112),
+        "every beat pushes in — the advert's pacing, through §220's keyframes and not a second mechanism");
+      ok(plan.slice(0, -1).every((b) => b.transition === "crossfade"),
+        "and the beats are joined, not cut");
+
+      // The explainer is the other shape, and it must NOT be the same video.
+      const expPlan = beatPlan("business_explainer", 90);
+      ok(expPlan.length === 8 && expPlan.every((b) => b.toPct === 100),
+        "the explainer holds instead, which is a different video and not a renamed one",
+        `${expPlan.length} beats, push ${expPlan[0].toPct}%`);
+      ok(expPlan.some((b) => /How it works/.test(b.objective)),
+        "and it shows a method, which is what an explainer is for");
+
+      // RENDER ONE. A beat's duration must survive into the file.
+      const dirS = await mkdtemp(join(tmpdir(), "mw-shape-"));
+      try {
+        const beat = plan[2];
+        const png = join(dirS, "beat.png");
+        await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+          "-i", "color=c=navy:size=640x360", "-frames:v", "1", png], 120_000);
+        const outS = join(dirS, "beat.mp4");
+        const { args } = sceneArgs({
+          imagePath: png, seconds: beat.targetSeconds, width: 640, height: 360, fps: 30,
+          move: beat.cameraMove, outputPath: outS,
+          keyframes: [
+            { frame: 0, property: "scale", value: beat.fromPct / 100 },
+            { frame: Math.round(beat.targetSeconds * 30) - 1, property: "scale", value: beat.toPct / 100, ease: "ease-out" },
+          ],
+        });
+        // `run` REJECTS on a non-zero exit and resolves with no `code` field, so
+        // `r.code === 0` could never be true: the first version of this check
+        // reported FAIL while the file it had just written probed correctly at
+        // 6.6s. My instrument, not the renderer — and the next line is what
+        // showed it, which is why a duration is measured and not just an exit.
+        let rendered = true;
+        try { await run(FFMPEG, args, 120_000); } catch (e) { rendered = false; ok(false, "the beat renders", String(e).slice(-200)); }
+        if (rendered) ok(true, "the beat renders", "");
+        const probed = await probeFile(outS);
+        ok(probed && Math.abs(probed.durationSec - beat.targetSeconds) < 0.2,
+          "and the beat's own duration survives into the file — the structure is in the video, not just the plan",
+          `asked ${beat.targetSeconds}s, got ${probed ? probed.durationSec : "nothing"}s`);
+      } finally {
+        await rm(dirS, { recursive: true, force: true });
+      }
+    }
+
+    // 6. THE SURFACE. A shape nothing shows is the defect this codebase produces
+    //    more than any other — six times before this section.
+    const pageS = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+    ok(/call\("shape"/.test(pageS), "the page can actually start from the structure");
+    ok(/activeShape\?\.structured/.test(pageS), "and only offers it where the mode has one");
+    const routeS = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+    const shapeCase = routeS.slice(routeS.indexOf('case "shape"'), routeS.indexOf('case "repurpose"'));
+    ok(/narration: ""/.test(shapeCase),
+      "and it writes an EMPTY narration — the customer's message is the customer's to write");
+    ok(/body\.replace !== true/.test(shapeCase),
+      "and it will not overwrite a storyboard someone already filled in without being told to");
+    ok(/kind !== "structured"/.test(shapeCase),
+      "a freeform mode is refused rather than given a structure it does not have");
+
+    // 7. NOTHING IS CHARGED. A storyboard skeleton is arithmetic.
+    const noMoney = shapeCase.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    ok(!/\b(spendAcus|debitAcus)\(/.test(noMoney),
+      "and it reaches no provider and charges nothing — laying out beats is arithmetic");
+    ok(shapeFor("talking_characters") === null,
+      "a mode that cannot run publishes no structure for anyone to start writing into");
+  }
+
   await rm(dir, { recursive: true, force: true });
 
   console.log(`\n${failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`}`);

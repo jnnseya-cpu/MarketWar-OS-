@@ -17753,3 +17753,147 @@ genuinely different production shape would be the placeholder §43 forbids. What
 each should actually *be*, as a shape distinct from `marketing_video`, is the open
 product question — recorded here rather than answered by adding two names to a
 list.
+
+---
+
+## §223 — What a production mode actually is
+
+### The find
+
+`business_explainer` and `product_advert` were the last two modes marked Phase 3.
+Before adding them to `BUILDABLE_MODES` I checked what a mode does:
+
+```
+grep -n "project.mode\|mode ===" src/backend/video-*.ts
+  → the reader, the writer, the validator. Not one line of behaviour.
+```
+
+**`mode` has been stored on every production since Phase 1, validated against the
+twelve of §04 and refused when not buildable — and it changed NOTHING.** Every
+buildable mode produced an identical video. So these two could have been shipped
+by adding two strings to an array, and the result would have been two more names
+for the same thing: §43's placeholder presented as a completed feature, and the
+engineering directive's "one source of truth per concept" broken in the other
+direction — one truth wearing six names.
+
+So the owner's instruction to define them was answered by making a mode MEAN
+something. The five that already worked keep working: their shape is `freeform`,
+which imposes nothing, because that is an honest description of what they are.
+
+### ✅ Mode F — business_explainer
+
+> Explain how something works to someone deciding whether to use it.
+
+**45–240s, ideal 90s, narration required, calm, cuts, eight beats:** The
+situation · The problem · The approach · How it works — first / then / and · What
+it means for you · What to do next.
+
+Three steps, because three is the fewest that reads as a method rather than an
+assertion. Under 45s there is no room to show one; past four minutes an explainer
+is a webinar and nobody who was undecided watches it.
+
+### ✅ Mode I — product_advert
+
+> Make someone want one, in under a minute.
+
+**15–60s, ideal 30s, narration expected, punchy, crossfades, six beats:** The hook
+· The pain · The product · The proof · The offer · The call to action.
+
+The order is the argument. The hook gets the smallest share because the first
+three seconds decide the rest. Under 15s there is no argument, only a logo; past
+60s no feed will carry it as an advert.
+
+**These are different productions, not different labels:** 6 beats against 8,
+30s against 90s, pushing in against holding, joined against cut.
+
+### ✅ The pacing is the studio's own §220 keyframes
+
+A punchy mode pushes 100 % → 112 % across every beat using the keyframed framing
+built in §220 — not a second motion mechanism. One source of truth per concept,
+applied.
+
+### ✅ Three consequences, which is what makes a mode real
+
+1. **A length the door refuses.** A 10-second explainer and a five-minute advert
+   were both accepted until now, and neither is the thing the customer thought
+   they were asking for. Refused with the reason rather than clamped, because a
+   production that quietly became a different length is worse than one refused.
+2. **A storyboard skeleton of real scenes** — objective, what the beat is for, and
+   a duration — from `beatPlan`.
+3. **A surface that says what the mode is** instead of listing twelve
+   interchangeable words.
+
+### ✅ It does not write the customer's script
+
+Every scene comes back with an **empty narration**. Inventing words and presenting
+them as the customer's message would be the faked content the directive forbids. A
+skeleton labelled as a skeleton is honest; a filled-in one is not. The door also
+refuses to replace a storyboard someone has already written into unless told to —
+`putScenes` replaces every scene, and the additive law is not a style guide.
+
+Laying out beats reaches no provider and **charges nothing**.
+
+### ❌ Four defects in my own work, three found by measurement
+
+1. **A 10-second advert came back as SIXTEEN seconds.** The declared minimum was
+   10s while the beats' own floors added to 16s, so every beat sat on its floor
+   and the total exceeded the length asked for. Fixed by making the floor sum the
+   governing rule (`beatFloor`), with the minimum raised to 15s — and a test that
+   holds every structured mode to it.
+2. **A 45-second explainer came back as 45.1s.** The last beat takes the
+   remainder, but it also has a floor, and when the remainder fell under it the
+   floor won. The shortfall is now taken from the longest beat with room. Checked
+   **exhaustively** — every whole second from each mode's minimum to its maximum,
+   242 lengths, zero drift — rather than on one example.
+3. **MY LENGTH BOUND REFUSED PRODUCTIONS THAT ALREADY WORKED.** I invented
+   minimums for the freeform modes too, and a 3-second branded production and a
+   4-second settings production — both working since Phase 2 — were refused. Six
+   driver checks caught it. A freeform mode promises "nothing is imposed"; a
+   length bound is exactly an imposition, so `lengthFits` now returns ok for
+   every freeform mode. Their lengths are still *clamped* by the store exactly as
+   before; clamping is not refusing.
+4. **Omitting `targetSeconds` was refused**, though it has always been legal — the
+   store falls back to a default. The guard read the raw input instead of the
+   value that would be stored. Fixed, and the pre-§223 default of 60s is kept for
+   every mode that shipped before: letting a shape's ideal set it would have moved
+   a slideshow from 60s to 45s with nobody asking.
+
+A fifth was an instrument: **"the beat renders" reported FAIL while the file it
+had just written probed correctly at 6.6s.** `run()` rejects on a non-zero exit
+and resolves with no `code` field, so `r.code === 0` could never be true. The
+duration measurement beside it is what exposed it — which is the argument for
+measuring a result rather than only an exit code.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| The advert's minimum drops below its own beat floors | 2 fail |
+| The last beat stops absorbing the rounding | fails |
+| Freeform modes get bounded again | **6 fail** |
+| The door stops enforcing the bound | fails |
+| The shape door invents the customer's narration | fails |
+| The shape door overwrites filled-in work | fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **303 proven, 0 broken** (276 → 303) |
+| `npm run verify:drivers` | **819 behaviours across 19 drivers, 0 broken** (792 → 819) |
+| `tests/video-studio.test.mjs` | **173 pass, 0 fail** (167 → 173) |
+| Full `npm test` | **2,779 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+A beat was rendered with real ffmpeg and its duration survived into the file:
+asked 6.6s, got 6.6s. The structure is in the video, not only in the plan.
+
+### Phase 3 is complete
+
+All twelve modes of §04 now have an honest status: **eight buildable**
+(toon_story, image_motion, marketing_video, educational, image_slideshow,
+repurpose_video, business_explainer, product_advert) and four declared for
+Phases 4–5 with no structure published, because a mode that cannot run has no
+business publishing beats a customer could start writing into.
