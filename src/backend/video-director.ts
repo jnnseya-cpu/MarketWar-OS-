@@ -62,6 +62,7 @@ import { runQc, type QcReport } from "@/backend/video-qc";
 import type { StudioQuality } from "@/shared/video-timeline";
 import { narrateScenes, type NarrationSettings } from "@/backend/video-narration";
 import type { Spender } from "@/backend/wallet";
+import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
 import { renderSceneFrame } from "@/backend/video-scene-image";
 import { framesFor, type Timeline } from "@/shared/video-timeline";
 
@@ -97,6 +98,34 @@ export type NarrationReport = {
  * problem hides until the invoice arrives. `refundedAcu` is what went back to
  * the customer for the lost renders.
  */
+/**
+ * Pull a music track onto local disk so ffmpeg can read it.
+ *
+ * The host was already checked by `musicHostAllowed` — this is the platform's
+ * own storage and nothing else, so there is no arbitrary host to be redirected
+ * to. `redirect: "error"` keeps it that way: a 302 from our own bucket to
+ * somewhere else would otherwise be followed, and that is the whole SSRF bypass
+ * in one line.
+ */
+async function fetchMusic(url: string, dir: string): Promise<{ ok: true; path: string } | { ok: false; why: string }> {
+  try {
+    const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) return { ok: false, why: `The music track could not be read back (HTTP ${res.status}). The video was made without it.` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    // An empty or absurd body is not music. 32 MB is far above any bed and far
+    // below anything that would exhaust a render container.
+    if (buf.length < 1024) return { ok: false, why: "The music track is empty. The video was made without it." };
+    if (buf.length > 32 * 1024 * 1024) return { ok: false, why: "The music track is over 32 MB. The video was made without it." };
+    // A fixed, generated name — NEVER anything derived from the URL, which is
+    // customer input and would otherwise reach the filesystem.
+    const path = join(dir, `music_${randomUUID()}.bin`);
+    await writeFile(path, buf);
+    return { ok: true, path };
+  } catch (e) {
+    return { ok: false, why: `The music track could not be fetched: ${(e as Error).message}. The video was made without it.` };
+  }
+}
+
 export type RecoveryReport = { sceneIds: string[]; refundedAcu: number };
 
 export type DirectorOutcome =
@@ -106,6 +135,10 @@ export type DirectorOutcome =
       narration?: NarrationReport; recovered?: RecoveryReport;
       /** How many caption cues were burnt into the picture. Absent when none were. */
       captions?: number;
+      /** True when a music bed was really mixed in. */
+      music?: true;
+      /** Why there is no music bed, when one was asked for and not used. */
+      musicNote?: string;
     }
   | { status: "paused_for_funds"; shortfallAcu: number; message: string }
   | { status: "blocked"; reason: string; message: string }
@@ -643,6 +676,24 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
   // produce — overlaps subtracted — because a transition shortens the video and
   // cues placed on the un-overlapped timeline drift further behind the voice
   // with every join.
+  // ---- the music bed, in the same state captions were in until §216: the
+  // ducking chain has existed since Phase 2, `produce()` has taken a
+  // `musicPath`, and nothing in the product ever set one.
+  let musicPath = opts.musicPath;
+  let musicNote = "";
+  if (!musicPath && project.musicUrl) {
+    if (!musicHostAllowed(project.musicUrl)) {
+      // Not a failure of the production — the video is fine without music. But
+      // it must be SAID, or a customer who uploaded a track gets a silent bed
+      // and no reason why.
+      musicNote = musicRefusal(project.musicUrl);
+    } else {
+      const got = await fetchMusic(project.musicUrl, dir);
+      if (got.ok) musicPath = got.path;
+      else musicNote = got.why;
+    }
+  }
+
   let subtitlePath = opts.subtitlePath;
   let cueCount = 0;
   if (!subtitlePath && project.captions !== false) {
@@ -661,7 +712,9 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
 
   // Burning text into the picture is a re-encode by definition, so a captioned
   // production can never take the stream-copy fast path.
-  if (subtitlePath) needsFilter = true;
+  // Mixing a bed under the voice is a re-encode by definition, as is burning
+  // text into the picture, so neither can take the stream-copy fast path.
+  if (subtitlePath || musicPath) needsFilter = true;
 
   let outcome;
   if (!needsFilter) {
@@ -687,7 +740,7 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
       width: frame.width,
       height: frame.height,
       fps: project.fps,
-      music: opts.musicPath ? { path: opts.musicPath, volume: opts.musicVolume ?? 0.18, duck: true } : undefined,
+      music: musicPath ? { path: musicPath, volume: opts.musicVolume ?? 0.18, duck: true } : undefined,
       subtitlePath,
       transitions: plan,
       segmentSeconds,
@@ -747,10 +800,17 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
     qc,
     seconds: outcome.probe.durationSec,
     captions: cueCount || undefined,
+    music: musicPath ? true : undefined,
+    // A refused or unreachable track is SAID, not swallowed. A customer who
+    // uploaded music and got a silent bed with no explanation has no way to tell
+    // a rejected host from a broken file.
+    musicNote: musicNote || undefined,
     message:
       `Finished: ${scenes.length} scene(s), ${outcome.probe.durationSec.toFixed(2)}s at ${frame.width}×${frame.height}` +
       (cueCount ? `, ${cueCount} caption(s) burnt in` : "") +
-      `. ${qc.summary}`,
+      (musicPath ? ", music bed mixed under the voice" : "") +
+      `. ${qc.summary}` +
+      (musicNote ? ` ${musicNote}` : ""),
   };
 }
 

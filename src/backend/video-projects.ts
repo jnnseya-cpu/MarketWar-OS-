@@ -46,6 +46,7 @@ import {
   frameSize,
 } from "@/shared/video-timeline";
 import { type AnimationMethod } from "@/shared/video-timeline";
+import { musicHostAllowed } from "@/shared/video-music";
 import { type QualityMode, type MotionDemand } from "@/shared/animation-router";
 import { type CameraMove } from "@/backend/video-compose";
 
@@ -264,6 +265,16 @@ export type VideoProject = {
    * and its real duration was measured when the scene rendered.
    */
   captions: boolean;
+  /**
+   * The customer's OWN licensed music track, hosted through `/api/brand-assets`.
+   *
+   * Off by default, which is the opposite of captions and for a good reason: a
+   * caption is the customer's own words and cannot be wrong, while a music bed
+   * under a corporate explainer that did not ask for one is a defect. There is
+   * also no track to default TO — the platform ships none, because it has no
+   * licence to redistribute music.
+   */
+  musicUrl?: string;
   budget: ProjectBudget;
   chapters: VideoChapter[];
   sceneCount: number;
@@ -341,6 +352,7 @@ export function projectFromStored(data: unknown): VideoProject | null {
     // permission to SPEND, and must never silently drop a feature that costs
     // nothing. Every production created before this field existed gets captions.
     captions: d.captions !== false,
+    musicUrl: typeof d.musicUrl === "string" && d.musicUrl ? d.musicUrl : undefined,
     budget: budgetFromStored(d.budget),
     chapters: Array.isArray(d.chapters)
       ? d.chapters.filter((c): c is VideoChapter => Boolean(c) && typeof (c as VideoChapter).id === "string")
@@ -416,6 +428,7 @@ export async function createProject(input: {
   autoApprove?: boolean;
   /** Burn the narration into the picture. Defaults to TRUE; only false opts out. */
   captions?: boolean;
+  musicUrl?: string;
   authorisedAcu?: number;
 }): Promise<{ ok: true; project: VideoProject } | { ok: false; error: string }> {
   const brandId = String(input.brandId || "").trim();
@@ -460,6 +473,7 @@ export async function createProject(input: {
     // Opt OUT, not opt in: captions cost nothing and a muted feed is the normal
     // case, so only an explicit `false` turns them off.
     captions: input.captions !== false,
+    musicUrl: musicHostAllowed(input.musicUrl) ? String(input.musicUrl) : undefined,
     budget: { ...EMPTY_BUDGET, authorisedAcu: Math.max(0, Math.round(Number(input.authorisedAcu) || 0)) },
     chapters: [],
     sceneCount: 0,

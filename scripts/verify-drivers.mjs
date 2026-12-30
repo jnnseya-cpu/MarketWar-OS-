@@ -135,8 +135,25 @@ for (const name of RUN) {
     continue;
   }
   if (!tally) {
-    // Not every driver prints a tally (a few only assert by exiting non-zero).
-    say(`  RAN      ${script.padEnd(18)} ${String(ms).padStart(6)}ms  exit 0, no tally printed`);
+    // A DRIVER THAT PRINTS NO TALLY IS A FAILURE, not a note. It used to be a
+    // note, on the reasoning that "not every driver prints one" — and the cost
+    // of that reasoning was that `drive:video-studio`, the largest driver here,
+    // contributed ZERO to the headline for its whole life. 133 proven
+    // behaviours — every scene, every transition, every caption, the entire
+    // music bed — were run on every sweep and counted as nothing, and the line
+    // saying so scrolled past as "RAN".
+    //
+    // The same hole hid a second one: `drive:commerce` has an early exit for
+    // "no Stripe key" that returns before its summary, so adding a tally at the
+    // foot of that file changed nothing until the tally was added to the branch
+    // that actually runs.
+    //
+    // A driver that stops reporting has stopped being a check, and a sweep that
+    // tolerates that is measuring its own reach wrong — the exact defect this
+    // command exists to catch, in the command itself, for the second time.
+    failed++;
+    say(`  BROKEN   ${script.padEnd(18)} ${String(ms).padStart(6)}ms  exit 0, NO TALLY PRINTED — nothing it proved can be counted`);
+    say(`             Print a line matching "N proven, M broken" on every exit path.`);
     continue;
   }
   if (broken > 0) {

@@ -17026,3 +17026,141 @@ money defect this repository keeps finding. It now reads the project's flag.
 The music bed (`musicPath`) is in exactly the state captions were in: the ducking
 filter chain exists, `produce()` takes the path, nothing sets it. Then keyframe
 editing, character rigs and visemes, and generated/premium footage.
+
+---
+
+## §217 — Phase 3: the music bed, a quarter-second of lost sound, and a sweep that was counting the biggest driver as zero
+
+The third module found in the same state. The ducking chain
+(`aloop → volume → asplit → sidechaincompress → amix → alimiter`) has existed
+since Phase 2, `produce()` has taken a `musicPath`, and **nothing in the product
+ever set one.**
+
+### ✅ Where a track comes from — and why it is one host only
+
+The director has to **read the track's bytes** to mix it, so a customer-supplied
+URL is a server-side fetch: SSRF in its plainest form, because
+`http://169.254.169.254/...` is a perfectly well-formed URL and the cloud
+metadata service answers it.
+
+Rather than blocklist internal addresses — the losing side of that arms race
+(DNS rebinding, redirects, IPv6 forms, decimal IPs) — **the track must already be
+on the platform's own storage**, which is where `/api/brand-assets` puts it after
+authenticating the brand and capping the size. A customer never names a host at
+all, so there is nothing to smuggle.
+
+- **Exact hostname match.** `endsWith` would admit
+  `firebasestorage.googleapis.com.evil.net`; a leading-dot check would admit a
+  subdomain we do not control.
+- **https only** — an `http` URL on the right host is a downgrade a network
+  attacker can rewrite.
+- **`redirect: "error"`** on the fetch. A 302 from our own bucket to anywhere
+  else is the whole bypass in one line, allowlist or not.
+- **The filename is a generated UUID**, never derived from the URL.
+- Bounded at 32 MB, with a floor of 1 KB.
+
+**No second upload path.** `/api/brand-assets` gained the audio MIME types and
+nothing else was built — the studio spec forbids a duplicate asset system, and
+that route already authenticates, caps and hosts. SVG stays excluded; it was a
+stored-XSS vector and audio does not change that.
+
+**Music is OFF by default**, the opposite of captions and deliberately so: a bed
+under a corporate explainer that did not ask for one is a defect, while a caption
+is the customer's own words and cannot be wrong. There is also no track to
+default *to* — **the platform ships none, because it has no licence to pass music
+on.** The customer brings their own.
+
+### ✅ Proving that it DUCKS, which is the claim that matters
+
+A bed that does not duck buries the voice — worse than no music. Same trick as
+the captions: hold everything constant and **subtract**. The same segments
+assembled twice, with the bed and without, leaves a difference signal that *is*
+the music. Then compare its energy while someone is speaking against its energy
+in the silence.
+
+**Measured: RMS 215.1 under the voice, 367.9 in the silence — 1.71×.**
+
+The narration for the test is one second of tone and two of silence, a speech
+envelope in miniature, because ducking is unmeasurable against continuous speech.
+
+The host guard is driven with 14 hostile URLs including the metadata service,
+loopback, the `endsWith` trap, the subdomain trap, the protocol downgrade,
+`file://`, and a protocol-relative URL.
+
+### ❌ THE DEFECT THIS FOUND: a bed cost a quarter-second of sound
+
+The length check failed, and it was right to. Two 3.000s segments:
+
+| | video | audio |
+|---|---|---|
+| no bed | 6.000s | 6.016s |
+| **with a bed** | 6.000s | **5.781s** |
+
+**A music bed cost 0.235 seconds of sound off the end** — so the last words of a
+narration were simply missing. Not the ducking: `duck: false` loses the identical
+0.235s, which leaves `amix=duration=first` reading the end of an
+infinitely-looped input early.
+
+**The first fix was wrong and the failure was instructive.** A bare `apad` with
+`-shortest` *stalls*: the padded stream never ends, `-shortest` did not cut it,
+and ffmpeg sat producing silence — it never finished even the no-bed case. So
+rather than tune ffmpeg's buffering, the pad is **bounded**:
+`apad=whole_dur=<total>`, with the total computed from the measured segment
+durations through the same `assembledSeconds` the transitions use, so it accounts
+for overlaps (3 + 3 − 0.4 = 5.6, not 6).
+
+**Measured after: video 7.4s, audio 7.4s, gap 0.000s** in a real production.
+Removing the pad reproduces the defect exactly — **0.232s** — and fails the named
+check.
+
+### ❌ AND THE SWEEP WAS COUNTING THE BIGGEST DRIVER AS ZERO
+
+`verify:drivers` reports "N behaviours re-proven". It read
+`drive:video-studio` as **"exit 0, no tally printed"** and added **zero**, for
+that driver's whole life: 133 proven behaviours — every scene, every transition,
+every caption, the entire music bed — ran on every sweep and counted as nothing,
+and the line saying so scrolled past as `RAN`.
+
+The sweep was not wrong. It said exactly what it saw. **Nothing was printing a
+number for it to see.** The headline has been understated by more than a fifth
+while reading as the measure of this repository's coverage.
+
+**And the hole hid a second one.** `drive:commerce` was also silent, because its
+`·`-separated summary does not match the parser. A tally was added at the foot of
+that file and **changed nothing** — it has an early exit for "no Stripe key" that
+returns before the summary ever runs. The fix had been applied to the path that
+was not being taken.
+
+**The durable fix: a driver that prints no tally is now a FAILURE**, not a note.
+It was a note on the reasoning that "not every driver prints one", and that
+reasoning cost the sweep a fifth of its own reach. A driver that stops reporting
+has stopped being a check. Proven by removing a tally: the sweep goes to
+`1 broken`.
+
+**`verify:drivers` — 516 → 649 behaviours across 19 drivers, 0 broken.** The jump
+is not new work; it is work that was always running and never counted.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `tests/gate-wall.test.mjs` | 8 pass, 0 fail |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **133 proven, 0 broken** |
+| `npm run drive:render-node` | 93 proven, 0 broken |
+| `npm run drive:image` | 7 proven, 0 broken, 1 group declared NOT PROVEN |
+| `npm run verify:drivers` | **649 behaviours across 19 drivers, 0 broken** |
+| `tests/video-studio.test.mjs` | **134 pass, 0 fail** (122 → 134) |
+| Full `npm test` | **2,740 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### Still not proven here
+
+The live fetch of a track from the real bucket, for the same reason the bucket
+itself is unproven: no credentials. The host guard, the refusal, the mixing and
+the ducking are all proven with a local file; only the HTTP hop to Google is not.
+
+### Outstanding in Phase 3
+
+Keyframe editing, character rigs and visemes, generated/premium footage.
