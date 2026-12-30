@@ -17897,3 +17897,94 @@ All twelve modes of §04 now have an honest status: **eight buildable**
 repurpose_video, business_explainer, product_advert) and four declared for
 Phases 4–5 with no structure published, because a mode that cannot run has no
 business publishing beats a customer could start writing into.
+
+---
+
+## §224 — The public copy catches up, and stops being able to drift
+
+### Why this is a code change and not a copy edit
+
+Five sections shipped real customer-facing capability — the brand palette (§218),
+editing a production after it exists (§219), keyframed framing (§220), generated
+footage (§221), Repurpose (§222) and the mode structures (§223) — and **not one
+public page said so.** The landing page, `/how-it-works` and the engine registry
+all described a Phase 2 studio.
+
+Rewriting those sentences fixes today and guarantees the same thing next time, so
+the list of what a customer can make is now **derived** in
+`src/shared/video-claims.ts`, the same discipline `plan-claims.ts` applies to
+pricing and for the same reason: that file exists because two pages kept
+hand-written selling points for the same plans, drifted, and one of the places
+they drifted to was false — "White-label included" against a £149 add-on.
+
+Which videos exist is decided by `BUILDABLE_MODES` and by whether a mode has a
+shape, and both changed four times across §219–§223. Typed copy always drifts the
+same way: the page keeps selling what was removed and stays silent about what was
+added.
+
+### ✅ Two lists, held to each other
+
+`tests/public-claims` now asserts `Object.keys(MODE_SHAPES)` ≡ `BUILDABLE_MODES`,
+both directions. A mode with a shape but no buildability would be advertised and
+then refused; a mode buildable with no shape would be sellable and undescribed.
+
+### ✅ What may never be published
+
+- **A savings figure.** §41 is explicit: 80–95 % is an engineering target to be
+  validated, not a guaranteed commercial claim. `noSavingsClaim` is run against
+  the landing page, `/how-it-works`, the engine registry, the feature pages and
+  the claims module itself.
+- **Generated footage as though it were proven.** The Veo/Sora path is built,
+  priced, gated and refused-on-no-balance, and **no live provider render has been
+  verified.** It appears only in `NEEDS_CONFIGURING`, naming the key, the
+  per-second billing and the authorisation. A test asserts it is never in
+  `PROVEN_WITHOUT_KEYS`: a capability table that lists a gated row beside an
+  included one is the §43 failure in its most expensive form, where somebody buys
+  for a row that was never switched on.
+
+### ✅ The surfaces updated
+
+| Surface | What was added |
+|---|---|
+| `engine-registry` Video Studio blurb | eight kinds, the two structures, the length refusal, Repurpose, the brand palette |
+| Landing page | the beats, Repurpose, editing after the fact |
+| `/how-it-works` | the structures, the length refusal with its reason, how the shot changes are actually found |
+| Feature page `limit` | **was out of date** — it claimed composed artwork was the only option, untrue since §221 and §222. Now names both honest ways past it |
+| Feature page `proof` | the measured Repurpose result: cuts at exactly 3s and 6s |
+| Feature page FAQ | three new answers — using your own video, not having to work out an advert's structure, and why a 10-second explainer is refused |
+| `i18n-fr` | the eight mode names in French, the premier translation owning the product's vocabulary |
+
+On the French: `repurpose_video` resists a literal rendering — *réutilisation* is
+what a dictionary gives and says nothing to a marketer — so the sense was
+translated (*remontage d'une vidéo existante*), which is rule 1 of that file
+applied to a verb instead of a product name.
+
+### ❌ My guard fired on content that was fine
+
+The first `noSavingsClaim` included "off" and "reduction", and it failed on a
+feature page asking **"Why does 20 % off hurt so much?"** — an article about the
+customer's *own* discounting, nothing to do with §41. Worth stating plainly: a
+guard that fires on legitimate content gets switched off, and then it guards
+nothing. Narrowed to the words that only read as our own claim — cheaper, saved,
+saving(s) — and the test now proves **both** directions, including that the
+discount article still passes.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| A buildable mode loses its shape | fails |
+| A savings percentage reaches the landing page | fails |
+| The landing page goes quiet about Repurpose | fails |
+| Generated footage listed as proven without keys | fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `tests/public-claims.test.mjs` | **16 pass, 0 fail** |
+| Full `npm test` | **2,783 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `npm run verify:drivers` | 819 behaviours across 19 drivers, 0 broken |

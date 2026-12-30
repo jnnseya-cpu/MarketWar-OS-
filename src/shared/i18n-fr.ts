@@ -82,6 +82,22 @@ export const FR: Readonly<Record<string, string>> = {
   "VisualStrike AI": "VisualStrike AI",
   "Video War Room": "Salle de guerre vidéo",
   "Video Studio (brief to MP4)": "Studio vidéo (du brief au MP4)",
+
+  // The eight kinds of video a customer can actually make (§223). These are
+  // product choices a French marketer picks from a list, so they are named in
+  // French rather than left as English keys that degrade politely — the premier
+  // translation owning the product's own vocabulary. "Repurpose" is the one
+  // that resists a literal rendering: "réutilisation" is what a dictionary
+  // gives and says nothing to a marketer, so the sense ("re-cut") is what is
+  // translated, which is rule 1 applied to a verb instead of a product name.
+  "toon story": "histoire animée",
+  "image motion": "image animée",
+  "image slideshow": "diaporama d'images",
+  "marketing video": "vidéo marketing",
+  "educational": "vidéo pédagogique",
+  "repurpose video": "remontage d'une vidéo existante",
+  "business explainer": "vidéo explicative",
+  "product advert": "publicité produit",
   "Landing Pages": "Pages de destination",
   "Conversion Architect": "Architecte de conversion",
   "Publish Center": "Centre de publication",
