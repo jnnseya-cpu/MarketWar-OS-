@@ -188,6 +188,7 @@ export type KeyProperty = "scale" | "x" | "y" | "rotation" | "opacity" | "volume
 export const KEY_PROPERTIES: KeyProperty[] = ["scale", "x", "y", "rotation", "opacity", "volume"];
 
 export type Ease = "linear" | "ease-in" | "ease-out" | "ease-in-out";
+export const EASES: Ease[] = ["linear", "ease-in", "ease-out", "ease-in-out"];
 
 export type Keyframe = {
   // Frame position RELATIVE TO THE CLIP, not the timeline. A clip that moves
@@ -198,6 +199,40 @@ export type Keyframe = {
   value: number;
   ease?: Ease;
 };
+
+/** The number of keyframes one clip may carry. Beyond this is not editing. */
+export const MAX_KEYFRAMES_PER_CLIP = 64;
+
+/**
+ * Take whatever arrived and return keyframes that are safe to store and render.
+ *
+ * ONE normaliser, used at EVERY crossing — the storyboard door, the scene store's
+ * reader and its writer. The reader and writer both spread the stored object, so
+ * a field added to the type flows through them without validation unless it is
+ * normalised explicitly, and these values end up inside an FFmpeg expression.
+ * (The compiler clamps and formats every value as well. Both layers, because the
+ * one that is skipped is always the one that mattered.)
+ *
+ * Anything malformed is DROPPED rather than corrected to a guess: a keyframe
+ * whose property nobody recognises is not a keyframe at 0.
+ */
+export function normaliseKeyframes(raw: unknown): Keyframe[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Keyframe[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const k = r as Record<string, unknown>;
+    const frame = k.frame;
+    const value = k.value;
+    if (typeof frame !== "number" || !Number.isInteger(frame) || frame < 0 || frame > 1_000_000) continue;
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    if (typeof k.property !== "string" || !KEY_PROPERTIES.includes(k.property as KeyProperty)) continue;
+    const ease = typeof k.ease === "string" && EASES.includes(k.ease as Ease) ? (k.ease as Ease) : undefined;
+    out.push({ frame, property: k.property as KeyProperty, value, ...(ease ? { ease } : {}) });
+    if (out.length >= MAX_KEYFRAMES_PER_CLIP) break;
+  }
+  return out.length ? out : undefined;
+}
 
 export type Transform = {
   scale: number;    // 1 = native

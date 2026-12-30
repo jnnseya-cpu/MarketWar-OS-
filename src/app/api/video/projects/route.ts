@@ -17,7 +17,7 @@ import { voiceConfigured } from "@/backend/voice";
 import { enqueueStudioProduction } from "@/backend/video-jobs";
 import { ACTION_COST_ACU } from "@/backend/wallet";
 import { isTransitionKind } from "@/backend/video-compose";
-import { TRANSITION_KINDS } from "@/shared/video-timeline";
+import { TRANSITION_KINDS, normaliseKeyframes } from "@/shared/video-timeline";
 import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
 
 // THE VIDEO STUDIO — the customer-facing contract.
@@ -187,6 +187,11 @@ export async function POST(req: NextRequest) {
           physicalInteraction: o.physicalInteraction === true,
           targetSeconds: num("targetSeconds", 4),
           transition: isTransitionKind(o.transition) ? o.transition : "cut",
+          // AND THIS ONE IS THE SAME CLASS AS `transition` ABOVE — a field this
+          // explicit mapping would silently drop. Keyframe values become part of
+          // an FFmpeg expression, so they go through the one normaliser every
+          // crossing uses rather than being trusted here.
+          keyframes: normaliseKeyframes(o.keyframes),
           estimatedAcu: 0,
           assetIds: Array.isArray(o.assetIds) ? (o.assetIds as unknown[]).filter((a): a is string => typeof a === "string") : [],
         };

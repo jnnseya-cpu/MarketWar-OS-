@@ -45,7 +45,7 @@ import {
   emptyTimeline,
   frameSize,
 } from "@/shared/video-timeline";
-import { type AnimationMethod } from "@/shared/video-timeline";
+import { type AnimationMethod, type Keyframe, normaliseKeyframes } from "@/shared/video-timeline";
 import { musicHostAllowed } from "@/shared/video-music";
 import { type QualityMode, type MotionDemand } from "@/shared/animation-router";
 import { type CameraMove } from "@/backend/video-compose";
@@ -204,6 +204,13 @@ export type VideoScene = {
   targetSeconds: number;
   actualSeconds?: number;
   transition?: string;
+  /**
+   * Keyframe-driven motion for this scene, frames relative to the scene.
+   * Honoured by the renderer for scale/x/y (which replace the camera-move
+   * preset) and volume; rotation and opacity are declined, with the reason, in
+   * `video-compose.ts`.
+   */
+  keyframes?: Keyframe[];
   music?: string;
   soundEffects?: string[];
   captionInstruction?: string;
@@ -399,6 +406,9 @@ export function sceneFromStored(data: unknown): VideoScene | null {
     status: typeof d.status === "string" && SCENE_STATUS_SET.has(d.status) ? (d.status as SceneStatus) : "planned",
     createdAt: str(d.createdAt),
     updatedAt: str(d.updatedAt),
+    // NORMALISED, not spread. `...d` above would carry whatever is in storage
+    // straight to a filtergraph expression.
+    keyframes: normaliseKeyframes(d.keyframes),
   };
 }
 
@@ -642,6 +652,7 @@ export async function putScenes(
     assetIds: Array.isArray(s.assetIds) ? s.assetIds : [],
     estimatedAcu: Math.max(0, Math.round(Number(s.estimatedAcu) || 0)),
     targetSeconds: Math.max(0.5, Number(s.targetSeconds) || 4),
+    keyframes: normaliseKeyframes(s.keyframes),
     createdAt: now,
     updatedAt: now,
   }));

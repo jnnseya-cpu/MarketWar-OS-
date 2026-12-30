@@ -17387,3 +17387,117 @@ production, and nothing changes when it tries.
 
 Keyframe editing, character rigs and visemes, and generated/premium footage —
 the last of which is what the premium card now honestly says is not here.
+
+---
+
+## §220 — Keyframed framing: the renderer catches up with the schema
+
+### Not the same find as the last five
+
+`Clip.keyframes` has been in the timeline schema since Phase 1 — `frame` relative
+to the clip, `property`, `value`, `ease`, validated down to *"a keyframe outside
+its own clip"* — and nothing rendered it.
+
+Unlike transitions (§214), captions (§216), the music bed (§217) and the palette
+(§218), it was **never claimed to work**. `timelineFromScenes` says so in as many
+words: *"Transitions and keyframes are Phase 3; a timeline that claimed them would
+be a timeline the renderer cannot honour."* So this section is the renderer
+catching up with the schema, not a false claim being retired.
+
+### ✅ What FFmpeg can genuinely do, measured rather than assumed
+
+| Property | Status |
+|---|---|
+| `scale`, `x`, `y` | **Rendered** — `zoompan` takes expressions on z/x/y in terms of `on`, the output frame index. The same filter the camera presets use, so keyframes **replace** the preset rather than adding a second mechanism. |
+| `volume` | **Rendered** — the `volume` filter takes an expression in `t` with `eval=frame`. |
+| `rotation` | **Declined.** `rotate` takes an expression, but it fills the corners it exposes, and reconciling that with the oversample-and-crop geometry is a second problem rather than a keyframe one. |
+| `opacity` | **Declined.** No filter in this build varies it per frame without compositing against something; `colorchannelmixer` takes no expression. |
+
+The two declines are named with their reason in `video-compose.ts`, exactly as the
+focus pull already is — not quietly approximated. The schema keeps all six
+properties, so nothing is lost when they arrive.
+
+### ✅ The curve, and the one place a person touches it
+
+`keyframeExpression` compiles one property's keyframes into a piecewise FFmpeg
+expression with easing (linear, ease-in, ease-out, ease-in-out), built backwards
+from the last segment so each `if` falls through to the next. It **holds** outside
+its own range — the first value before the first keyframe, the last after the
+last. A property that faded to nothing outside the keyframes someone set would be
+a surprise, and surprises in a render are expensive to discover.
+
+The surface is **two numbers per scene**: start framing and end framing as a
+percentage (100% = the whole picture, 160% = pushed in). Equal values send **no
+keyframes at all**, so the scene falls back to its camera-move preset rather than
+being pinned still by a flat curve. The conversion from percentages to keyframes
+happens in exactly one place — `saveStoryboard` — and `keyframes` is what the
+schema, the store and the renderer all speak.
+
+### ✅ Security: every value reaches a filtergraph string
+
+Keyframe values are customer input that ends up **inside an FFmpeg expression**,
+so there are two layers and both were mutation-tested:
+
+1. `normaliseKeyframes` in the shared schema — one normaliser used at **every**
+   crossing (the storyboard door, the store's reader, the store's writer). The
+   reader and writer both spread the stored object, so a field added to the type
+   flows through them unvalidated unless it is normalised explicitly.
+2. `expNum` in the compiler — a non-number becomes the fallback, the result is
+   clamped, and it is emitted with fixed decimals, so there is no exponent form,
+   no `Infinity`, no `NaN`, and nothing that could close a quote and start another
+   filter.
+
+Nine hostile keyframes were driven through: a quote plus a second filter, an
+infinity, a NaN, `1e308`, a negative frame, a fractional frame, an unknown
+property, a property that is an object with a `toString`, and an ease that is
+itself a filtergraph. **None reaches the graph.** A flood of 500 keyframes is
+capped at 64 rather than compiling a 500-branch expression.
+
+### Measured, with the control built the same way
+
+| Production | SSIM, first frame vs last |
+|---|---|
+| Held, no curve | **0.998** — the same picture |
+| 100% → 160%, ease-out | **0.930** |
+
+The threshold is not a number picked out of the air: the held production **is** the
+control, and the claim is only that the keyframed one moved more.
+
+### ❌ Two of my own instruments again
+
+1. **The driver's `run()` helper resolved with nothing.** Every existing caller
+   ignores the return value, so it had been fine for its whole life — until a
+   measurement read `.stdout` off `undefined` and crashed the driver. It now
+   resolves with what it captured.
+2. **An assertion that counted one closing paren.** The hold-after-last value
+   ends `3.0000))` — as many parens as there are branches. The code was right; the
+   test was not.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| The director stops passing `scene.keyframes` | 2 driver checks fail, including the pixel proof |
+| `expNum` stops clamping and formatting | **4** driver checks fail — the hostile values reach the graph |
+| The normaliser accepts any property string | 1 driver check fails |
+| The hold-after-last becomes a drop to zero | its test fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **222 proven, 0 broken** (190 → 222) |
+| `npm run verify:drivers` | **738 behaviours across 19 drivers, 0 broken** (706 → 738) |
+| `tests/video-studio.test.mjs` | **155 pass, 0 fail** (149 → 155) |
+| Full `npm test` | **2,761 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### Outstanding in Phase 3
+
+Generated/premium footage — the item the premium card now honestly says is not
+here. Drag-to-trim on the timeline remains deliberately absent; the page comment
+that disclaimed keyframes was deleted the moment the renderer caught up, because a
+comment that still denies a shipped feature misleads as surely as a button that
+does nothing.
