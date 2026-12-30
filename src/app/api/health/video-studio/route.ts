@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { requireAuth, cronAuthorised, rateLimit, clientKey } from "@/backend/guard";
 
-import { renderCapability } from "@/backend/video-render-local";
+import { renderCapability, probeFilters } from "@/backend/video-render-local";
 import { voiceConfigured, voiceBase, textToSpeech, MAX_TTS_CHARS } from "@/backend/voice";
 import { ffmpegCloudConfigured } from "@/backend/ffmpeg-cloud";
 import { workerActivity } from "@/backend/video-jobs";
@@ -46,6 +46,13 @@ export async function GET(req: Request) {
   const wantsVoiceProbe = url.searchParams.get("probe") === "voice";
 
   const render = await renderCapability();
+  // Not just "is there an ffmpeg" but "can THIS ffmpeg do the work". A minimal
+  // build reports its version perfectly well and has no libass, so burnt-in
+  // captions fail at the filtergraph AFTER the scenes are rendered and charged
+  // for — healthy-looking all the way to a bill for nothing.
+  const filters = render.ffmpeg
+    ? await probeFilters()
+    : { ok: false, missing: [] as string[], checked: 0, why: "There is no local ffmpeg to ask." };
   const worker = await workerActivity();
   const hosted = ffmpegCloudConfigured();
   const voiceKey = voiceConfigured();
@@ -66,8 +73,16 @@ export async function GET(req: Request) {
   working.push("Creating productions, writing storyboards, routing every scene to a method, pricing the whole thing and authorising a budget. None of this needs a key and none of it spends anything.");
 
   // ---- rendering
-  if (render.canRender) {
-    working.push(`Rendering, locally: ${render.version}.`);
+  if (render.canRender && filters.checked > 0 && !filters.ok) {
+    // ffmpeg IS here and cannot do the job. The one state that would otherwise
+    // read as perfectly healthy right up to a charged, failed render.
+    blockers.push(
+      `There is an ffmpeg here (${render.version}) but it is missing ${filters.missing.length} filter(s) the studio needs: ` +
+      `${filters.missing.join(", ")}. A production would render its scenes, charge for them, and then fail at the assembly. ` +
+      `Install Debian's ffmpeg package, which has all of them — infra/render-node/Dockerfile does exactly that.`,
+    );
+  } else if (render.canRender) {
+    working.push(`Rendering, locally: ${render.version} — all ${filters.checked} filters the studio uses are present.`);
   } else if (worker.configured && worker.lastCompletedAt) {
     // CLEARED BY WORK DONE, NEVER BY CONFIGURATION PRESENT. The secret being
     // set proves somebody typed it; a COMPLETED job proves a container claimed
@@ -152,6 +167,11 @@ export async function GET(req: Request) {
       localFfmpeg: render.canRender,
       via: render.via,
       version: render.version || null,
+      // Reported as numbers, not a boolean, so "0 of 0 checked" can never read
+      // as "all present" — which is what it would mean on a node with no ffmpeg.
+      filtersChecked: filters.checked,
+      filtersOk: filters.ok,
+      filtersMissing: filters.missing,
       hostedPipelineConfigured: hosted,
       why: render.why,
     },

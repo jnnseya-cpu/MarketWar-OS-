@@ -30,6 +30,7 @@ import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const SECRET = "drive-secret-" + Math.random().toString(36).slice(2, 10);
@@ -804,6 +805,124 @@ console.log("PROBE_RESULT " + JSON.stringify(out));
       check("THE RECOVERY MINTED NOTHING — the recovered wallet is not a penny richer than the control's",
         bal === cbal, `recovered ${bal}, control ${cbal}`);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  section(12, "The storage preflight — the diagnostic itself, tested");
+  // -------------------------------------------------------------------------
+  {
+    // WHY A DIAGNOSTIC NEEDS A TEST MORE THAN THE CODE IT DIAGNOSES. The whole
+    // upload path has been proved against a stand-in GCS, and a stand-in can
+    // never prove Google's side: not a real bucket, not uniform bucket-level
+    // access, and above all not IAM. `preflight-storage` is what the OWNER runs,
+    // once, with their own credentials, to close that gap — and a preflight that
+    // reports success for the wrong reason is worse than no preflight, because
+    // it ends the investigation.
+    //
+    // So the question here is not "does storage work" (§8 answered that). It is:
+    // CAN THE PREFLIGHT TELL A GRANTED PERMISSION FROM A DENIED ONE? If it
+    // cannot, it would have told the owner their bucket was ready while the
+    // first real production failed at the upload.
+    const { startStandInGcs } = await import("./lib/stand-in-gcs.mjs");
+
+    const runPreflight = (env) => new Promise((res) => {
+      const c = spawn(process.execPath, ["--import", "tsx", "scripts/preflight-storage.mjs"], {
+        cwd: resolve(dirname(fileURLToPath(import.meta.url)), ".."),
+        env: {
+          ...process.env, ...env,
+          FIREBASE_PROJECT_ID: "mw-drive",
+          FIREBASE_CLIENT_EMAIL: "drive@mw-drive.iam.gserviceaccount.com",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      c.stdout.on("data", (d) => { out += d; });
+      c.stderr.on("data", (d) => { out += d; });
+      const t = setTimeout(() => c.kill("SIGKILL"), 180_000);
+      c.on("close", (code) => { clearTimeout(t); res({ code, out }); });
+    });
+
+    // ---- A bucket with every permission this codebase uses.
+    const good = await startStandInGcs({ bucket: "mw-preflight-ok" });
+    const goodRun = await runPreflight({ ...good.env, FIREBASE_PRIVATE_KEY: good.certs.saKeyEscaped });
+    await good.close();
+
+    check("the preflight finds the bucket", /ok\s+the bucket exists/.test(goodRun.out),
+      (/(ok|FAILED)\s+the bucket.*/.exec(goodRun.out) || [""])[0].slice(0, 90));
+    for (const perm of ["storage.objects.create", "storage.objects.get", "storage.objects.delete", "storage.objects.list"]) {
+      check(`it confirms ${perm}`, new RegExp(`ok\\s+${perm.replace(/\./g, "\\.")}`).test(goodRun.out), "");
+    }
+    check("it reads uniform bucket-level access off the bucket",
+      /uniform bucket-level access is ON/.test(goodRun.out), "");
+    // Named explicitly, because the preflight writes TWO objects and the second
+    // one is not its own: step 6 runs `probeStorage()`, the platform's liveness
+    // probe, which writes `health/storage-probe.txt` and leaves it in place. The
+    // first version of these checks asserted "exactly one upload" and failed —
+    // correctly — which is how the preflight's own header came to say so.
+    const pre = good.log.paths.filter((x) => x.startsWith("preflight/"));
+    const probe = good.log.paths.filter((x) => x.startsWith("health/"));
+    check("IT ACTUALLY UPLOADED — the preflight's own object reached the bucket",
+      pre.length === 1, `${pre.length} preflight object(s): ${pre.join(", ")}`);
+    check("under the preflight prefix, not anywhere a customer's files live",
+      pre.every((x) => /^preflight\/[0-9a-f]+\.txt$/.test(x)), pre.join(", "));
+    check("and the only other write is the platform's own liveness probe, at its fixed path",
+      probe.length === 1 && probe[0] === "health/storage-probe.txt", probe.join(", ") || "none");
+    check("it read the bytes back and they matched",
+      /ok\s+and the bytes read back are identical/.test(goodRun.out), "");
+    check("AND IT CLEANED UP AFTER ITSELF — its own object is gone",
+      good.log.deleted.some((x) => x.startsWith("preflight/")) && ![...good.objects.keys()].some((x) => x.startsWith("preflight/")),
+      `deleted ${good.log.deleted.join(", ") || "nothing"}; left ${[...good.objects.keys()].join(", ") || "nothing"}`);
+    check("leaving behind only the liveness probe the header now declares",
+      [...good.objects.keys()].every((x) => x === "health/storage-probe.txt"),
+      [...good.objects.keys()].join(", ") || "nothing");
+    // The header must not promise less than the tool does. This is the claim the
+    // three failing checks above forced into being honest.
+    check("and the preflight's own header admits to that second object",
+      /health\/storage-probe\.txt/.test(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "preflight-storage.mjs"), "utf8")),
+      "declared in the file header");
+    // The public-URL step reaches firebasestorage.googleapis.com, which a
+    // stand-in cannot be. It must therefore FAIL here — and say so accurately
+    // rather than passing on the strength of the upload having worked.
+    check("and it does NOT claim the public URL works when it could not check it",
+      /FAILED\s+the public URL/.test(goodRun.out) || /fetching the public URL failed/.test(goodRun.out),
+      "the one step a stand-in cannot stand in for");
+    check("no credential appeared in the report",
+      !goodRun.out.includes("PRIVATE KEY") && !/token=[0-9a-f]{8,}/.test(goodRun.out),
+      "tokens are redacted and keys never printed");
+
+    // ---- THE CHECK THAT MATTERS: a bucket that can read but not write.
+    const readOnly = await startStandInGcs({
+      bucket: "mw-preflight-readonly",
+      grant: ["storage.objects.get", "storage.objects.list"],
+    });
+    const roRun = await runPreflight({ ...readOnly.env, FIREBASE_PRIVATE_KEY: readOnly.certs.saKeyEscaped });
+    await readOnly.close();
+
+    check("A READ-ONLY BUCKET IS CALLED OUT, not waved through",
+      /FAILED\s+storage\.objects\.create is NOT granted/.test(roRun.out),
+      (/FAILED\s+storage\.objects\.\w+ is NOT granted/.exec(roRun.out) || ["nothing was reported missing"])[0]);
+    check("and storage.objects.delete too — the rollback needs it",
+      /FAILED\s+storage\.objects\.delete is NOT granted/.test(roRun.out), "");
+    check("while the permissions it DOES have are still reported as held",
+      /ok\s+storage\.objects\.get/.test(roRun.out), "");
+    check("the remedy names the role, not just the permission",
+      /roles\/storage\.objectAdmin/.test(roRun.out), "");
+    check("and it names why objectViewer is not enough",
+      /objectViewer is not enough/.test(roRun.out), "");
+    check("the preflight exits NON-ZERO so a script cannot ignore it", roRun.code === 1, `exit ${roRun.code}`);
+
+    // ---- And with nothing configured at all it must refuse, not crash.
+    const bare = await runPreflight({
+      FIREBASE_STORAGE_BUCKET: "", NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET: "",
+      FIREBASE_PRIVATE_KEY: "", FIREBASE_CLIENT_EMAIL: "", FIREBASE_PROJECT_ID: "",
+      GOOGLE_APPLICATION_CREDENTIALS: "", FIREBASE_SERVICE_ACCOUNT: "",
+      STORAGE_EMULATOR_HOST: "",
+    });
+    check("with nothing configured it names FIREBASE_STORAGE_BUCKET",
+      /FAILED\s+FIREBASE_STORAGE_BUCKET is not set/.test(bare.out), "");
+    check("and says what that costs — a render finished and thrown away",
+      /renders a video and has nowhere to put it/.test(bare.out), "");
+    check("exiting 1 rather than crashing", bare.code === 1, `exit ${bare.code}`);
   }
 
   // The tally in the shape `verify-drivers.mjs` reads, so these checks are

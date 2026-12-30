@@ -291,6 +291,33 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 
 log(`starting. API ${API}, ffmpeg ${FFMPEG}, mode ${EXIT_WHEN_IDLE ? "drain-and-exit (scheduled job)" : "long-running service"}`);
 
+// ---- CAN THIS FFMPEG ACTUALLY DO THE WORK? Checked BEFORE the first claim.
+//
+// The Dockerfile has always asserted that "Debian's build has the filter set the
+// studio's camera moves need" and nothing checked it. This image gets Debian
+// bookworm's FFmpeg 5.1.x; the repository is developed against whatever the
+// development box has. A filter present in one and absent in the other renders
+// four scenes, CHARGES FOR THEM, and then dies at a filtergraph — which is the
+// §211 shape again: working everywhere except where it ships.
+//
+// A minimal build is the likelier fault than the version: `subtitles` needs
+// libass, and an FFmpeg compiled without it reports its version perfectly well
+// and fails the moment captions are burnt in.
+//
+// Refusing here, before claiming anything, is the whole point. A worker that
+// discovers this on job three has already taken money for jobs one and two.
+{
+  const { probeFilters } = await import("../../src/backend/video-render-local.ts");
+  const f = await probeFilters();
+  if (!f.ok) {
+    fatal(
+      `This container's FFmpeg cannot do the work, so no job will be claimed. ${f.why} ` +
+      `Rebuild the image — the Dockerfile installs Debian's ffmpeg package, which has all of them.`,
+    );
+  }
+  log(`ffmpeg has all ${f.checked} filters the studio uses`);
+}
+
 let idleClaims = 0;
 let rendered = 0;
 

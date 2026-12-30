@@ -81,6 +81,13 @@ const BLOCKED_HERE = {
   "drive:money": "needs a Firestore emulator (it prints how to start one) and a fresh production build",
   "drive:capi": "needs Firebase Admin",
   "drive:loop": "needs the platform running on :3000",
+  // THE CONTAINER ITSELF. Tier 1 (the image's exact file set, prod deps only)
+  // runs anywhere but costs a full `npm ci` into a throwaway tree; tier 2 builds
+  // the real image and needs a rootless builder plus Debian's apt mirror. It is
+  // excluded from the fast sweep for the install cost, not because it is
+  // unprovable — run it by hand before any release that touches the worker:
+  // `npm run drive:image`.
+  "drive:image": "a full npm ci into a throwaway tree (~1 min, 900 MB); tier 2 also needs podman and deb.debian.org",
   "drive:modules": "needs the platform running on :3000",
   // The same script as drive:modules under a second name. Named anyway, so a
   // reader of this list does not go looking for where drive:live went.

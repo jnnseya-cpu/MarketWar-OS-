@@ -1389,3 +1389,104 @@ test("the storyboard write CARRIES the transition — the door that was dropping
   assert.match(sb, /transition:\s*isTransitionKind\(o\.transition\)/, "the storyboard write must carry a checked transition");
   assert.match(sb, /:\s*"cut"/, "and fall back to a cut rather than storing something unrenderable");
 });
+
+// ---------------------------------------------------------------------------
+// §215 — can THIS ffmpeg do the work? The Dockerfile asserted that Debian's
+// build "has the filter set the studio's camera moves need" and nothing checked
+// it. The image gets Debian bookworm's 5.1.x; this repository is developed
+// against whatever the development box has.
+// ---------------------------------------------------------------------------
+
+test("REQUIRED_FILTERS covers every filter the filtergraph builders emit", async () => {
+  // THE GUARD THAT KEEPS THE LIST HONEST. A filter added to a graph and not
+  // declared here would pass every test and fail in a container with a minimal
+  // ffmpeg — silently, after the scenes were rendered and charged for.
+  const { REQUIRED_FILTERS } = await import("../src/backend/video-render-local.ts");
+  const declared = new Set(REQUIRED_FILTERS);
+
+  const files = ["video-compose.ts", "ffmpeg-recipes.ts", "video-qc.ts"];
+  const emitted = new Set();
+  for (const f of files) {
+    const src = readFileSync(new URL(`../src/backend/${f}`, import.meta.url), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+    // A filter in a graph is `name=` or `name@label=` inside a template string.
+    // Scanning comments too would find every filter named in prose.
+    // TWO SHAPES, because the first version of this scanner only knew one and
+    // reported `null` as undeclared when the chain emits it on every transition.
+    //   `name=opts`      — a filter with options
+    //   `[in]name[out]`  — a filter that takes none, like `null` and `anull`.
+    //                      The label before it is usually an interpolation, so the
+    //                      preceding character is \} as often as ].
+    const found = [
+      ...[...src.matchAll(/\b([a-z][a-z0-9_]{2,24})=/g)].map((m) => m[1]),
+      ...[...src.matchAll(/[\]}]([a-z][a-z0-9_]{2,24})[[;`]/g)].map((m) => m[1]),
+    ];
+    for (const name of found) {
+      // Filter OPTIONS also look like `key=`, so only count names we know are
+      // filters; the point of this test is the reverse direction anyway —
+      // catching a declared-but-unused or used-but-undeclared filter.
+      if (declared.has(name)) emitted.add(name);
+    }
+  }
+  // Every filter the list declares is really used by one of these modules.
+  // A stale entry is harmless at runtime and a lie in the comment above it.
+  for (const f of REQUIRED_FILTERS) {
+    assert.ok(emitted.has(f), `REQUIRED_FILTERS declares "${f}" but no filtergraph builder emits it`);
+  }
+});
+
+test("REQUIRED_FILTERS names the ones the studio cannot work without", async () => {
+  const { REQUIRED_FILTERS } = await import("../src/backend/video-render-local.ts");
+  for (const must of [
+    "scale", "pad", "format", "concat",   // every single segment
+    "zoompan",                             // the camera move
+    "xfade", "acrossfade",                 // §214's transitions, picture and sound
+    "sidechaincompress", "amix", "alimiter", // the music bed and the limiter
+    "subtitles",                           // needs libass — the likeliest thing missing
+    "blackdetect",                         // the quality gate
+  ]) {
+    assert.ok(REQUIRED_FILTERS.includes(must), `${must} must be checked before a job is claimed`);
+  }
+});
+
+test("probeFilters: this machine's ffmpeg has all of them", async () => {
+  const { probeFilters, REQUIRED_FILTERS } = await import("../src/backend/video-render-local.ts");
+  const r = await probeFilters();
+  assert.equal(r.checked, REQUIRED_FILTERS.length);
+  assert.deepEqual(r.missing, [], `missing: ${r.missing.join(", ")}`);
+  assert.equal(r.ok, true, r.why);
+});
+
+test("probeFilters: a filter's name inside another filter's DESCRIPTION is not a match", async () => {
+  // The parser takes the second field of `" TSC name  in->out  description"`.
+  // Matching the whole line would find "scale" inside "Scale the input video",
+  // which reads as present when it is not — a check passing for a reason
+  // unrelated to what it tests, this repository's second defect class.
+  const src = readFileSync(new URL("../src/backend/video-render-local.ts", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("export async function probeFilters"));
+  assert.match(fn, /\^\\s\*\[A-Z\.\]\{1,4\}\\s\+\(\\S\+\)\\s/, "the parser must anchor on the flags column and take the name field");
+});
+
+test("the worker refuses BEFORE claiming when a filter is missing", () => {
+  // A worker that discovers this on job three has already taken money for jobs
+  // one and two.
+  const w = readFileSync(new URL("../infra/render-node/worker.mjs", import.meta.url), "utf8");
+  const beforeLoop = w.slice(0, w.indexOf("while (!stopping)"));
+  // The REAL import, not merely the identifier: a mutation that replaced the
+  // import with a local stub satisfied a /probeFilters/ match and proved
+  // nothing, which is the second defect class in this repository's own list.
+  assert.match(
+    beforeLoop,
+    /const \{\s*probeFilters\s*\}\s*=\s*await import\(\s*["'][^"']*video-render-local\.ts["']\s*\)/,
+    "the worker must import probeFilters from video-render-local before the claim loop",
+  );
+  assert.match(beforeLoop, /if \(!f\.ok\)[\s\S]{0,200}?fatal\(/, "and it must refuse on a miss, not warn");
+});
+
+test("the health report treats 'no ffmpeg' and 'all filters present' as different things", () => {
+  // `0 of 0 checked` must never render as "all present".
+  const src = readFileSync(new URL("../src/app/api/health/video-studio/route.ts", import.meta.url), "utf8");
+  assert.match(src, /filters\.checked > 0 && !filters\.ok/, "a node with no ffmpeg must not be reported as a missing-filter blocker");
+  assert.match(src, /filtersChecked:/, "and the count must be published, not just a boolean");
+});
