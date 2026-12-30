@@ -18283,3 +18283,143 @@ is unchanged from §221: a real provider accepting the request, the returned cli
 and its download. **And LOCAL_GENERATIVE is not merely unverified — it is
 unimplemented**, which is why `cinematic` quality is recorded as outstanding
 rather than described as working.
+
+---
+
+## §227 — Tier 5: the setting that bought nothing now buys depth
+
+§226 measured `cinematic` quality as delivering a byte-identical file to
+`standard`, because tier 5's only method had a tier, a price and a name in three
+files and no implementation. This builds it.
+
+### The argument, in one sentence
+
+**`CAMERA_MOTION` transforms ONE FLAT RASTER, and no transform of a single image
+can change the ratio of displacement between two features in it.** That ratio is
+depth. It is the mathematical reason a Ken Burns move reads as a camera crossing
+a photograph rather than moving through a space — and it is why tier 5 had to be
+a different builder rather than another camera move.
+
+### ✅ The reuse that made it possible
+
+A generative model has to **estimate** depth from pixels. We never do:
+`sceneBackgroundSvg` **authors** the artwork, so the stack is known exactly —
+
+| Plane | What is in it | Rate |
+|---|---|---|
+| `far` | the gradient ground, the two soft light sources | 0.12 |
+| `mid` | the composition's own shapes (horizon, diagonal, the two layered curves, spotlight) | 0.42 |
+| `near` | the 26 grain particles | 1.0 |
+| `lens` | **the vignette — not in the world at all** | 0 |
+
+The vignette being lens-fixed is the detail that stops a parallax move reading as
+a sticker sliding over a photo.
+
+`frameParts()` was extracted so the planes are cut from **the same computation**
+the flat frame uses — not a second generator that would drift from it. Proven
+byte-identical across **48 composition/seed/mood combinations** by diffing the
+hashes against the pre-refactor file from git.
+
+An empty plane is **dropped**: `wide`, `radial` and `vignette` have no shapes, so
+their mid plane would be a transparent no-op costing a filter stage for nothing.
+
+### ✅ Measured, with the instrument that answers the right question
+
+The first instrument was **wrong**: mean per-band pixel change rated parallax
+*below* tier 4, because translating a smooth gradient changes few pixel values
+even when the planes genuinely separate. It measured "how much changed", not "is
+there depth".
+
+The instrument that answers it: a uniquely-coloured marker on each plane, fed
+through **the real `parallaxArgs`**, centroid-tracked in the encoded video.
+
+| Plane | Rate | Travelled |
+|---|---|---|
+| far | 0.12 | **11.6 px** |
+| mid | 0.42 | **36 px** |
+| near | 1.0 | **88 px** |
+
+**near/far = 7.61×.** A transform of one raster cannot produce that number.
+
+### ❗ The one-frame defect, caught by comparing against tier 4
+
+Bounding the filtergraph with `d=` and `shortest=1` produced **149 frames against
+the flat render's 150**. Scenes are stream-copied in the fast concat path, so a
+segment one frame short of its neighbours is exactly the drift the segment
+contract exists to prevent. The output `-t` is what cuts the segment — which is
+how `sceneArgs` has always done it.
+
+### ❗ `PAID_TIER_FLOOR` was 5, and its own comment says "somebody sends an invoice"
+
+Nobody invoices us for our own CPU. `video-budget.ts` has **always** priced tier
+5 as machine time (`priceRenderMinutes`), so the two modules disagreed for as long
+as the tier was unimplemented and the disagreement cost nothing. Left at 5, an
+unpriced tier-5 scene would have fallen through to `UNKNOWN_PAID_ACU_PER_SECOND`
+— **40 ACU a second for a render that costs the same CPU as a camera move.** Now
+6, so only `PREMIUM_GENERATIVE` is a paid tier.
+
+### ✅ A quality mode is a request, not just a ceiling
+
+Tier 5 existing was not enough: the router picks the **cheapest** sufficient
+method, so `cinematic` still routed to `CAMERA_MOTION` and still bought nothing.
+Above standard, the best **local** method now wins instead of the cheapest. Two
+limits keep it honest:
+
+- **Never a paid method.** Premium generation stays a decision the customer makes
+  — the §221 rule, which this must not undo. Proven: an authorised premium
+  production still does not auto-select `PREMIUM_GENERATIVE`.
+- **Still blocked by budget.** The upgrade goes through the same `blockedBy`
+  verdict, so an unaffordable richer render keeps the cheaper one.
+
+Routing measured: economy → `CAMERA_MOTION`, standard → `CAMERA_MOTION`,
+cinematic → `LOCAL_GENERATIVE`, premium → `LOCAL_GENERATIVE`.
+
+### ✅ And it needs no key at all
+
+`EXECUTABLE_METHODS` went from three to four. Unlike the presenter (§225) and
+generated footage (§221), tier 5 needs **no provider** — it is our own ffmpeg
+compositing artwork we drew ourselves. It is the only tier above 4 that every
+customer has.
+
+The director renders planes **only for artwork it drew itself**: a supplied
+photograph has no authored depth, and we are not going to guess one from its
+pixels. A parallax render that comes out wrong falls back to the flat one rather
+than failing the scene.
+
+### The remedy, end to end
+
+| Quality | Planes cut | File | ACU |
+|---|---|---|---|
+| standard | 0 | `2515ea552cd4…` | 12 |
+| cinematic | 4 | `4802ca27e1d5…` | **12** |
+
+**Different files, identical price** — the depth costs our CPU and nobody else's.
+
+### Mutations run, all four biting
+
+| Mutation | Result |
+|---|---|
+| All planes travel at the same rate | fails |
+| The vignette moves with the world | fails |
+| The segment is bounded by `shortest` again | fails (the 149-frame defect) |
+| One plane is accepted as parallax | fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 25.3s |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **406 proven, 0 broken** (384 → 406) |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** (900 → 922) |
+| `tests/video-studio.test.mjs` | **188 pass** (181 → 188) |
+| Full `npm test` | **2,800 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### What this does NOT claim
+
+It is **not** a diffusion model and the code does not pretend otherwise. There is
+no GPU here and no model weights, and "self-hosted image-to-video" is satisfied by
+compositing authored depth planes rather than by inventing pixels. What it buys is
+the depth cue, cheaply, deterministically and with no provider. A scene that needs
+photoreal footage of a real place still needs tier 6, and still says so.

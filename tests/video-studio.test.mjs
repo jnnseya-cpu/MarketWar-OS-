@@ -2152,9 +2152,16 @@ test("what can execute is a function of configuration, not a constant", async ()
     if (had) process.env.GEMINI_API_KEY = had; else delete process.env.GEMINI_API_KEY;
     if (hadO) process.env.OPENAI_API_KEY = hadO; else delete process.env.OPENAI_API_KEY;
   }
-  // The local-only constant is unchanged, so every existing caller reads what it
-  // always read.
-  assert.deepEqual(mod.EXECUTABLE_METHODS, ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION"]);
+  // UPDATED (§227), NOT RELAXED. The local-only constant gained LOCAL_GENERATIVE
+  // the day that tier got an implementation — and unlike every method added after
+  // it, it needs NO key, because it is our own ffmpeg compositing artwork we drew
+  // ourselves. The property worth holding is that this list is exactly the methods
+  // that run with nothing configured, so it is asserted exactly.
+  assert.deepEqual(mod.EXECUTABLE_METHODS, ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION", "LOCAL_GENERATIVE"]);
+  const { isPaidMethod } = await import("../src/shared/animation-router.ts");
+  for (const m of mod.EXECUTABLE_METHODS) {
+    assert.ok(!isPaidMethod(m), `${m} runs with no key, so it must not be a tier anyone invoices us for`);
+  }
 });
 
 test("premium is a decision, carried to the router as its override", async () => {
@@ -2807,33 +2814,224 @@ test("a short film and a documentary are different productions, not different na
   assert.equal(lengthFits("premium_hybrid", 11).ok, true);
 });
 
-test("the tier-5 ceiling currently buys nothing, and says so", async () => {
-  // ⚠️ MEASURED, NOT ASSUMED. `cinematic` quality raises the ceiling to tier 5,
-  // whose only method is LOCAL_GENERATIVE — self-hosted image-to-video, which
-  // exists as a tier, a price and a name in three files and has NO implementation
-  // anywhere in src/. So a customer choosing `cinematic` over `standard` gets
-  // exactly the same video. The ceiling is KEPT because it is the right ordering
-  // for the method when it is built, and raising it to 6 instead would quietly
-  // hand premium renders to a cheaper setting.
+test("the tier-5 ceiling buys depth, and says so", async () => {
+  // §226 MEASURED THIS AS A DEFECT AND §227 FIXED IT. The test is kept, pointing
+  // the other way: `cinematic` raises the ceiling to tier 5, and tier 5 now has an
+  // implementation — self-hosted parallax, needing no provider at all.
   const { executableMethods } = await import("../src/backend/video-director.ts");
   const { ANIMATION_TIER } = await import("../src/shared/video-timeline.ts");
 
-  process.env.GEMINI_API_KEY = "unit-stand-in";
-  process.env.HEYGEN_API_KEY = "unit-stand-in";
+  const all = executableMethods();
+  assert.ok(all.includes("LOCAL_GENERATIVE"), "tier 5 must be executable");
+  const atStandard = all.filter((m) => ANIMATION_TIER[m] <= 4).sort();
+  const atCinematic = all.filter((m) => ANIMATION_TIER[m] <= 5).sort();
+  assert.notDeepEqual(atCinematic, atStandard, "cinematic must deliver something standard does not");
+  assert.deepEqual(atCinematic.filter((m) => !atStandard.includes(m)), ["LOCAL_GENERATIVE"]);
+
+  // AND IT NEEDS NO KEY, which is what makes it the only tier above 4 that every
+  // customer has — tier 6 needs a provider, tier 4's presenter needs one too.
+  const had = process.env.GEMINI_API_KEY, hadH = process.env.HEYGEN_API_KEY;
+  delete process.env.GEMINI_API_KEY; delete process.env.HEYGEN_API_KEY;
   try {
-    const all = executableMethods();
-    assert.ok(!all.includes("LOCAL_GENERATIVE"), "tier 5 has no implementation — if this fails, the comment is stale");
-    const atStandard = all.filter((m) => ANIMATION_TIER[m] <= 4).sort();
-    const atCinematic = all.filter((m) => ANIMATION_TIER[m] <= 5).sort();
-    assert.deepEqual(atCinematic, atStandard, "cinematic must be documented as delivering what standard delivers");
-    assert.ok(all.filter((m) => ANIMATION_TIER[m] <= 6).length > atCinematic.length,
-      "and premium must really add something, or generated footage is unreachable too");
+    assert.ok(executableMethods().includes("LOCAL_GENERATIVE"), "tier 5 with no keys at all");
   } finally {
-    delete process.env.GEMINI_API_KEY;
-    delete process.env.HEYGEN_API_KEY;
+    if (had) process.env.GEMINI_API_KEY = had;
+    if (hadH) process.env.HEYGEN_API_KEY = hadH;
   }
 
-  // The reserved tier is annotated rather than silently wrong.
+  // The reserved-tier annotation is gone, because the tier is no longer reserved.
   const src = readFileSync(new URL("../src/shared/animation-router.ts", import.meta.url), "utf8");
-  assert.match(src, /cinematic: 5,\s*\/\/ reserved for local generative motion — not yet implemented/);
+  assert.ok(!/not yet implemented/.test(src), "the comment must not outlive the defect it described");
+});
+
+// ---------------------------------------------------------------------------
+// §227 — TIER 5. The ceiling §226 measured as buying nothing now buys depth.
+//
+// The whole argument in one sentence: CAMERA_MOTION transforms ONE FLAT RASTER,
+// and no transform of a single image can change the ratio of displacement
+// between two features in it — that ratio IS depth. So these tests measure the
+// ratio rather than asserting that a feature exists.
+// ---------------------------------------------------------------------------
+
+test("the planes are cut from the artwork we already drew", async () => {
+  const { scenePlanes, sceneBackgroundSvg } = await import("../src/backend/video-scene-image.ts");
+  const palette = { primary: "#1e293b", secondary: "#38bdf8", accent: "#f59e0b", mood: "dark" };
+
+  const planes = scenePlanes({ width: 640, height: 360, seed: 7, composition: "layered", palette });
+  assert.ok(planes.length >= 3);
+  // THE VIGNETTE BELONGS TO THE LENS, not the world. Moving it with the scene is
+  // what makes a parallax shot read as a sticker sliding over a photograph.
+  const last = planes[planes.length - 1];
+  assert.equal(last.depth, "lens");
+  assert.equal(last.rate, 0);
+  const world = planes.filter((p) => p.depth !== "lens");
+  assert.ok(world.length >= 2, "two planes or it is a pan");
+  const rates = world.map((p) => p.rate);
+  assert.equal(new Set(rates).size, rates.length, "two planes at one rate are one plane");
+  assert.ok(Math.max(...rates) / Math.min(...rates) >= 5, `depth ratio too flat: ${rates.join("/")}`);
+
+  // An empty plane is dropped, not composited as a transparent no-op that costs a
+  // filter stage for nothing.
+  const wide = scenePlanes({ width: 640, height: 360, seed: 7, composition: "wide", palette });
+  assert.ok(!wide.some((p) => p.depth === "mid"));
+  assert.ok(wide.some((p) => p.depth === "far") && wide.some((p) => p.depth === "near"));
+
+  // Every plane is well-formed SVG at the oversized size, and the lens is drawn
+  // at the FRAME size because it is not in the world being moved through.
+  for (const p of planes) {
+    assert.match(p.svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assert.match(p.svg, /<\/svg>$/);
+  }
+  assert.match(last.svg, /width="640" height="360"/);
+
+  // AND THE FLAT FRAME IS UNTOUCHED. Extracting the shared geometry for the
+  // planes must not have changed a single byte of what tiers 1–4 render.
+  const svg = sceneBackgroundSvg({ width: 640, height: 360, seed: 7, composition: "layered", palette });
+  assert.match(svg, /<rect width="640" height="360" fill="url\(#g\)"\/>/);
+  assert.match(svg, /url\(#vig\)/);
+});
+
+test("one plane is a pan, and the builder says so instead of rendering it", async () => {
+  const { parallaxArgs } = await import("../src/backend/video-compose.ts");
+  const base = { seconds: 3, width: 640, height: 360, fps: 30, outputPath: "/tmp/out.mp4" };
+
+  // Calling a single-plane render "tier 5" would be exactly the placeholder this
+  // whole phase exists to avoid: it would produce a pan and charge for depth.
+  assert.throws(() => parallaxArgs({ ...base, planes: [{ path: "/tmp/a.png", depth: "near", rate: 1 }] }), /two depth planes|a pan/i);
+  assert.throws(() => parallaxArgs({ ...base, planes: [] }), /two depth planes|a pan/i);
+  // A lens plus one world plane is still one moving plane.
+  assert.throws(() => parallaxArgs({ ...base, planes: [
+    { path: "/tmp/a.png", depth: "near", rate: 1 }, { path: "/tmp/v.png", depth: "lens", rate: 0 },
+  ] }), /two planes that move/i);
+  assert.throws(() => parallaxArgs({ ...base, outputPath: "", planes: [
+    { path: "/tmp/a.png", depth: "far", rate: 0.1 }, { path: "/tmp/b.png", depth: "near", rate: 1 },
+  ] }), /output path/i);
+});
+
+test("a parallax segment is normalised exactly like a flat one", async () => {
+  const { parallaxArgs, sceneArgs } = await import("../src/backend/video-compose.ts");
+  const planes = [
+    { path: "/tmp/far.png", depth: "far", rate: 0.12 },
+    { path: "/tmp/near.png", depth: "near", rate: 1 },
+    { path: "/tmp/lens.png", depth: "lens", rate: 0 },
+  ];
+  const par = parallaxArgs({ planes, seconds: 4, width: 640, height: 360, fps: 30, outputPath: "/tmp/p.mp4" });
+  const flat = sceneArgs({ imagePath: "/tmp/far.png", seconds: 4, width: 640, height: 360, fps: 30, move: "pan_left", outputPath: "/tmp/f.mp4" });
+
+  // SCENES ARE STREAM-COPIED. A segment that normalised differently would drop
+  // every production that used one onto the slow concat path, silently.
+  assert.equal(par.frames, flat.frames);
+  const j = par.args.join(" ");
+  assert.match(j, /anullsrc=channel_layout=stereo:sample_rate=48000/, "a silent scene still needs an audio stream");
+  assert.match(j, /-af apad/);
+  assert.match(j, /-t 4/);
+  assert.match(j, /-movflags \+faststart/);
+  assert.match(j, /setsar=1/);
+  assert.match(j, /format=yuv420p/);
+  // THE ONE-FRAME DEFECT: bounding the graph with `d=` or `shortest=1` produced
+  // 149 frames against the flat render's 150. The output `-t` is what cuts it.
+  assert.ok(!/shortest=1/.test(j), "shortest truncates a segment one frame short of its neighbours");
+  assert.ok(!/color=c=black:s=640x360:r=30:d=/.test(j), "a bounded colour source does the same");
+
+  // The audio input is indexed after the planes, or the map points at a plane.
+  assert.match(j, new RegExp(`-map ${planes.length}:a`));
+  // Each world plane gets its own overlay with its own expression; the lens does not move.
+  assert.equal((j.match(/overlay=/g) || []).length, planes.length);
+  assert.match(j, /overlay=x=0:y=0\[/, "the lens is pinned at the origin");
+});
+
+test("a parallax shot separates depth, which a flat transform cannot", async () => {
+  const { parallaxArgs } = await import("../src/backend/video-compose.ts");
+  const planes = [
+    { path: "/tmp/far.png", depth: "far", rate: 0.12 },
+    { path: "/tmp/mid.png", depth: "mid", rate: 0.42 },
+    { path: "/tmp/near.png", depth: "near", rate: 1 },
+  ];
+  const built = parallaxArgs({ planes, seconds: 5, width: 1000, height: 500, fps: 30, intensity: 0.2, drift: "left", outputPath: "/tmp/p.mp4" });
+  const graph = built.args[built.args.indexOf("-filter_complex") + 1];
+
+  // The travel of each plane, read out of the filtergraph that will actually run.
+  const travels = [...graph.matchAll(/-(\d+)\*\(min\(1/g)].map((m) => Number(m[1]));
+  assert.equal(travels.length, 3, `expected three moving planes, got ${travels.length}`);
+  assert.ok(travels[0] < travels[1] && travels[1] < travels[2],
+    `planes must travel at increasing rates, got ${travels.join("/")}`);
+  assert.ok(travels[2] / Math.max(1, travels[0]) >= 5,
+    `near/far ratio too flat: ${travels[2]}/${travels[0]}`);
+  // The near plane's travel is the intensity, so one number sets the whole shot.
+  assert.equal(travels[2], Math.round(1000 * 0.2));
+
+  // Every plane rests CENTRED, so the midpoint of the move is the composed still:
+  // a customer who approved a frame sees that frame move, not a different scene.
+  assert.ok(graph.includes("(W-w)/2+"), "the move is symmetric about the still");
+  // Direction is honoured rather than ignored.
+  const right = parallaxArgs({ planes, seconds: 5, width: 1000, height: 500, fps: 30, drift: "right", outputPath: "/tmp/p.mp4" });
+  assert.notEqual(right.args[right.args.indexOf("-filter_complex") + 1], graph);
+});
+
+test("nobody invoices us for our own CPU", async () => {
+  const { PAID_TIER_FLOOR, isPaidMethod, methodCostAcu } = await import("../src/shared/animation-router.ts");
+  const { isPremiumMethod, ANIMATION_TIER } = await import("../src/shared/video-timeline.ts");
+
+  // §227: the floor moved from 5 to 6 because tier 5 is LOCAL_generative — its own
+  // name says self-hosted, and `video-budget.ts` has always priced it as machine
+  // time. The two modules disagreed harmlessly while the tier was unimplemented.
+  assert.equal(PAID_TIER_FLOOR, 6);
+  assert.equal(isPaidMethod("LOCAL_GENERATIVE"), false);
+  assert.equal(isPaidMethod("PREMIUM_GENERATIVE"), true);
+  assert.equal(isPremiumMethod("LOCAL_GENERATIVE"), false, "no third party, so no authorisation");
+  assert.equal(ANIMATION_TIER.LOCAL_GENERATIVE, 5);
+
+  // An unpriced tier-5 scene must not fall through to the unknown-paid rate.
+  const ctx = { seconds: 10, available: [], premiumAuthorised: false, remainingBudgetAcu: 0, quality: "cinematic" };
+  assert.equal(methodCostAcu("LOCAL_GENERATIVE", ctx), 0);
+  assert.ok(methodCostAcu("PREMIUM_GENERATIVE", ctx) > 0, "the paid tier must still cost when unpriced");
+});
+
+test("a quality mode above standard is a request, not just a ceiling", async () => {
+  const { routeScene } = await import("../src/shared/animation-router.ts");
+  const req = { motion: "none", characters: 0, speaks: false, graphics: false, physicalInteraction: false, cameraMove: true };
+  const assets = { canGenerateStill: true };
+  const run = (quality, premiumAuthorised = false) => routeScene(req, assets, {
+    seconds: 5, quality, premiumAuthorised, remainingBudgetAcu: 99999,
+    available: ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION", "LOCAL_GENERATIVE", "PREMIUM_GENERATIVE"],
+  });
+
+  // Cheapest-wins is right where the customer asked for a video. It is wrong
+  // where they asked for a BETTER one and — until §227 — got a byte-identical file.
+  assert.notEqual(run("economy").method, "LOCAL_GENERATIVE");
+  assert.notEqual(run("standard").method, "LOCAL_GENERATIVE");
+  assert.equal(run("cinematic").method, "LOCAL_GENERATIVE");
+  assert.equal(run("premium").method, "LOCAL_GENERATIVE");
+
+  // AND PREMIUM GENERATION IS STILL A DECISION. The upgrade only ever reaches
+  // for methods no third party invoices us for, so an authorised premium
+  // production is not silently billed per second for scenes that never asked.
+  assert.notEqual(run("premium", true).method, "PREMIUM_GENERATIVE");
+
+  // The upgrade goes through the same budget verdict as everything else.
+  const broke = routeScene(req, assets, {
+    seconds: 5, quality: "cinematic", premiumAuthorised: false, remainingBudgetAcu: 0,
+    available: ["STILL", "CAMERA_MOTION", "LOCAL_GENERATIVE"],
+    costPerSecondAcu: { LOCAL_GENERATIVE: 500 },
+  });
+  assert.notEqual(broke.method, "LOCAL_GENERATIVE", "an unaffordable upgrade must not be taken");
+});
+
+test("the director renders planes only for artwork it drew itself", () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+
+  // A SUPPLIED PHOTOGRAPH HAS NO AUTHORED DEPTH. A generative model guesses at it
+  // from pixels; this declines instead and renders the flat move, which is the
+  // difference between tier 5 and a worse tier 6.
+  assert.match(src, /frameSource === "procedural"/);
+  assert.match(src, /routed === "LOCAL_GENERATIVE"/);
+  assert.match(src, /frameSource = fr\.source/);
+  // Tier 5 is executable with no key at all — that is what makes it the only tier
+  // above 4 every customer has.
+  assert.match(src, /EXECUTABLE_METHODS[^=]*=\s*\[[^\]]*"LOCAL_GENERATIVE"/);
+  // And a parallax render that comes out wrong falls back to the flat one rather
+  // than failing the scene, exactly as a premium clip that cannot be fetched does.
+  const branch = src.slice(src.indexOf('routed === "LOCAL_GENERATIVE"'), src.indexOf("const { args } = sceneArgs({"));
+  assert.match(branch, /catch/);
+  assert.ok(branch.indexOf("parallaxArgs(") > 0 && branch.indexOf("return { ok: true") > branch.indexOf("parallaxArgs("));
 });

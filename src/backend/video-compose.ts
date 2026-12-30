@@ -484,6 +484,141 @@ export function sceneArgs(c: SceneComposition): { args: string[]; label: string;
 }
 
 // --------------------------------------------------------------- assembly
+// ===========================================================================
+// §227 — TIER 5. The parallax segment.
+//
+// WHY THIS IS A DIFFERENT BUILDER AND NOT A CAMERA MOVE. `sceneArgs` transforms
+// one flat raster, and no transform of a single image can change the ratio of
+// displacement between two features in it. That ratio IS depth: it is the only
+// cue that separates a camera moving through a space from a camera moving across
+// a photograph of one. Tier 5 composites SEVERAL rasters, each travelling at its
+// own rate, which is the one thing tier 4 cannot express however its expression
+// is written.
+//
+// THE SEGMENT CONTRACT IS UNCHANGED, and that is not a detail. Scenes are
+// stream-copied in the fast concat path, so a segment that normalised differently
+// would silently drop every production that used one onto the slow path: exactly
+// W×H at `fps`, `seconds` long to the sample, one stereo audio stream at 48k
+// whether or not the scene has narration, the same encoder settings, faststart.
+// Everything below the filtergraph is copied from `sceneArgs` for that reason.
+// ===========================================================================
+
+export type ParallaxComposition = {
+  /** The depth planes, in compositing order, as PNG paths. `lens` must be last. */
+  planes: readonly { path: string; depth: "far" | "mid" | "near" | "lens"; rate: number }[];
+  /** Narration for the scene. Omit for a silent one — it still gets an audio stream. */
+  audioPath?: string;
+  seconds: number;
+  width: number;
+  height: number;
+  fps: number;
+  /**
+   * How far the NEAREST plane travels, as a fraction of the frame width.
+   *
+   * Every other plane travels this much multiplied by its own rate, so one number
+   * sets the whole shot's strength and the depth ratios stay fixed.
+   */
+  intensity?: number;
+  /** The direction the camera moves. */
+  drift?: "left" | "right" | "in" | "out";
+  outputPath: string;
+};
+
+/** How much bigger than the frame a plane must be for a given travel. */
+export function planePadFor(travelFraction: number): number {
+  // Half the travel on each side, plus a little, because a plane that is exactly
+  // as big as its travel exposes its own edge on the final frame.
+  return Math.max(0.1, travelFraction * 2 + 0.04);
+}
+
+export function parallaxArgs(c: ParallaxComposition): { args: string[]; label: string; frames: number } {
+  const W = Math.max(2, Math.floor(pos(c.width, 1920, 2) / 2) * 2);
+  const H = Math.max(2, Math.floor(pos(c.height, 1080, 2) / 2) * 2);
+  const fps = Math.max(1, Math.round(pos(c.fps, 30, 1)));
+  const seconds = pos(c.seconds, 4, 0.1);
+  const frames = Math.max(1, Math.round(seconds * fps));
+  const amount = Math.min(0.5, Math.max(0.02, pos(c.intensity, 0.14, 0.001)));
+  const drift = c.drift === "right" || c.drift === "in" || c.drift === "out" ? c.drift : "left";
+
+  if (!c.outputPath) throw new ComposeError("A parallax scene needs an output path.");
+  const planes = c.planes.filter((p) => p && p.path);
+  if (planes.length < 2) {
+    // ONE PLANE IS NOT PARALLAX. Refusing is the honest answer: a single plane
+    // would render as a pan, which is tier 4, and calling that tier 5 would be the
+    // placeholder this whole phase exists to avoid.
+    throw new ComposeError("Parallax needs at least two depth planes; one plane is a pan.");
+  }
+  const world = planes.filter((p) => p.depth !== "lens");
+  if (world.length < 2) throw new ComposeError("Parallax needs at least two planes that move.");
+
+  // The travel in whole pixels, per plane. Rounded here rather than in the
+  // expression so the filtergraph holds integers and the geometry is checkable.
+  const nearTravel = Math.round(W * amount);
+  const travelOf = (rate: number) => Math.round(nearTravel * Math.min(1, Math.max(0, rate)));
+
+  // Each world plane is oversized by the pad, so the frame sits in the middle and
+  // the plane has margin to come from. `-(ow-W)/2` centres it at the halfway point
+  // of its own travel, so the move is symmetric about the composed still.
+  const inputs: string[] = [];
+  for (const p of planes) {
+    inputs.push("-loop", "1", "-framerate", String(fps), "-i", p.path);
+  }
+  const audioIndex = planes.length;
+
+  // NO `d=` AND NO `shortest=1`, both measured rather than assumed. Bounding the
+  // graph either way came out ONE FRAME SHORT of what `sceneArgs` produces for the
+  // same scene — 149 against 150 — and a segment a frame short of its neighbours
+  // is exactly the drift the contract above exists to prevent. The output `-t` is
+  // what cuts the segment, which is how `sceneArgs` does it too.
+  const steps: string[] = [`color=c=black:s=${W}x${H}:r=${fps}[bg0]`];
+  let label = "bg0";
+  planes.forEach((p, i) => {
+    const out = `bg${i + 1}`;
+    if (p.depth === "lens") {
+      // The lens does not move and is already frame-sized.
+      steps.push(`[${label}][${i}:v]overlay=x=0:y=0[${out}]`);
+    } else {
+      const travel = travelOf(p.rate);
+      // `t/seconds` ramps 0→1 across the scene exactly once. `(W-w)/2` is the
+      // centred rest position, computed by ffmpeg from the real plane size so a
+      // plane rasterised a pixel off cannot shift the whole shot.
+      const ramp = `(min(1\,max(0\,t/${r2(seconds)})))`;
+      let x = `(W-w)/2`;
+      let y = `(H-h)/2`;
+      if (drift === "left") x = `(W-w)/2+${travel}/2-${travel}*${ramp}`;
+      if (drift === "right") x = `(W-w)/2-${travel}/2+${travel}*${ramp}`;
+      // A dolly moves the near plane vertically as well, which is what separates
+      // "moving into the scene" from "sliding across it".
+      if (drift === "in") { x = `(W-w)/2+${travel}/2-${travel}*${ramp}`; y = `(H-h)/2+${Math.round(travel * 0.35)}/2-${Math.round(travel * 0.35)}*${ramp}`; }
+      if (drift === "out") { x = `(W-w)/2-${travel}/2+${travel}*${ramp}`; y = `(H-h)/2-${Math.round(travel * 0.35)}/2+${Math.round(travel * 0.35)}*${ramp}`; }
+      steps.push(`[${label}][${i}:v]overlay=x='${x}':y='${y}'[${out}]`);
+    }
+    label = out;
+  });
+  steps.push(`[${label}]fps=${fps},setsar=1,format=yuv420p[v]`);
+
+  const args: string[] = ["-y", "-hide_banner", "-loglevel", "error", "-nostdin", ...inputs];
+  if (c.audioPath) args.push("-i", c.audioPath);
+  else args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
+
+  args.push(
+    "-filter_complex", steps.join(";"),
+    "-map", "[v]", "-map", `${audioIndex}:a`,
+    "-af", "apad",
+    "-t", String(r2(seconds)),
+    ...VIDEO_ENCODE, "-r", String(fps),
+    ...AUDIO_ENCODE,
+    "-movflags", "+faststart",
+    c.outputPath,
+  );
+
+  return {
+    args,
+    label: `parallax ${world.length} planes · ${r2(seconds)}s`,
+    frames,
+  };
+}
+
 export type MusicBed = {
   path: string;
   /** 0–1. 0.18 is a bed you can talk over; 0.5 competes with the narration. */

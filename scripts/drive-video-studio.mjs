@@ -12,6 +12,7 @@
 
 import { mkdtemp, rm, readdir, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
@@ -2148,17 +2149,19 @@ async function main() {
           (r.error || "accepted").slice(0, 70));
       }
 
-      // ⚠️ AND THE MEASUREMENT THAT PROVES WHY `cinematic` IS NOT ENOUGH, which
-      // also shows the setting buys nothing at all today: tier 5's only method
-      // has no implementation anywhere in src/.
+      // ⚠️ THE §226 MEASUREMENT, NOW INVERTED BY §227. These two checks recorded
+      // the defect — tier 5 had a tier, a price and a name and no implementation,
+      // so `cinematic` delivered a byte-identical file to `standard`. They are
+      // kept, pointing the other way, because the thing worth holding is that the
+      // setting BUYS something.
       const all = execM2();
-      ok(!all.includes("LOCAL_GENERATIVE"),
-        "the tier-5 method is not executable — it has a tier, a price and a name, and no implementation");
+      ok(all.includes("LOCAL_GENERATIVE"),
+        "the tier-5 method is executable — and needs no key, because it is our own CPU");
       const atCinematic = all.filter((m) => TIER[m] <= 5).sort().join(",");
       const atStandard = all.filter((m) => TIER[m] <= 4).sort().join(",");
-      ok(atCinematic === atStandard,
-        "so `cinematic` quality currently delivers EXACTLY what `standard` delivers",
-        `both: ${atStandard}`);
+      ok(atCinematic !== atStandard,
+        "so `cinematic` quality now delivers something `standard` does not",
+        `cinematic adds: ${all.filter((m) => TIER[m] === 5).join(", ")}`);
 
       // 4. EACH MODE PRODUCES A REAL VIDEO, measured with ffprobe rather than
       //    trusted from the director's own report.
@@ -2204,6 +2207,182 @@ async function main() {
       delete process.env.GEMINI_API_KEY;
     }
     for (const m of P5) ok(!modeBuildable(m), `${m} stops being offered when the provider goes away`);
+  }
+
+  // =========================================================================
+  // §227 — TIER 5. The setting that bought nothing now buys depth.
+  //
+  // CAMERA_MOTION transforms ONE FLAT RASTER, and no transform of a single image
+  // can change the ratio of displacement between two features in it. That ratio
+  // IS depth. Tier 5 composites several rasters at different rates, which is the
+  // one thing tier 4 cannot express however its expression is written — so the
+  // checks below measure that ratio rather than asserting the feature exists.
+  // =========================================================================
+  {
+    console.log("\n--- §227 parallax: the depth a flat transform cannot have");
+    const sharp5 = (await import("sharp")).default;
+    const { scenePlanes, renderScenePlanes, PLANE_PAD } = await import("@/backend/video-scene-image");
+    const { parallaxArgs, sceneArgs: sa5 } = await import("@/backend/video-compose");
+    const { renderSceneFrame } = await import("@/backend/video-scene-image");
+    const { isPremiumMethod } = await import("@/shared/video-timeline");
+    const { renderTo: rt5 } = await import("@/backend/video-render-local");
+    const { PAID_TIER_FLOOR, isPaidMethod, methodCostAcu } = await import("@/shared/animation-router");
+    const pal5 = { primary: "#1e293b", secondary: "#38bdf8", accent: "#f59e0b", mood: "dark" };
+    const d5 = await mkdtemp(join(tmpdir(), "mw-par-"));
+    try {
+      // 1. THE PLANES COME OUT OF THE ARTWORK WE ALREADY DREW.
+      const pl = scenePlanes({ width: 640, height: 360, seed: 7, composition: "layered", palette: pal5 });
+      ok(pl.length >= 3, "a composed scene splits into depth planes", pl.map((x) => x.depth).join(" "));
+      ok(pl[pl.length - 1].depth === "lens" && pl[pl.length - 1].rate === 0,
+        "and the vignette is the LENS — composited last and never moved, because it is not in the world");
+      const rates = pl.filter((x) => x.depth !== "lens").map((x) => x.rate);
+      ok(new Set(rates).size === rates.length && Math.max(...rates) / Math.min(...rates) >= 5,
+        "and the world planes travel at genuinely different rates", rates.join(" / "));
+      // An empty plane is dropped rather than composited as a transparent no-op.
+      const wide = scenePlanes({ width: 640, height: 360, seed: 7, composition: "wide", palette: pal5 });
+      ok(!wide.some((x) => x.depth === "mid"),
+        "a composition with no shapes drops its empty mid plane instead of paying a filter stage for nothing");
+
+      // 2. ONE PLANE IS NOT PARALLAX, and saying so is the whole point.
+      let refused = "";
+      try {
+        parallaxArgs({ planes: [{ path: "/tmp/a.png", depth: "near", rate: 1 }], seconds: 3, width: 640, height: 360, fps: 30, outputPath: `${d5}/x.mp4` });
+      } catch (e) { refused = e.message; }
+      ok(/two depth planes|a pan/i.test(refused),
+        "one plane is refused as a pan rather than rendered and called tier 5", refused.slice(0, 70));
+
+      // 3. THE SEGMENT CONTRACT. A segment that normalised differently would drop
+      //    every production using one onto the slow concat path, silently.
+      const planes5 = await renderScenePlanes({ width: 640, height: 360, seed: 7, composition: "layered", palette: pal5 });
+      const paths5 = [];
+      for (const q of planes5) {
+        const f = join(d5, `p_${q.depth}.png`);
+        await writeFile(f, q.png);
+        paths5.push({ path: f, depth: q.depth, rate: q.rate });
+      }
+      const flat = await renderSceneFrame({ width: 640, height: 360, seed: 7, composition: "layered", palette: pal5 });
+      const flatPath = join(d5, "flat.png");
+      await writeFile(flatPath, flat.png);
+
+      const built5 = parallaxArgs({ planes: paths5, seconds: 4, width: 640, height: 360, fps: 30, drift: "left", outputPath: join(d5, "par.mp4") });
+      const t4 = sa5({ imagePath: flatPath, seconds: 4, width: 640, height: 360, fps: 30, move: "pan_left", outputPath: join(d5, "flat.mp4") });
+      ok(built5.frames === t4.frames, "a parallax segment plans the same frame count as a flat one", `${built5.frames} vs ${t4.frames}`);
+      const rp = await rt5(built5.args, join(d5, "par.mp4"));
+      const rf = await rt5(t4.args, join(d5, "flat.mp4"));
+      ok(rp.ok && rf.ok, "both render", rp.ok && rf.ok ? "" : "one failed");
+      const info = async (f) => {
+        const { stdout } = await promisify(execFile)("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=codec_type,nb_frames,sample_rate,width,height", "-of", "json", f]);
+        const j = JSON.parse(stdout);
+        const v = j.streams.find((x) => x.codec_type === "video"), a = j.streams.find((x) => x.codec_type === "audio");
+        return { frames: Number(v.nb_frames), w: v.width, h: v.height, dur: Number(j.format.duration), rate: a ? a.sample_rate : null };
+      };
+      const ip = await info(join(d5, "par.mp4")), iff = await info(join(d5, "flat.mp4"));
+      // THE ONE-FRAME DEFECT THIS CAUGHT: bounding the filtergraph with `d=` and
+      // `shortest=1` produced 149 frames against the flat render's 150, which is
+      // exactly the drift the contract exists to prevent.
+      ok(ip.frames === iff.frames, "and the FILE holds the same number of frames as a flat segment", `${ip.frames} vs ${iff.frames}`);
+      ok(ip.w === iff.w && ip.h === iff.h, "at the same size", `${ip.w}x${ip.h}`);
+      ok(ip.rate === iff.rate && ip.rate === "48000",
+        "and a silent parallax scene still carries the 48k stereo stream a concat needs", String(ip.rate));
+
+      // 4. ⚠️ THE MEASUREMENT. Marker planes through the REAL builder, so what is
+      //    measured is the geometry that ships, not a reconstruction of it.
+      const OW = Math.round(640 * (1 + PLANE_PAD)), OH = Math.round(360 * (1 + PLANE_PAD));
+      const marker = (c, y) => `<svg xmlns="http://www.w3.org/2000/svg" width="${OW}" height="${OH}"><rect x="${Math.round(OW * 0.4)}" y="${y}" width="16" height="16" fill="${c}"/></svg>`;
+      const spec = [["far", "#ff0000", 90, 0.12], ["mid", "#00ff00", 180, 0.42], ["near", "#0000ff", 270, 1]];
+      const mp = [];
+      for (const [depth, c, y, rate] of spec) {
+        const f = join(d5, `mk_${depth}.png`);
+        await sharp5(Buffer.from(marker(c, y))).png().toFile(f);
+        mp.push({ path: f, depth, rate });
+      }
+      const geo = parallaxArgs({ planes: mp, seconds: 4, width: 640, height: 360, fps: 30, intensity: 0.14, drift: "left", outputPath: join(d5, "geo.mp4") });
+      const rg = await rt5(geo.args, join(d5, "geo.mp4"));
+      ok(rg.ok, "the marker render runs");
+      const grab = async (n, out) => {
+        await promisify(execFile)("ffmpeg", ["-y", "-v", "error", "-i", join(d5, "geo.mp4"), "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", out]);
+      };
+      await grab(0, join(d5, "g0.png"));
+      await grab(119, join(d5, "g1.png"));
+      const centre = async (f, k) => {
+        const { data, info: im } = await sharp5(f).raw().toBuffer({ resolveWithObject: true });
+        let sx = 0, n = 0;
+        for (let i = 0; i < data.length; i += im.channels) {
+          const R = data[i], G = data[i + 1], B = data[i + 2];
+          const hit = k === "r" ? (R > 110 && G < 100 && B < 100) : k === "g" ? (G > 110 && R < 100 && B < 100) : (B > 110 && R < 100 && G < 100);
+          if (hit) { sx += (i / im.channels) % im.width; n++; }
+        }
+        return n ? sx / n : null;
+      };
+      const moved = {};
+      for (const [depth] of spec) {
+        const k = depth === "far" ? "r" : depth === "mid" ? "g" : "b";
+        const a = await centre(join(d5, "g0.png"), k), z = await centre(join(d5, "g1.png"), k);
+        moved[depth] = a === null || z === null ? null : Math.abs(z - a);
+      }
+      ok(moved.far !== null && moved.mid !== null && moved.near !== null, "every plane is visible in the render");
+      ok(moved.near > moved.mid && moved.mid > moved.far,
+        "the near plane travels further than the mid, and the mid further than the far",
+        `far ${moved.far} < mid ${moved.mid} < near ${moved.near} px`);
+      // THE PROPERTY A FLAT TRANSFORM CANNOT HAVE. A zoom, a pan or a crop of one
+      // raster keeps the ratio between any two features fixed; this does not.
+      ok(moved.near / Math.max(1, moved.far) >= 5,
+        "and the near/far ratio is the depth cue a transform of ONE image cannot produce",
+        `${(moved.near / Math.max(1, moved.far)).toFixed(2)}x`);
+
+      // 5. NOBODY INVOICES US FOR OUR OWN CPU.
+      ok(PAID_TIER_FLOOR === 6 && !isPaidMethod("LOCAL_GENERATIVE"),
+        "tier 5 is not a paid tier — self-hosted is in its name", `floor ${PAID_TIER_FLOOR}`);
+      const ctx5 = { seconds: 10, available: [], premiumAuthorised: false, remainingBudgetAcu: 0, quality: "cinematic" };
+      ok(methodCostAcu("LOCAL_GENERATIVE", ctx5) === 0,
+        "so an unpriced tier-5 scene costs nothing, rather than falling through to the unknown-paid rate",
+        `${methodCostAcu("LOCAL_GENERATIVE", ctx5)} ACU, against ${methodCostAcu("PREMIUM_GENERATIVE", ctx5)} for the paid tier`);
+      ok(!isPremiumMethod("LOCAL_GENERATIVE"),
+        "and it never needs premium authorisation, because no third party is involved");
+    } finally {
+      await rm(d5, { recursive: true, force: true });
+    }
+
+    // 6. THE WHOLE PRODUCTION, at both settings, which is the §226 defect's
+    //    actual remedy: the same scene must come out DIFFERENT and cost the same.
+    const runQ = async (quality) => {
+      __resetVideoProjects();
+      const made = await createProject({
+        brandId: BRAND, orgId: ORG, title: `tier5 ${quality}`, mode: "marketing_video", brief: "A coffee roastery",
+        aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 5, qualityMode: quality,
+      });
+      await putScenes(made.project.id, BRAND, [{
+        order: 0, objective: "The roastery", description: "", narration: "", visualPrompt: "a roastery",
+        cameraMove: "pan_left", motion: "none", characters: 0, speaks: false, graphics: false,
+        physicalInteraction: false, targetSeconds: 5, transition: "cut", estimatedAcu: 0, assetIds: [],
+      }]);
+      await authorise(made.project.id, BRAND, 9000);
+      await patchProject(made.project.id, BRAND, { state: "PLANNING" });
+      await patchProject(made.project.id, BRAND, { state: "QUEUED" });
+      const w = await mkdtemp(join(tmpdir(), "mw-q-"));
+      try {
+        const out = await produce({ brandId: BRAND, projectId: made.project.id, workDir: w });
+        const after = await getProject(made.project.id, BRAND);
+        const planes = (await readdir(w)).filter((f) => f.startsWith("plane_")).length;
+        const buf = readFileSync(out.outputPath);
+        return { status: out.status, acu: after.budget.actualAcu, planes, bytes: buf.length,
+          sha: createHash("sha256").update(buf).digest("hex") };
+      } finally {
+        await rm(w, { recursive: true, force: true });
+      }
+    };
+    const std = await runQ("standard");
+    const cin = await runQ("cinematic");
+    ok(std.status === "completed" && cin.status === "completed", "both qualities finish");
+    ok(std.planes === 0, "a standard production cuts no planes — tier 4 is one flat raster");
+    ok(cin.planes >= 3, "a cinematic production really cuts the scene into planes", `${cin.planes} written`);
+    // THE DEFECT §226 RECORDED, STATED AS ITS REMEDY: these were byte-identical.
+    ok(std.sha !== cin.sha,
+      "and the two files are DIFFERENT — which is what `cinematic` failed to be for the whole of Phases 1–5",
+      `${std.sha.slice(0, 12)} vs ${cin.sha.slice(0, 12)}`);
+    ok(cin.acu === std.acu,
+      "at exactly the same price, because the depth costs our CPU and nobody else's",
+      `${cin.acu} vs ${std.acu} ACU`);
   }
 
   await rm(dir, { recursive: true, force: true });

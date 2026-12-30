@@ -52,7 +52,7 @@ import { estimateProduction, reserve, settle, release, refundSpend, fitsAuthoris
 import { routeProduction, type SceneRequirement, type SceneAssets } from "@/shared/animation-router";
 import { type AnimationMethod, isPremiumMethod } from "@/shared/video-timeline";
 import {
-  sceneArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
+  sceneArgs, parallaxArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
   transitionPlan, hasRealTransition, assembledSeconds,
   cuesForScenes, srtForCues,
   sceneSecondsFromAudio, estimateSceneSeconds, isCameraMove, type CameraMove, type ProbeResult,
@@ -75,7 +75,7 @@ import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
 import { paletteFromIdentity, paletteNote, type VideoPalette, type PaletteChoice } from "@/shared/video-palette";
 import type { IdentitySource } from "@/shared/brand-identity";
 import { getIdentity } from "@/backend/brand-identity";
-import { renderSceneFrame } from "@/backend/video-scene-image";
+import { renderSceneFrame, renderScenePlanes } from "@/backend/video-scene-image";
 import { framesFor, type Timeline } from "@/shared/video-timeline";
 
 /** How many scenes one invocation will attempt before handing off. */
@@ -92,7 +92,11 @@ export const SCENES_PER_PASS = Number(process.env.VIDEO_SCENES_PER_PASS || 8);
  * worker can run routes a production to a promise that breaks AFTER the money
  * moved, which is worse than refusing it at the door.
  */
-export const EXECUTABLE_METHODS: AnimationMethod[] = ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION"];
+// §227: FOUR. LOCAL_GENERATIVE joined the list the day it got an implementation —
+// and unlike the two methods added after it, it needs NO provider and NO key,
+// because it is our own ffmpeg compositing artwork we drew ourselves. That is what
+// makes it the only tier above 4 that every customer has.
+export const EXECUTABLE_METHODS: AnimationMethod[] = ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION", "LOCAL_GENERATIVE"];
 
 /**
  * What this build can execute RIGHT NOW, which is not a constant.
@@ -1027,10 +1031,15 @@ async function renderOneScene(
   //    gives the same frame and the customer's approved cut does not shift.
   const seed = Array.from(scene.id).reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
   let pngPath: string;
+  // §227: whether this frame is OUR OWN artwork, which is what decides whether the
+  // scene can be cut into depth planes at all. A supplied photograph has no
+  // authored stack and we are not going to guess one from its pixels.
+  let frameSource: "procedural" | "supplied" = "procedural";
   try {
     const supplied = scene.assetIds.find((a) => a.startsWith("/")) || undefined;
     const bg = supplied ? await readFile(supplied).catch(() => undefined) : undefined;
     const fr = await renderSceneFrame({ width: frame.width, height: frame.height, palette, seed, backgroundFrom: bg });
+    frameSource = fr.source;
     pngPath = join(dir, `frame_${scene.id}.png`);
     await writeFile(pngPath, fr.png);
   } catch (e) {
@@ -1122,6 +1131,47 @@ async function renderOneScene(
   }
 
   const outPath = join(dir, `seg_${String(scene.order).padStart(4, "0")}_${scene.id}.mp4`);
+
+  // ---------------------------------------------------------------- TIER 5
+  // PARALLAX, and the one condition it cannot do without. The planes are cut from
+  // the artwork THIS PLATFORM COMPOSED, so a supplied photograph routes straight
+  // past: we know the depth of what we drew and we would only be guessing at the
+  // depth of a photograph. A generative model guesses; we decline instead, which
+  // is the difference between tier 5 and a worse tier 6.
+  //
+  // It needs no provider and no key — it is our own CPU — which is what finally
+  // makes `cinematic` quality mean something.
+  if (!videoPath && routed === "LOCAL_GENERATIVE" && frameSource === "procedural" && seconds >= 1) {
+    try {
+      const planes = await renderScenePlanes({ width: frame.width, height: frame.height, palette, seed });
+      const paths: { path: string; depth: "far" | "mid" | "near" | "lens"; rate: number }[] = [];
+      for (const pl of planes) {
+        const f = join(dir, `plane_${scene.id}_${pl.depth}.png`);
+        await writeFile(f, pl.png);
+        paths.push({ path: f, depth: pl.depth, rate: pl.rate });
+      }
+      // The drift follows the scene's own camera move, so a storyboard that said
+      // "pan left" still pans left — it simply gains depth while doing it.
+      const drift = move === "pan_right" ? "right"
+        : move === "dolly_in" || move === "zoom_in" ? "in"
+        : move === "dolly_out" || move === "zoom_out" ? "out"
+        : "left";
+      const built = parallaxArgs({
+        planes: paths, audioPath, seconds, width: frame.width, height: frame.height, fps,
+        drift, outputPath: outPath,
+      });
+      const pr = await renderTo(built.args, outPath);
+      if (pr.ok && Math.abs(pr.probe.durationSec - seconds) <= 0.5) {
+        return { ok: true, path: outPath, seconds, acu: costAcu };
+      }
+      // A parallax render that came out wrong falls through to the flat one
+      // rather than failing the scene: the customer gets their video.
+    } catch {
+      // Same: the still render below is the fallback, exactly as it is for a
+      // premium clip that could not be fetched.
+    }
+  }
+
   const { args } = sceneArgs({
     imagePath: pngPath,
     // The clip when there is one, and the still is still there as the fallback
