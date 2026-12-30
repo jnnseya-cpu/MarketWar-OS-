@@ -32,9 +32,18 @@ FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:9199 \
 NODE_ENV=test node --import tsx --test tests/security-rules.test.mjs
 ```
 
-The emulator needs Java. `firebase.json` in this repo is not required — the test
-supplies the rules itself, so the files under test are exactly the files that
-get deployed.
+The emulator needs Java. The test supplies the rules itself, so the files under
+test are exactly the files that get deployed — but **run it from the repository
+root**: the Storage emulator refuses to start at all without a `storage.rules`
+entry in `firebase.json` (`Cannot start the Storage emulator without rules file
+specified`), and this repo's `firebase.json` is where that entry lives. Firestore
+alone will start from anywhere; Storage will not. Verified 12-30 by running the
+command above verbatim: **8 of 8 pass, 0 skipped.**
+
+`storage.rules` had never actually been executed until then — the suite reported
+7 pass / 1 skip for as long as it existed, because the Storage emulator was
+simply never started alongside Firestore. It is executed now, and the skip is
+gone.
 
 **With no emulator running the tests SKIP, loudly, naming what is missing.**
 They never quietly pass. A security suite that reports green because it never
