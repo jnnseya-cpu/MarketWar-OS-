@@ -87,6 +87,7 @@ function run(bin: string, args: string[], timeoutMs = RENDER_TIMEOUT_MS): Promis
 }
 
 // --------------------------------------------------------------- capability
+let filterCache: { ok: boolean; missing: string[]; checked: number; why: string } | null = null;
 let cached: { ffmpeg: boolean; ffprobe: boolean; version: string } | null = null;
 
 /**
@@ -96,6 +97,75 @@ let cached: { ffmpeg: boolean; ffprobe: boolean; version: string } | null = null
  * because a capability probe that runs per scene is 40 extra spawns on a
  * 40-scene production.
  */
+/**
+ * Every FFmpeg filter this studio actually emits.
+ *
+ * WHY THIS LIST EXISTS. `infra/render-node/Dockerfile` asserts that "Debian's
+ * build has libx264, libvpx and the filter set the studio's camera moves need"
+ * — and nothing checked it. The container that renders is built on
+ * `node:22-bookworm-slim` and gets Debian's FFmpeg 5.1.x, while this repository
+ * is developed against whatever the development box has (6.1.1 on Ubuntu here).
+ * A filter present in one and absent in the other is a production that renders
+ * four scenes, charges for them, and dies at a filtergraph — the §211 shape
+ * exactly: works everywhere except where it ships.
+ *
+ * A MINIMAL BUILD IS THE REAL RISK, more than the version. `subtitles` needs
+ * libass, and an FFmpeg compiled without it still reports a version happily and
+ * fails the moment captions are burnt in.
+ *
+ * Kept honest by a test that scans the modules which build filtergraphs and
+ * fails if any filter they emit is missing from this list.
+ */
+export const REQUIRED_FILTERS = [
+  // geometry and normalisation, on every single segment
+  "scale", "pad", "setsar", "fps", "format",
+  // the camera move
+  "zoompan", "crop",
+  // joining: a hard cut, and the transitions of §214
+  "concat", "xfade", "null",
+  // audio: normalisation, the music bed, ducking, the limiter
+  "aformat", "aloop", "volume", "asplit", "sidechaincompress", "amix", "alimiter",
+  "acrossfade", "anull",
+  // burnt-in captions (libass) and the quality gate's black-frame detector
+  "subtitles", "blackdetect",
+] as const;
+
+/**
+ * Which of the filters we need this FFmpeg actually has.
+ *
+ * Cached with the version probe: `ffmpeg -filters` is a process spawn, and a
+ * capability probe that runs per scene is 40 extra spawns on a 40-scene
+ * production.
+ */
+export async function probeFilters(): Promise<{ ok: boolean; missing: string[]; checked: number; why: string }> {
+  if (!filterCache) {
+    const r = await run(FFMPEG, ["-hide_banner", "-filters"], 20_000);
+    if (!r.ok) {
+      filterCache = { ok: false, missing: [], checked: 0, why: "FFmpeg would not list its filters, so nothing can be said about them." };
+    } else {
+      // Each line is " TSC name  in->out  description"; the name is the second
+      // field. Matching the whole line would find a filter's name inside another
+      // filter's DESCRIPTION, which reads as present when it is not.
+      const have = new Set<string>();
+      for (const line of r.stdout.split("\n")) {
+        const m = /^\s*[A-Z.]{1,4}\s+(\S+)\s/.exec(line);
+        if (m) have.add(m[1]);
+      }
+      const missing = REQUIRED_FILTERS.filter((f) => !have.has(f));
+      filterCache = {
+        ok: missing.length === 0,
+        missing,
+        checked: REQUIRED_FILTERS.length,
+        why: missing.length === 0
+          ? `All ${REQUIRED_FILTERS.length} filters the studio uses are present.`
+          : `This FFmpeg is missing ${missing.length} filter(s) the studio needs: ${missing.join(", ")}. ` +
+            `A build without libass has no "subtitles" and cannot burn in captions; one without the filter set cannot do camera moves or transitions.`,
+      };
+    }
+  }
+  return filterCache;
+}
+
 export async function renderCapability(): Promise<{
   canRender: boolean;
   ffmpeg: boolean;

@@ -16755,3 +16755,150 @@ asserted, because the additive law means nothing already delivered may change.
 | `npm run drive:render-node` | 69 proven, 0 broken |
 | `tests/video-studio.test.mjs` | **103 pass, 0 fail** (90 → 103) |
 | Full `npm test` | **2,709 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+---
+
+## §215 — Closing the two "still unverified" claims, as far as this machine honestly allows
+
+The owner's instruction was to build, fix and test the two things every recent
+report ended by admitting: the render node had never been built, and no real
+Google bucket or its IAM had been tested. Neither can be fully closed from a
+container with no credentials — so each was taken as far as it goes, and what
+remains is now stated by a command rather than by me.
+
+### 1. The container — podman installs, the base image pulls, apt does not
+
+`docker` is present with **no daemon**. `podman` and `buildah` install from
+Ubuntu's own archive and build rootless, so a real build became possible, and
+`podman build` **pulled `node:22-bookworm-slim` and ran every layer up to**
+`apt-get install ffmpeg ca-certificates fonts-dejavu-core`, which failed on
+`Could not resolve 'deb.debian.org'`.
+
+A personal environment (`marketwar-os-render`) was created with those two hosts
+allowed. **It did not help, and the reason is worth recording:** the allowlist
+works through the session's HTTPS proxy — `curl -sI https://deb.debian.org/...`
+answers `200 Connection Established` — while **DNS for those names still does not
+resolve**, on the host or inside a container namespace. apt needs to resolve a
+name before any proxy sees it. Not retried further (rule 5: same error, same
+approach, stop).
+
+### ✅ What was built instead: `drive:image`, in two honest tiers
+
+| Tier | What it proves | Here |
+|---|---|---|
+| **1 — the image's contents** | Assembles EXACTLY the Dockerfile's `COPY` set (read from the Dockerfile, not assumed) into a clean tree, runs the image's own `npm ci --omit=dev`, and loads the whole worker graph out of it | **7 proven, 0 broken** |
+| **2 — the real image** | `podman build` the actual Dockerfile, then `ffmpeg -version`, `ffprobe -version`, the `CMD`, and the director loading *inside* the image | **SKIPPED, loudly, with the exact reason** |
+
+A `src/` file the image does not copy, or a package in `devDependencies`, now
+fails at tier 1 instead of at 3am in Cloud Run. **Mutation-proven:** deleting
+`COPY src/shared` from the Dockerfile takes it from 7/0 to 5 proven, 2 broken.
+
+The skip prints in capitals and `--strict` makes it an exit code, because a skip
+that reads like a pass is how §211 shipped.
+
+### 2. The bucket — `preflight:storage`, and the diagnostic is itself tested
+
+A real bucket cannot be reached from here. What can be built is the command the
+owner runs **once, with their own credentials**, that turns "unverified" into a
+verdict — and names the remedy rather than leaving them to guess.
+
+It checks: configuration; that the bucket exists and this account can see it;
+**the four IAM permissions this codebase actually uses, each tied to the call
+that needs it**; uniform bucket-level access; then a real round trip — upload
+through the production `uploadPublicMedia` (not a copy of it), read back, fetch
+the **public token URL**, and delete. No credential is ever printed and tokens
+are redacted.
+
+Its reason for existing is that `uploadPublicMedia` ends in
+`catch { return null }` so a storage outage never breaks generation. That is
+right for a customer and useless for an operator: a missing IAM permission and
+an empty bucket name look identical from outside. This is where the swallowed
+error is spoken aloud.
+
+### ✅ And the diagnostic is tested — §12 of `drive-render-node`
+
+**An untested diagnostic is worse than none, because it ends the
+investigation.** The stand-in GCS was extracted to `scripts/lib/stand-in-gcs.mjs`
+(it had been inline in §8; a second caller needed it) and extended to answer
+`exists`, `testIamPermissions`, `getMetadata`, download, delete and list.
+
+The check that matters: **can the preflight tell a granted permission from a
+denied one?** Against a bucket granting only `objects.get` and `objects.list` it
+must name `storage.objects.create` and `storage.objects.delete` as missing, name
+`roles/storage.objectAdmin` as the remedy, say why `objectViewer` is not enough,
+and exit non-zero. It does. **23 checks.**
+
+### ❌ And testing it caught my own tool misreporting itself
+
+Three checks failed on the first run: *2 uploads, 1 object left behind*. Step 6
+calls `probeStorage()`, the platform's liveness probe, which writes
+`health/storage-probe.txt` and does not remove it — while the preflight's header
+said it "writes ONE small object under `preflight/` and removes it again."
+**A diagnostic misreporting its own side effects is precisely the fault it exists
+to catch.** The header now declares both objects and the test asserts it does.
+
+### 3. The find this turned up: can THIS ffmpeg do the work?
+
+Trying to build the image surfaced something more valuable than the build. The
+image gets **Debian bookworm's FFmpeg 5.1.x**; this repository is developed
+against whatever the box has — **6.1.1 on Ubuntu here**. And
+`infra/render-node/Dockerfile` has always asserted that "Debian's build has
+libx264, libvpx and the filter set the studio's camera moves need", **with
+nothing checking it**. A filter present in one and absent in the other renders
+four scenes, charges for them, and dies at a filtergraph: the §211 shape again —
+working everywhere except where it ships. A minimal build is the likelier fault
+than the version, because `subtitles` needs **libass** and an FFmpeg without it
+reports its version perfectly well.
+
+### ✅ `REQUIRED_FILTERS` and `probeFilters()`
+
+21 filters, each tied to what it does, checked by parsing `ffmpeg -filters` — on
+the **flags column and the name field**, never the whole line, because a filter's
+name inside another filter's *description* reads as present when it is not.
+
+- **The worker refuses BEFORE its first claim.** A worker that discovers this on
+  job three has already taken money for jobs one and two.
+- **The health report distinguishes "no ffmpeg" from "all filters present"** —
+  published as `filtersChecked`/`filtersOk`/`filtersMissing`, numbers not a
+  boolean, so `0 of 0` can never read as "all good". An ffmpeg that is present
+  and cannot do the job is a **blocker**, the one state that would otherwise read
+  as healthy right up to a charged, failed render.
+- **A test keeps the list honest**: every declared filter must really be emitted
+  by a filtergraph builder.
+
+**Mutation-proven:** declaring `definitely_not_a_filter` makes `probeFilters`
+report it missing and the worker refuse to start, quoting it. A worker that
+stubs the probe fails its test — the *second* version of that test, because the
+first matched the string `probeFilters` and a local stub satisfied it.
+
+### ❌ And `check:orphans` caught me
+
+`drive-image.mjs` embedded five literal import paths meant for a child process's
+working directory; from `scripts/` they resolve to nothing, and the gate failed
+with **BROKEN IMPORTS**. I first read the output's tail, saw the orphan list, and
+concluded the orphans were the problem — **an orphan only reports; a broken
+import fails**, and the message saying so was the line I had cut off. The paths
+are now built at runtime from a base string, which is what they genuinely are:
+the gate's own text names that case.
+
+### What is STILL not proven, precisely
+
+- **The image has never been built.** Tier 2 skips. The file set, the
+  entrypoint and the dependency split are proven; Debian's ffmpeg layer is not.
+- **No real bucket, and no real IAM.** The preflight is tested against a
+  stand-in and has never spoken to Google.
+- **`gcloud` has no credentialed account and there is no docker daemon**, so the
+  deploy remains the owner's one command with the owner's own credentials.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:render-node` | **93 proven, 0 broken** — 12 sections |
+| `npm run drive:video-studio` | ALL CHECKS PASSED |
+| `npm run drive:image` | **7 proven, 0 broken, 1 group NOT PROVEN** (declared) |
+| `tests/video-studio.test.mjs` | **109 pass, 0 fail** (103 → 109) |
+| Full `npm test` | **2,715 tests, 12 fail — IDENTICAL to the DNS baseline** |
