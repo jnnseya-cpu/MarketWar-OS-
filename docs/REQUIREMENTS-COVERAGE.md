@@ -18423,3 +18423,141 @@ no GPU here and no model weights, and "self-hosted image-to-video" is satisfied 
 compositing authored depth planes rather than by inventing pixels. What it buys is
 the depth cue, cheaply, deterministically and with no provider. A scene that needs
 photoreal footage of a real place still needs tier 6, and still says so.
+
+---
+
+## §228 — The rules are the only thing in front of a direct client, and nothing held them to reality
+
+### Why this matters more than it looks
+
+The browser necessarily holds the project's **public** Firebase config — `apiKey`
+and `projectId` are in the client bundle because client auth cannot work without
+them. So any signed-in customer can open a console, instantiate the client SDK
+against our project, and address Firestore **directly**, with every API route and
+every server-side ownership check out of the path. For that request,
+`firestore.rules` is not defence in depth. It is the defence.
+
+### ✅ What inspection found
+
+`firebaseDb` and `firebaseStorage` are exported from `frontend/firebase-client.ts`
+and **imported by nothing** — every consumer takes only `firebaseAuth`. All data
+goes through Admin-SDK API routes, which bypass rules entirely. So the rules have
+never been exercised by the product's own traffic, and the only traffic they will
+ever see is the traffic they exist to refuse.
+
+Measured, not read:
+
+| | |
+|---|---|
+| Collections the code actually uses | **101** |
+| With a stanza of their own | 28 |
+| **Protected by the catch-all deny alone** | **73** |
+| Granting stanzas | 12 |
+| Granting stanzas naming a collection no code uses | **11 of 12** |
+| Custom claims the rules read | 4 (`tenantId`, `organisationId`, `role`, `agencyId`) |
+| Code that issues any of them | **none — `setCustomUserClaims` appears nowhere in `src/`** |
+
+So every claim-gated rule currently denies **everyone**. That is the safe
+direction, and it means those rules have never once been exercised by a real
+request — and the first line of code that mints a claim turns all of them on at
+the same moment.
+
+### ❗ Two instrument defects on the way, both this repo's own recurring class
+
+1. **A grep said `brands` had no granting rule.** It read three lines after the
+   `match`, joined them, and looked for `if false` — which it found in the
+   stanza's **write** rule. The read grant above it was never examined. A check
+   that passes for a reason unrelated to what it tests.
+2. **The rules parser found 0 grants and no catch-all.** `match /([^{]*?)\s*\{`
+   stops at the first `{`, so `match /brands/{brandId} {` parsed as the path
+   `/brands/` with `brandId}` as its body — and that stray `}` closed the stanza
+   before a single `allow` was read. Fixed by stepping over `{wildcard}` groups.
+3. **The collection extractor saw 36 of 101.** It read only
+   `.collection("literal")`, and most stores do `const COLLECTION = "brands"`.
+   Fixed by resolving the **identifier** — collect every string-valued const,
+   then look up the ones actually passed to `collection()` — rather than guessing
+   from the constant's name.
+
+Each of these made the gate report something untrue in the direction of looking
+finished. None was visible by reading the script.
+
+### ✅ `check:rules` — the fourteenth structural gate
+
+Three invariants a reader cannot check by eye:
+
+1. **The catch-all exists and is total.** 73 collections depend on it; weaken it
+   and they all open at once while every explicit stanza still reads correctly.
+2. **Every granting stanza names a collection the code uses, or is DECLARED
+   reserved with a reason.** This is §194's defect shape exactly: that audit
+   found a read grant on `businesses` whose comment promised an agency check the
+   rule did not perform — one claim, any agency, every business document on the
+   platform — latent only because nothing issues the claim. The 11 reserved
+   entries are kept, not deleted (the Additive-Only Law: a rule is a delivered
+   specification), but each now carries a committed reason.
+3. **Every claim a rule reads is registered, and a never-issued claim is a
+   tripwire.** A claim declared never-issued and a call to `setCustomUserClaims`
+   cannot both be true: the day claims start being minted, every rule in
+   invariant 3 turns on together, and each needs re-reading first.
+
+Comments are stripped before parsing. A rule's comment is prose, and §194 proved
+prose can claim what the rule does not do, so the gate reads the rule and never
+the paragraph above it.
+
+### ✅ The catch-all is now EXECUTED, not inferred
+
+"The catch-all covers it" was an inference from reading the file, and this
+repository's history is a list of such inferences that turned out false in the
+engine — a size cap on a READ rule denied every tenant its own files, because
+`request.resource` is null on a read.
+
+A new test seeds a document in **all 73** collections through the Admin path the
+rules do not govern (a read of a *missing* document is refused too, and would
+pass while proving nothing), then reads and writes every one of them as a
+**signed-in** user — the real threat model, since the attacker holds a valid
+token. Result: **0 read, 0 written.** The collection list comes from the gate's
+own reader, so the test cannot drift from the gate's count.
+
+### ✅ `storage.rules` has now been executed for the first time
+
+STATE has said "**storage.rules is still static-only**" for as long as the
+Firestore side has been emulator-verified. It is not static any more: with the
+Storage emulator running alongside Firestore, the suite is **8 of 8, 0 skipped**.
+It had reported 7 pass / 1 skip for its whole life simply because nobody had ever
+started the Storage emulator next to the Firestore one.
+
+The documented command works verbatim; the one caveat, verified by trying it, is
+that it must run **from the repository root** — the Storage emulator refuses to
+start without the `storage.rules` entry in `firebase.json`, which is where that
+entry lives. Firestore alone will start from anywhere; Storage will not.
+
+### Mutations run, all five biting
+
+| Mutation | Result |
+|---|---|
+| Catch-all grants read to any signed-in user | **5 emulator tests fail, and the gate fails statically** |
+| `storage.rules` drops its tenant check | storage test fails |
+| A granting stanza for an undeclared collection | gate fails |
+| A rule reads a claim not in the registry | gate fails (and flags the orphaned entry) |
+| Something starts issuing custom claims | **the tripwire fires** |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| **14** structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 25.7s |
+| `tests/security-rules.test.mjs` with both emulators | **8 pass, 0 skipped** (was 6 pass / 1 skip) |
+| `tests/gate-wall.test.mjs` | 8 pass |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,801 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1545 items |
+
+### What this does NOT claim
+
+The rules have still never been exercised against a **real** Firebase project —
+only against Google's rules engine in the emulator, which is the same engine but
+not the same deployment. Nothing here proves the deployed project has these rules
+installed; `npm run deploy:rules` is still the owner's step. And the 73-collection
+proof covers the collections the code uses **today**: the gate is what keeps that
+true tomorrow.

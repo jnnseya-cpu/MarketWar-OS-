@@ -215,3 +215,69 @@ test("storage: a tenant's files are readable by that tenant and nobody else", as
   await rt.assertFails(getDownloadURL(ref(intruder, path)), "another tenant downloaded a file");
   await rt.assertFails(getDownloadURL(ref(anon, path)), "an unauthenticated visitor downloaded a file");
 });
+
+// ---------------------------------------------------------------------------
+// §228: EVERY COLLECTION THE CODE ACTUALLY USES, AGAINST THE REAL ENGINE.
+//
+// The tests above prove the stanzas somebody WROTE. This one proves the far
+// larger set nobody wrote a stanza for. Measured by `check:rules`: the platform
+// touches 101 collections and 28 have an explicit stanza, so 73 are protected
+// by the catch-all `match /{document=**} { allow read, write: if false; }` and
+// by nothing else whatsoever.
+//
+// That is the right design — fail closed, state the deny once — but it had
+// never been executed. "The catch-all covers it" was an inference from reading
+// the file, and this repository's own history is a list of inferences from
+// reading that turned out false in the engine (a size cap on a READ rule denied
+// every tenant its own files; `request.resource` is null on a read).
+//
+// The collection list comes from `check-rules.mjs`, the same reader the gate
+// uses, so this test cannot drift from the gate's count: a collection added to
+// the code tomorrow is covered here the moment it is covered there, without
+// anybody remembering to add it to a list in two places.
+// ---------------------------------------------------------------------------
+test("every collection without its own stanza is denied by the catch-all, in the real engine", async (t) => {
+  const why = need(); if (why) return t.skip(why);
+  const gate = await import("../scripts/check-rules.mjs");
+  const rulesText = readFileSync(new URL("../firestore.rules", import.meta.url), "utf8");
+  const stanzas = gate.parseRules(rulesText);
+  const ruled = new Set(stanzas.map((s) => gate.collectionOf(s.path)).filter(Boolean));
+  const unruled = [...gate.collectionsUsedByCode()].filter((c) => !ruled.has(c)).sort();
+
+  // If this is ever zero the test has stopped testing anything — most likely
+  // because the extractor broke, which is exactly how a green check comes to
+  // mean nothing.
+  assert.ok(unruled.length > 20, `expected the catch-all to be carrying many collections; found ${unruled.length}`);
+
+  // Seed one document in each, through the Admin path the rules do not govern,
+  // so every read below is a read of a document that genuinely EXISTS. A read
+  // of a missing document is refused too, and would pass this test while
+  // proving nothing at all about the rules.
+  await seed(async (db) => {
+    for (const c of unruled) await setDoc(doc(db, c, "probe"), { seeded: true, secret: "tenant-private" });
+  });
+
+  // A signed-in user is the real threat model here, not an anonymous one: the
+  // browser holds the project's public config, so any customer can instantiate
+  // the client SDK and address these collections directly with a valid token.
+  const authed = testEnv.authenticatedContext("any-signed-in-customer").firestore();
+  const leaked = [];
+  for (const c of unruled) {
+    try {
+      const snap = await getDoc(doc(authed, c, "probe"));
+      if (snap.exists()) leaked.push(c);
+    } catch { /* denied, which is the expected outcome */ }
+  }
+  assert.deepEqual(leaked, [], `a signed-in client READ ${leaked.length} collection(s) it must not: ${leaked.join(", ")}`);
+
+  // And it cannot write to them either — a denied read with an open write is
+  // still a tenant able to plant data the server will later trust.
+  const wrote = [];
+  for (const c of unruled) {
+    try {
+      await setDoc(doc(authed, c, "injected"), { planted: true });
+      wrote.push(c);
+    } catch { /* denied, as required */ }
+  }
+  assert.deepEqual(wrote, [], `a signed-in client WROTE to ${wrote.length} collection(s) it must not: ${wrote.join(", ")}`);
+});

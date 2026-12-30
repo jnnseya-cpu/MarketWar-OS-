@@ -104,6 +104,8 @@ jobs:
 
       - name: Render-node image can run the worker
         run: npm run check:render-node
+      - name: Structural gate — firestore.rules against the collections the code uses
+        run: npm run check:rules
 
       - name: Credential reads at module level
         run: npm run check:key-reads

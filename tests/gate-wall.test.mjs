@@ -28,8 +28,8 @@ const ci = readFileSync(new URL(".github/workflows/ci.yml", ROOT), "utf8");
 
 const gates = Object.keys(pkg.scripts).filter((k) => k.startsWith("check:")).sort();
 
-test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE THIRTEEN THAT WERE BUILT", () => {
-  assert.ok(gates.length >= 13, `only ${gates.length} gates — one has been removed: ${gates.join(", ")}`);
+test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE FOURTEEN THAT WERE BUILT", () => {
+  assert.ok(gates.length >= 14, `only ${gates.length} gates — one has been removed: ${gates.join(", ")}`);
   // Named individually, because "there are thirteen" stays true when one is
   // swapped for another.
   for (const required of [
@@ -43,6 +43,14 @@ test("EVERY GATE EXISTS, AND THERE ARE AT LEAST THE THIRTEEN THAT WERE BUILT", (
     // checkout with every dependency installed, so the failure would first
     // appear inside a container, on a customer's paid production.
     "check:render-node",
+    // THE RULES GATE (§228). The browser necessarily holds the project's PUBLIC
+    // Firebase config, so any signed-in customer can address Firestore directly
+    // with the client SDK and no API route in the path; `firestore.rules` is the
+    // only thing in front of that request. 73 of the 101 collections the code
+    // touches have no stanza of their own and are protected by the catch-all
+    // deny alone — weaken it and they all open at once, with every explicit
+    // stanza still reading correctly. Nothing else here would notice.
+    "check:rules",
   ]) {
     assert.ok(gates.includes(required), `${required} has gone from package.json`);
   }
