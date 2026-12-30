@@ -437,6 +437,130 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
+  head("Changing a production after it exists — the settings door nothing called");
+  // -------------------------------------------------------------------------
+  {
+    // WHAT WAS WRONG. The `settings` action has accepted a title, captions, a
+    // music bed and auto-approve all along, and the page called NINE actions and
+    // not that one — so a production, once created, was frozen. A customer who
+    // wanted captions off, or wanted to add their track afterwards, had to
+    // delete the production and start again.
+    //
+    // Having just spent four sections on capabilities the product could not
+    // reach, leaving two of them reachable only at the instant of creation would
+    // have been the same defect in my own work.
+    const dirS = await mkdtemp(join(tmpdir(), "mw-drive-settings-"));
+    try {
+      const { creditAcus } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const { EXECUTABLE_METHODS } = await import("../src/backend/video-director.ts");
+      const { isPremiumMethod } = await import("../src/shared/video-timeline.ts");
+      const SB = "brand_drive_settings";
+      await creditAcus(await walletIdForBrand(SB), 20_000);
+
+      // ---- premium: there is NOTHING to switch on, and the surface must say so
+      ok(!EXECUTABLE_METHODS.some((m) => isPremiumMethod(m)),
+        "no premium method is executable, so authorising premium changes nothing today",
+        EXECUTABLE_METHODS.join(", "));
+      const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+      ok(/Not available yet/.test(page),
+        "and the surface says that rather than offering a switch — a placeholder presented as a feature is what the spec forbids", "");
+      // The page DECLARES the field, because the API returns it and the card
+      // reads it; what it must never do is SEND a value for it. The first
+      // version of this check matched the type declaration and failed on
+      // perfectly correct code.
+      ok((page.match(/premiumAuthorised/g) || []).length === 1,
+        "the page mentions premium ONCE, in the type the API fills in, and never sends a value for it",
+        `${(page.match(/premiumAuthorised/g) || []).length} mention(s)`);
+
+      const made = await createProject({
+        brandId: SB, orgId: "org_drive_settings", title: "Settings", mode: "marketing_video",
+        brief: "A production whose finishing options change after it exists.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 4, qualityMode: "economy",
+      });
+      ok(Boolean(made.ok && made.project), "a production was created", made.error || "");
+
+      if (made.ok && made.project) {
+        const pid = made.project.id;
+        ok(made.project.captions === true, "it starts with captions on", `${made.project.captions}`);
+
+        // ---- the door itself
+        const off = await patchProject(pid, SB, { captions: false });
+        ok(off.ok && off.project?.captions === false, "captions can be turned OFF after the fact", `${off.project?.captions}`);
+        const on = await patchProject(pid, SB, { captions: true });
+        ok(on.ok && on.project?.captions === true, "and back on", `${on.project?.captions}`);
+
+        const titled = await patchProject(pid, SB, { title: "Renamed" });
+        ok(titled.ok && titled.project?.title === "Renamed", "the title can be changed", titled.project?.title || "");
+
+        // ---- and it reaches the RENDERER, which is the whole point
+        await putScenes(pid, SB, [{
+          order: 0, objective: "S", description: "S",
+          narration: "This line is either on the screen or it is not.",
+          visualPrompt: "plain card", cameraMove: "hold", cameraMoveWanted: false,
+          motion: "none", characters: 0, speaks: false, graphics: false,
+          physicalInteraction: false, targetSeconds: 3, estimatedAcu: 0,
+          assetIds: [], transition: "cut",
+        }]);
+        await authorise(pid, SB, 8000);
+        await patchProject(pid, SB, { state: "PLANNING" });
+        await patchProject(pid, SB, { state: "QUEUED" });
+
+        let withCaps = null;
+        for (let i = 0; i < 8; i++) {
+          withCaps = await produce({ brandId: SB, projectId: pid, workDir: dirS, maxScenes: 1 });
+          if (withCaps.status !== "rendered_scenes") break;
+        }
+        ok(withCaps?.captions === 1, "the first run burns the caption in", `${withCaps?.captions}`);
+
+        // Turn them off through the door, and produce the SAME project again.
+        // THROUGH PLANNING, because the state machine allows COMPLETED only back
+        // to PLANNING — and it was right to refuse the direct jump to QUEUED that
+        // the first version of this check attempted. Re-finishing a completed
+        // production is a supported path; skipping a state is not.
+        await patchProject(pid, SB, { captions: false, state: "PLANNING" });
+        await patchProject(pid, SB, { state: "QUEUED" });
+        let noCaps = null;
+        for (let i = 0; i < 8; i++) {
+          noCaps = await produce({ brandId: SB, projectId: pid, workDir: dirS, maxScenes: 1 });
+          if (noCaps.status !== "rendered_scenes") break;
+        }
+        const reran = noCaps?.status === "completed";
+        ok(reran, "the production runs again with the new setting",
+          `${noCaps?.status} — ${String(noCaps?.message || "").slice(0, 70)}`);
+        // GATED ON THAT, and the gate is the point. The first version asserted
+        // `captions === undefined` on its own and PASSED while the re-run was
+        // blocked — nothing had rendered at all, so of course no caption was
+        // burnt. A check that passes because the work never happened is worse
+        // than no check.
+        ok(reran && noCaps?.captions === undefined, "and burns NOTHING in — the door reached the renderer",
+          reran ? `${noCaps?.captions}` : "the re-run did not happen, so this proves nothing");
+        ok(reran && !/caption\(s\) burnt in/.test(String(noCaps?.message || "")),
+          "the message no longer claims captions", reran ? "" : "not re-run");
+      }
+
+      // ---- the music door refuses a bad host AT THE DOOR, with a reason
+      const { musicHostAllowed, musicRefusal } = await import("../src/shared/video-music.ts");
+      ok(!musicHostAllowed("http://169.254.169.254/x.mp3"),
+        "a track from the metadata service is still refused when set after the fact", "");
+      const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+      ok(/case "settings"[\s\S]{0,900}musicRefusal\(m\)/.test(route),
+        "and the settings door answers 400 with the reason, rather than storing it to fail at render time", "");
+      ok(/case "settings"[\s\S]{0,900}m === "" \|\| m === null\) patch\.musicUrl = undefined/.test(route),
+        "while an empty string REMOVES the bed rather than erroring", "");
+      ok(musicRefusal("x").length > 40, "the refusal explains the way in", "");
+
+      // ---- the page really calls it
+      ok(/call\("settings"/.test(page), "and the page calls the settings action, which it never did before", "");
+      ok(/saveSettings\(\{ captions:/.test(page) && /saveSettings\(\{ musicUrl: ""/.test(page),
+        "with controls for both of the things §216 and §217 added", "");
+    } finally {
+      await rm(dirS, { recursive: true, force: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   head("The brand's own colours — on its own videos");
   // -------------------------------------------------------------------------
   {

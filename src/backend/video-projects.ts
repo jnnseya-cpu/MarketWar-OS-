@@ -88,7 +88,18 @@ const TRANSITIONS: Record<ProjectState, ProjectState[]> = {
   // asset-generation or audio stage to pass through. Leaving it out made every
   // state change the director attempted fail silently — it reached COMPLETED
   // having never left QUEUED, with nothing anywhere saying so.
-  QUEUED: ["GENERATING_ASSETS", "RENDERING_SCENES", "PAUSED", "CANCELLED", "FAILED"],
+  //
+  // ASSEMBLING is reachable from QUEUED for the same kind of reason, and it is
+  // what makes the comment on COMPLETED below true rather than aspirational.
+  // When a finished production comes back through PLANNING with a changed
+  // setting — captions off, a music bed added — EVERY SCENE IS ALREADY
+  // RENDERED, so the director skips rendering and goes to assembly, and without
+  // this the re-run died on "cannot go from QUEUED to ASSEMBLING". A customer
+  // could change the setting and never see it take effect.
+  //
+  // It also costs nothing: the scene assets live on the project, so re-finishing
+  // reaches no provider and charges nothing. Only ffmpeg runs again.
+  QUEUED: ["GENERATING_ASSETS", "RENDERING_SCENES", "ASSEMBLING", "PAUSED", "CANCELLED", "FAILED"],
   GENERATING_ASSETS: ["GENERATING_AUDIO", "PAUSED", "FAILED", "CANCELLED"],
   GENERATING_AUDIO: ["ANIMATING", "PAUSED", "FAILED", "CANCELLED"],
   ANIMATING: ["RENDERING_SCENES", "PAUSED", "FAILED", "CANCELLED"],
