@@ -308,7 +308,15 @@ test("every home-page question is a real heading our own check can count", async
   // the report went 80/100 grade B with a FAIL here to 98/100 grade A with
   // "8 question-style headings found, plus FAQPage schema".
   assert.ok(SITE_FAQ.length >= 4, `the readiness check wants at least 4 questions, got ${SITE_FAQ.length}`);
-  assert.equal(SITE_FAQ.length, 8, "the count is pinned so a trim cannot quietly take the page back under the threshold");
+  // A FLOOR, NOT A FIXED COUNT. This was pinned at exactly 8 to stop a trim
+  // taking the page back under the check's threshold — and then §231 added the
+  // two questions a buyer actually asks (can it make the video, is my data safe),
+  // which is the direction this guard exists to encourage. Pinning equality
+  // punished growth as hard as deletion. The floor keeps the protection: the 8
+  // that were measured at 98/100 cannot be reduced, and every question is still
+  // held to the counting regex below, however many there are.
+  assert.ok(SITE_FAQ.length >= 8,
+    `the measured 8 question headings are a floor, not a target — got ${SITE_FAQ.length}`);
   // An <h3> with the question and NOTHING nested inside it, which is what the
   // check, a crawler and a screen reader all look for.
   assert.match(page, /<h3 className="text-sm font-semibold text-white">\{f\.q\}<\/h3>/,
