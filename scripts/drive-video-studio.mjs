@@ -30,12 +30,16 @@ const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 function run(bin, args, timeout) {
   return new Promise((res, rej) => {
     const cp = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let err = "";
+    let err = "", out = "";
     cp.stderr.on("data", (d) => { err += d.toString(); });
+    cp.stdout.on("data", (d) => { out += d.toString(); });
     const t = setTimeout(() => { cp.kill("SIGKILL"); rej(new Error(`timeout: ${bin}`)); }, timeout);
     cp.on("close", (c) => {
       clearTimeout(t);
-      c === 0 ? res() : rej(new Error(`${bin} exited ${c}: ${err.slice(-400)}`));
+      // Resolves with what it captured. It used to resolve with NOTHING, which
+      // every existing caller ignores — but a measurement that reads the output
+      // then gets `undefined.stdout`, which is how this was found.
+      c === 0 ? res({ stdout: out, stderr: err }) : rej(new Error(`${bin} exited ${c}: ${err.slice(-400)}`));
     });
     cp.on("error", rej);
   });
@@ -434,6 +438,177 @@ async function main() {
     delete process.env.ELEVENLABS_BASE_URL;
     delete process.env.ELEVENLABS_API_KEY;
     await rm(dirN, { recursive: true, force: true });
+  }
+
+  // -------------------------------------------------------------------------
+  head("Keyframed framing — the curve the schema has carried since Phase 1");
+  // -------------------------------------------------------------------------
+  {
+    // `Clip.keyframes` has been in the timeline schema since Phase 1, validated
+    // down to "a keyframe outside its own clip", and NOTHING rendered it. Unlike
+    // transitions, captions, the music bed and the palette it was never claimed
+    // to work — `timelineFromScenes` says so in as many words — so this is the
+    // renderer catching up with the schema rather than a false claim being
+    // retired.
+    const dirK = await mkdtemp(join(tmpdir(), "mw-drive-kf-"));
+    try {
+      const {
+        keyframeExpression, keyframeZoompan, keyframeVolume,
+        RENDERABLE_KEY_PROPERTIES, sceneArgs,
+      } = await import("../src/backend/video-compose.ts");
+      const { normaliseKeyframes, KEY_PROPERTIES, MAX_KEYFRAMES_PER_CLIP } = await import("../src/shared/video-timeline.ts");
+
+      // ---- what is offered is what ffmpeg can actually interpolate
+      ok(RENDERABLE_KEY_PROPERTIES.join(",") === "scale,x,y,volume",
+        "scale, x, y and volume are offered — the four FFmpeg can interpolate per frame",
+        RENDERABLE_KEY_PROPERTIES.join(","));
+      ok(!RENDERABLE_KEY_PROPERTIES.includes("rotation") && !RENDERABLE_KEY_PROPERTIES.includes("opacity"),
+        "rotation and opacity are NOT offered, and the reason is written down rather than approximated", "");
+      ok(KEY_PROPERTIES.length > RENDERABLE_KEY_PROPERTIES.length,
+        "the schema still carries all six, so the editor loses nothing when the other two arrive", "");
+
+      // ---- the expression itself
+      const expr = keyframeExpression(
+        [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+        { counter: "on", perFrame: 1, lo: 1, hi: 8, fallback: 1 },
+      );
+      ok(expr.includes("on"), "the expression is written in terms of the frame counter", expr.slice(0, 40));
+      ok(/1\.0000/.test(expr) && /2\.0000/.test(expr), "with both values present and fixed-point", "");
+
+      // HOSTILE VALUES. Every one of these reaches an FFmpeg expression string.
+      for (const [label, bad] of [
+        ["a quote and a second filter", { frame: 0, property: "scale", value: "1':crop=2:2:0:0,drawtext=text='x" }],
+        ["an infinity", { frame: 0, property: "scale", value: Infinity }],
+        ["a NaN", { frame: 0, property: "scale", value: Number.NaN }],
+        ["an exponent", { frame: 0, property: "scale", value: 1e308 }],
+        ["a negative frame", { frame: -5, property: "scale", value: 2 }],
+        ["a fractional frame", { frame: 1.5, property: "scale", value: 2 }],
+        ["an unknown property", { frame: 0, property: "shell", value: 2 }],
+        ["a property that is an object", { frame: 0, property: { toString: () => "scale" }, value: 2 }],
+        ["an ease that is a filter", { frame: 0, property: "scale", value: 2, ease: "linear':anull[x];[x]" }],
+      ]) {
+        const kept = normaliseKeyframes([bad]);
+        const zp = keyframeZoompan(normaliseKeyframes([{ frame: 0, property: "scale", value: 1 }, bad]), 60);
+        const text = zp ? `${zp.z}${zp.x}${zp.y}` : "";
+        ok(!/[';]/.test(text) && !/NaN|Infinity|e\+/.test(text),
+          `${label} cannot reach the filtergraph`,
+          `kept=${kept ? JSON.stringify(kept).slice(0, 48) : "none"} expr=${text.slice(0, 48)}`);
+      }
+      ok(normaliseKeyframes("not an array") === undefined, "a non-array is not keyframes", "");
+      ok(normaliseKeyframes([]) === undefined, "and neither is an empty one", "");
+      const flood = Array.from({ length: 500 }, (_, i) => ({ frame: i, property: "scale", value: 1 + i / 500 }));
+      ok(normaliseKeyframes(flood).length === MAX_KEYFRAMES_PER_CLIP,
+        `a flood is capped at ${MAX_KEYFRAMES_PER_CLIP} rather than building a 500-branch expression`,
+        `${normaliseKeyframes(flood).length}`);
+
+      // ---- holding outside the range, which is what a person expects
+      const held = keyframeExpression([{ frame: 30, value: 2 }, { frame: 60, value: 3 }],
+        { counter: "on", perFrame: 1, lo: 0, hi: 8, fallback: 1 });
+      ok(held.startsWith("if(lt(on,30.0000),2.0000"),
+        "before the first keyframe the first value is HELD, not faded in from nothing", held.slice(0, 32));
+
+      // ---- no keyframes means the preset still runs
+      ok(keyframeZoompan(undefined, 60) === null, "no keyframes means no curve, so the camera preset is used", "");
+      ok(keyframeZoompan([{ frame: 0, property: "volume", value: 1 }], 60) === null,
+        "and a volume-only curve does not hijack the picture", "");
+      ok(keyframeVolume([{ frame: 0, property: "volume", value: 0.2 }], 30) !== null,
+        "while a volume curve does reach the audio chain", "");
+      ok(keyframeVolume([{ frame: 0, property: "scale", value: 2 }], 30) === null,
+        "and a scale curve does not", "");
+
+      // ---- THE PIXELS, through a whole production, from the page's own numbers
+      const { creditAcus } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const KB = "brand_drive_kf";
+      await creditAcus(await walletIdForBrand(KB), 20_000);
+
+      const produceWith = async (keyframes, tag) => {
+        const made = await createProject({
+          brandId: KB, orgId: "org_drive_kf", title: `Framing ${tag}`, mode: "marketing_video",
+          brief: "A scene whose framing is driven by its own curve.",
+          aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 4, qualityMode: "economy",
+          captions: false,
+        });
+        if (!made.ok || !made.project) return null;
+        await putScenes(made.project.id, KB, [{
+          order: 0, objective: "F", description: "F",
+          narration: "The framing of this shot is set by two numbers.",
+          visualPrompt: "a bold geometric poster with fine detail",
+          cameraMove: "hold", cameraMoveWanted: false, motion: "none",
+          characters: 0, speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: 3, estimatedAcu: 0, assetIds: [], transition: "cut",
+          ...(keyframes ? { keyframes } : {}),
+        }]);
+        await authorise(made.project.id, KB, 8000);
+        await patchProject(made.project.id, KB, { state: "PLANNING" });
+        await patchProject(made.project.id, KB, { state: "QUEUED" });
+        let out = null;
+        for (let i = 0; i < 8; i++) {
+          out = await produce({ brandId: KB, projectId: made.project.id, workDir: dirK, maxScenes: 1 });
+          if (out.status !== "rendered_scenes") break;
+        }
+        return out;
+      };
+
+      // Exactly what the page sends for 100% → 160%, ease-out, at 30fps over 3s.
+      const pushIn = [
+        { frame: 0, property: "scale", value: 1 },
+        { frame: 89, property: "scale", value: 1.6, ease: "ease-out" },
+      ];
+      const held2 = await produceWith(undefined, "held");
+      const moved = await produceWith(pushIn, "pushed");
+      ok(held2?.status === "completed" && moved?.status === "completed",
+        "both productions finished", `${held2?.status} / ${moved?.status}`);
+
+      if (held2?.status === "completed" && moved?.status === "completed") {
+        // SSIM between the first and last frame of each. A held scene's frames
+        // are the same picture; a pushed-in one's are not. The threshold is not a
+        // number picked out of the air — the held production IS the control, and
+        // the claim is only that the keyframed one moved MORE.
+        const ssim = async (file) => {
+          const a = join(dirK, "a.png"), b = join(dirK, "b.png");
+          await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-ss", "0", "-i", file, "-frames:v", "1", a], 120_000);
+          await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-ss", "2.6", "-i", file, "-frames:v", "1", b], 120_000);
+          const r = await run(FFMPEG, ["-hide_banner", "-i", a, "-i", b, "-lavfi", "[0:v][1:v]ssim=-", "-f", "null", "-"], 120_000);
+          const m = /All:([0-9.]+)/.exec(`${r.stdout}${r.stderr}`);
+          return m ? Number(m[1]) : null;
+        };
+        const sHeld = await ssim(held2.outputPath);
+        const sMoved = await ssim(moved.outputPath);
+        ok(sHeld !== null && sHeld > 0.98,
+          "the held production's first and last frame are the same picture", `SSIM ${sHeld}`);
+        ok(sMoved !== null && sMoved < sHeld - 0.05,
+          "and the keyframed one's are NOT — the curve reached the pixels",
+          `SSIM ${sMoved} against the control's ${sHeld}`);
+      }
+
+      // ---- and the page really sends it
+      const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+      ok(/fromPct/.test(page) && /toPct/.test(page), "the page offers a start and an end framing", "");
+      const save = page.slice(page.indexOf("const saveStoryboard"), page.indexOf("const planProduction"));
+      ok(/property: "scale", value: from \/ 100/.test(save) && /property: "scale", value: to \/ 100/.test(save),
+        "and turns them into keyframes when it saves, which is the only place that conversion happens", "");
+      ok(/from === to \? undefined/.test(save),
+        "sending none when they are equal, so the camera preset is not pinned still by a flat curve", "");
+      const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+      ok(/keyframes: normaliseKeyframes\(o\.keyframes\)/.test(route),
+        "the storyboard door maps the field, which is exactly what it once failed to do for `transition`", "");
+      const dir2 = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+      ok(/keyframes: scene\.keyframes/.test(dir2), "and the director hands it to the renderer", "");
+
+      // The argv must carry it, or none of the above means anything.
+      const probe = sceneArgs({
+        imagePath: "/tmp/x.png", outputPath: "/tmp/y.mp4", seconds: 3, width: 640, height: 360,
+        fps: 30, move: "hold", keyframes: pushIn,
+      });
+      const joined = probe.args.join(" ");
+      ok(/zoompan=z='if\(lt\(on,/.test(joined), "and the argv really carries the curve", "");
+      ok(!/'/.test(joined.replace(/zoompan=z='[^']*'|:x='[^']*'|:y='[^']*'/g, "")),
+        "with no stray quote outside the expressions it is supposed to quote", "");
+    } finally {
+      await rm(dirK, { recursive: true, force: true });
+    }
   }
 
   // -------------------------------------------------------------------------

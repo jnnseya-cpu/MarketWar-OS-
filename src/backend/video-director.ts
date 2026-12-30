@@ -640,6 +640,12 @@ async function renderOneScene(
     fps,
     seconds,
     move,
+    // THE SCENE'S OWN CURVE, when it has one. Without this line the keyframes
+    // would be validated at the door, normalised in the store, compiled by the
+    // renderer — and never arrive, which is the defect this codebase produces
+    // more than any other: a value that exists on one side of a boundary and
+    // never crosses it.
+    keyframes: scene.keyframes,
     fit: "cover",
   });
 

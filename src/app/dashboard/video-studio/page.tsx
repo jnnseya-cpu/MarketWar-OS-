@@ -18,10 +18,13 @@
 //
 // THREE MORE THINGS IT DELIBERATELY DOES NOT HAVE:
 //
-//   • No timeline EDITOR. The timeline is real and is shown, but keyframes,
-//     transitions and drag-to-trim are Phase 3 and nothing here renders them.
-//     A drag handle that moved a clip the renderer then ignored would be worse
-//     than no handle.
+//   • No timeline EDITOR with drag-to-trim. The timeline is real and is shown,
+//     but dragging a clip is Phase 3 and nothing here renders it. A drag handle
+//     that moved a clip the renderer then ignored would be worse than no handle.
+//     Transitions ARE editable (§214) and framing IS keyframed (§220) — each
+//     line here was deleted the moment the renderer caught up, because a comment
+//     that still disclaims a shipped feature is as misleading as a button that
+//     does nothing.
 //   • No mode the build cannot produce. Seven of the twelve are listed with the
 //     phase they are planned for and cannot be selected — the server refuses
 //     them anyway, and a disabled option that explains itself is better than an
@@ -119,6 +122,10 @@ const blankScene = (order: number) => ({
   // How this scene joins the NEXT one. A cut by default: a transition on every
   // join is the look of a template, and the last scene's is ignored anyway.
   transition: "cut",
+  // Framing as a PERCENTAGE of the delivered frame: 100 is the whole picture,
+  // 130 is pushed 30% in. Equal values mean no keyframes at all and the camera
+  // preset above is used instead — one mechanism per scene, never both.
+  fromPct: 100, toPct: 100, ease: "ease-out",
   characters: 0, speaks: false, graphics: false, physicalInteraction: false,
   targetSeconds: 4, assetIds: [] as string[],
 });
@@ -283,7 +290,25 @@ export default function VideoStudioPage() {
     if (!active) return;
     const usable = drafts.filter((d) => d.narration.trim() || d.objective.trim());
     if (!usable.length) throw new Error("A storyboard needs at least one scene with something in it.");
-    await call("storyboard", { projectId: active.id, scenes: usable.map((d, i) => ({ ...d, order: i })) });
+    // THE PERCENTAGES BECOME KEYFRAMES HERE, and nowhere else. The two numbers
+    // are the control a person can actually use; `keyframes` is what the schema,
+    // the store and the renderer all speak. Equal values send NO keyframes, so
+    // the scene falls back to its camera-move preset rather than being pinned
+    // still by a curve that goes nowhere.
+    const fps = active.fps || 30;
+    await call("storyboard", {
+      projectId: active.id,
+      scenes: usable.map((d, i) => {
+        const from = Math.min(400, Math.max(100, Number(d.fromPct) || 100));
+        const to = Math.min(400, Math.max(100, Number(d.toPct) || 100));
+        const last = Math.max(1, Math.round((Number(d.targetSeconds) || 4) * fps) - 1);
+        const keyframes = from === to ? undefined : [
+          { frame: 0, property: "scale", value: from / 100 },
+          { frame: last, property: "scale", value: to / 100, ease: d.ease },
+        ];
+        return { ...d, order: i, keyframes };
+      }),
+    });
     await openProject(active.id);
   });
 
@@ -641,6 +666,27 @@ export default function VideoStudioPage() {
                       >
                         {CAMERA_MOVES.map((m) => <option key={m} value={m}>{m.replace(/_/g, " ")}</option>)}
                       </select>
+                      <div className="flex items-center gap-1">
+                        <label className="sr-only" htmlFor={`kf-from-${i}`}>Scene {i + 1} start framing, percent</label>
+                        <input
+                          id={`kf-from-${i}`}
+                          type="number" min={100} max={400} step={5}
+                          value={d.fromPct}
+                          onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, fromPct: Number(e.target.value) || 100 } : x)))}
+                          className="input w-full text-xs"
+                          title="Start framing: 100% is the whole picture, 130% is pushed in."
+                        />
+                        <span aria-hidden="true" className="text-xs text-slate-400">→</span>
+                        <label className="sr-only" htmlFor={`kf-to-${i}`}>Scene {i + 1} end framing, percent</label>
+                        <input
+                          id={`kf-to-${i}`}
+                          type="number" min={100} max={400} step={5}
+                          value={d.toPct}
+                          onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, toPct: Number(e.target.value) || 100 } : x)))}
+                          className="input w-full text-xs"
+                          title="End framing. Leave both at 100% to use the camera move above instead."
+                        />
+                      </div>
                       <select
                         value={d.transition}
                         onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, transition: e.target.value } : x)))}

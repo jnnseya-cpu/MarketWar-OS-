@@ -51,7 +51,7 @@ if (typeof window !== "undefined") {
 //     cuts, and `CAMERA_MOVES` below is the complete list of what works today.
 
 import { VIDEO_ENCODE, AUDIO_ENCODE, escapeFilterPath } from "@/backend/ffmpeg-recipes";
-import { TRANSITION_KINDS, type TransitionKind } from "@/shared/video-timeline";
+import { TRANSITION_KINDS, type TransitionKind, type Ease } from "@/shared/video-timeline";
 import { srtStamp } from "@/backend/clip-finder";
 
 export class ComposeError extends Error {}
@@ -132,8 +132,159 @@ export type SceneComposition = {
   fit?: "cover" | "contain";
   /** Letterbox colour for "contain". Hex without the hash, or a colour name. */
   background?: string;
+  /**
+   * Keyframes for THIS scene's clip, frames relative to the clip.
+   *
+   * When any of scale/x/y is keyframed, the keyframes REPLACE the camera-move
+   * preset — one mechanism, not two, so a scene cannot be half-driven by a
+   * preset and half by a curve. `volume` keyframes apply on top of whatever
+   * audio the scene has.
+   */
+  keyframes?: readonly { frame: number; property: string; value: number; ease?: Ease }[];
   outputPath: string;
 };
+
+// ------------------------------------------------------- keyframe-driven motion
+//
+// `Clip.keyframes` has been in the timeline schema since Phase 1, validated down
+// to "a keyframe outside its own clip", and the comment at the head of this file
+// has said all along that honouring it is Phase 3's job. Unlike transitions,
+// captions, the music bed and the palette, it was never claimed to work — the
+// director's `timelineFromScenes` says so in as many words: "a timeline that
+// claimed them would be a timeline the renderer cannot honour." This is the
+// renderer catching up with the schema.
+//
+// WHAT FFMPEG CAN ACTUALLY DO, measured on this machine rather than assumed:
+//   • `zoompan` takes expressions on z/x/y in terms of `on`, the output frame
+//     index — so scale, x and y are genuinely interpolable per frame. This is the
+//     same filter the camera-move presets already use, so keyframes replace the
+//     preset's expression rather than adding a second mechanism.
+//   • `volume` takes an expression in `t` with `eval=frame`.
+//   • `rotate` takes an expression too, but it fills the corners it exposes, and
+//     reconciling that with the oversample-and-crop geometry above is a second
+//     problem rather than a keyframe one. NOT OFFERED.
+//   • Opacity cannot be varied per frame by any filter in this build that does
+//     not composite against something — `colorchannelmixer` takes no expression.
+//     NOT OFFERED.
+// The last two are declined the same way the focus pull is declined at the head
+// of this file: named, with the reason, rather than quietly approximated.
+
+/** The properties a keyframe can drive TODAY. The rest are declined above. */
+export const RENDERABLE_KEY_PROPERTIES = ["scale", "x", "y", "volume"] as const;
+export type RenderableKeyProperty = (typeof RENDERABLE_KEY_PROPERTIES)[number];
+
+export function isRenderableKeyProperty(p: unknown): p is RenderableKeyProperty {
+  return typeof p === "string" && (RENDERABLE_KEY_PROPERTIES as readonly string[]).includes(p);
+}
+
+/**
+ * A number, formatted for a filtergraph.
+ *
+ * EVERY keyframe value a customer sets reaches an FFmpeg expression string, so
+ * nothing is interpolated raw. A non-number becomes the fallback, the result is
+ * clamped, and it is emitted with a fixed number of decimals — so there is no
+ * exponent form, no `Infinity`, no `NaN` and nothing that could close a quote
+ * and start another filter. The timeline validator checks these too; this is the
+ * layer that makes it safe regardless.
+ */
+function expNum(v: unknown, lo: number, hi: number, fallback: number): string {
+  const n = typeof v === "number" && Number.isFinite(v) ? v : fallback;
+  return Math.min(hi, Math.max(lo, n)).toFixed(4);
+}
+
+/** p → eased p, as an FFmpeg expression over an already-computed ratio string. */
+function easeExpr(p: string, ease: Ease | undefined): string {
+  switch (ease) {
+    case "ease-in": return `pow(${p},2)`;
+    case "ease-out": return `(1-pow(1-(${p}),2))`;
+    case "ease-in-out": return `if(lt(${p},0.5),2*pow(${p},2),1-2*pow(1-(${p}),2))`;
+    default: return `(${p})`;
+  }
+}
+
+/**
+ * Compile one property's keyframes into a single FFmpeg expression.
+ *
+ * Piecewise, and it HOLDS outside its own range: before the first keyframe the
+ * first value, after the last the last value. A property that faded to nothing
+ * outside the keyframes a customer set would be a surprise, and surprises in a
+ * render are expensive to discover.
+ *
+ * `counter` is the variable to interpolate over — `on` for zoompan (frames) and
+ * `t` for audio (seconds) — and `scale` converts a keyframe's frame number into
+ * that variable's units.
+ */
+export function keyframeExpression(
+  frames: readonly { frame: number; value: number; ease?: Ease }[],
+  opts: { counter: string; perFrame: number; lo: number; hi: number; fallback: number },
+): string {
+  const pts = [...frames]
+    .filter((k) => Number.isFinite(k.frame) && k.frame >= 0)
+    .sort((a, b) => a.frame - b.frame);
+  if (!pts.length) return expNum(undefined, opts.lo, opts.hi, opts.fallback);
+  if (pts.length === 1) return expNum(pts[0].value, opts.lo, opts.hi, opts.fallback);
+
+  const at = (k: { frame: number }) => (k.frame * opts.perFrame).toFixed(4);
+  // Built from the last segment backwards, so each `if` falls through to the
+  // next and the final else is the held last value.
+  let expr = expNum(pts[pts.length - 1].value, opts.lo, opts.hi, opts.fallback);
+  for (let i = pts.length - 2; i >= 0; i--) {
+    const a = pts[i], b = pts[i + 1];
+    const t0 = at(a), t1 = at(b);
+    const va = expNum(a.value, opts.lo, opts.hi, opts.fallback);
+    const vb = expNum(b.value, opts.lo, opts.hi, opts.fallback);
+    // Two keyframes on the same frame would divide by zero. The later one wins,
+    // which is what a step change means.
+    const span = Number(t1) - Number(t0);
+    if (span <= 0) continue;
+    const ratio = `(min(1,max(0,(${opts.counter}-${t0})/${span.toFixed(4)})))`;
+    expr = `if(lt(${opts.counter},${t1}),${va}+(${vb}-${va})*${easeExpr(ratio, b.ease)},${expr})`;
+  }
+  // Before the first keyframe, hold its value.
+  const first = expNum(pts[0].value, opts.lo, opts.hi, opts.fallback);
+  return `if(lt(${opts.counter},${at(pts[0])}),${first},${expr})`;
+}
+
+/**
+ * Build zoompan's z/x/y from a scene's keyframes.
+ *
+ * Returns null when there is nothing renderable to do, so the caller falls back
+ * to the camera-move preset rather than emitting a graph that holds still.
+ */
+export function keyframeZoompan(
+  keyframes: readonly { frame: number; property: string; value: number; ease?: Ease }[] | undefined,
+  frames: number,
+): { z: string; x: string; y: string } | null {
+  if (!keyframes?.length || frames < 2) return null;
+  const of = (prop: string) => keyframes.filter((k) => k.property === prop && k.frame < frames);
+  const scale = of("scale"), xs = of("x"), ys = of("y");
+  if (!scale.length && !xs.length && !ys.length) return null;
+
+  // zoom is never below 1: zoompan cannot show more than its input.
+  const z = scale.length
+    ? keyframeExpression(scale, { counter: "on", perFrame: 1, lo: 1, hi: 8, fallback: 1 })
+    : "1.0000";
+  // x and y are offsets from CENTRE in the keyframe schema, and zoompan wants an
+  // absolute top-left, so the centre expression carries the offset.
+  const dx = xs.length ? keyframeExpression(xs, { counter: "on", perFrame: 1, lo: -8000, hi: 8000, fallback: 0 }) : "0";
+  const dy = ys.length ? keyframeExpression(ys, { counter: "on", perFrame: 1, lo: -8000, hi: 8000, fallback: 0 }) : "0";
+  return {
+    z,
+    x: `iw/2-(iw/zoom/2)+(${dx})`,
+    y: `ih/2-(ih/zoom/2)+(${dy})`,
+  };
+}
+
+/** Build the `volume` filter's expression from a scene's keyframes, or null. */
+export function keyframeVolume(
+  keyframes: readonly { frame: number; property: string; value: number; ease?: Ease }[] | undefined,
+  fps: number,
+): string | null {
+  const vol = (keyframes || []).filter((k) => k.property === "volume");
+  if (!vol.length) return null;
+  const perFrame = 1 / Math.max(1, fps);
+  return keyframeExpression(vol, { counter: "t", perFrame, lo: 0, hi: 4, fallback: 1 });
+}
 
 /**
  * Build the FFmpeg argv for ONE scene: image (+ audio) → a normalised MP4
@@ -177,8 +328,15 @@ export function sceneArgs(c: SceneComposition): { args: string[]; label: string;
   const zp = (z: string, x: string, y: string) =>
     `zoompan=z='${z}':x='${x}':y='${y}':d=1:s=${W}x${H}:fps=${fps}`;
 
+  // A KEYFRAMED SCENE IS DRIVEN BY ITS CURVE, not by the preset. `effectiveMove`
+  // still decides the oversample above, which is what makes a keyframed pan as
+  // smooth as a preset one rather than stepping in whole source pixels.
+  const kfPan = frames < 2 ? null : keyframeZoompan(c.keyframes, frames);
+
   let motion: string;
-  switch (effectiveMove) {
+  if (kfPan) {
+    motion = zp(kfPan.z, kfPan.x, kfPan.y);
+  } else switch (effectiveMove) {
     case "hold":
       motion = "";
       break;
@@ -242,6 +400,10 @@ export function sceneArgs(c: SceneComposition): { args: string[]; label: string;
     "-loop", "1", "-framerate", String(fps), "-i", c.imagePath,
   ];
 
+  // Built before the args so a keyframed volume cannot be silently dropped by an
+  // ordering mistake: it is either in the chain or the expression is null.
+  const kfVolume = keyframeVolume(c.keyframes, fps);
+
   if (c.audioPath) {
     args.push("-i", c.audioPath);
   } else {
@@ -257,7 +419,7 @@ export function sceneArgs(c: SceneComposition): { args: string[]; label: string;
     // apad extends the audio with silence to the scene length; -t then cuts both
     // streams at exactly the same point, so picture and sound are the same
     // length to the sample.
-    "-af", "apad",
+    "-af", kfVolume ? `volume='${kfVolume}':eval=frame,apad` : "apad",
     "-t", String(r2(seconds)),
     ...VIDEO_ENCODE, "-r", String(fps),
     ...AUDIO_ENCODE,

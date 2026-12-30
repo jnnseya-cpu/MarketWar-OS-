@@ -1997,3 +1997,117 @@ test("the settings door refuses a bad music host with a reason, and an empty str
   // route describes — but nothing in the product offers it.
   assert.match(settings, /premiumAuthorised === "boolean"/);
 });
+
+// ---------------------------------------------------------------------------
+// §220 — keyframed framing. `Clip.keyframes` has been in the timeline schema
+// since Phase 1, validated down to "a keyframe outside its own clip", and
+// nothing rendered it. Unlike transitions, captions, the music bed and the
+// palette it was never CLAIMED to work — the director says so in as many words —
+// so this is the renderer catching up with the schema, not a false claim retired.
+// ---------------------------------------------------------------------------
+
+test("only the properties FFmpeg can interpolate per frame are offered", async () => {
+  const { RENDERABLE_KEY_PROPERTIES, isRenderableKeyProperty } = await import("../src/backend/video-compose.ts");
+  const { KEY_PROPERTIES } = await import("../src/shared/video-timeline.ts");
+  assert.deepEqual([...RENDERABLE_KEY_PROPERTIES], ["scale", "x", "y", "volume"]);
+  // rotation fills the corners it exposes and opacity needs a composite; both are
+  // declined with the reason written down, the way the focus pull already is.
+  assert.ok(!isRenderableKeyProperty("rotation"));
+  assert.ok(!isRenderableKeyProperty("opacity"));
+  // The schema keeps all six, so the editor loses nothing when those two arrive.
+  assert.ok(KEY_PROPERTIES.length > RENDERABLE_KEY_PROPERTIES.length);
+});
+
+test("a keyframe value cannot carry anything but a number into the filtergraph", async () => {
+  const { keyframeZoompan } = await import("../src/backend/video-compose.ts");
+  const { normaliseKeyframes } = await import("../src/shared/video-timeline.ts");
+  const hostile = [
+    { frame: 0, property: "scale", value: "1':crop=2:2:0:0,drawtext=text='x" },
+    { frame: 0, property: "scale", value: Infinity },
+    { frame: 0, property: "scale", value: Number.NaN },
+    { frame: 0, property: "scale", value: 1e308 },
+    { frame: -5, property: "scale", value: 2 },
+    { frame: 1.5, property: "scale", value: 2 },
+    { frame: 0, property: "shell", value: 2 },
+    { frame: 0, property: "scale", value: 2, ease: "linear':anull[x];[x]" },
+  ];
+  for (const bad of hostile) {
+    const z = keyframeZoompan(normaliseKeyframes([{ frame: 0, property: "scale", value: 1 }, bad]), 60);
+    const text = z ? `${z.z}${z.x}${z.y}` : "";
+    assert.ok(!/[';]/.test(text), `a quote or separator reached the graph for ${JSON.stringify(bad)}`);
+    assert.ok(!/NaN|Infinity|e\+/.test(text), `a non-finite reached the graph for ${JSON.stringify(bad)}`);
+  }
+  assert.equal(normaliseKeyframes("nope"), undefined);
+  assert.equal(normaliseKeyframes([]), undefined);
+});
+
+test("a flood of keyframes is capped rather than compiled", async () => {
+  const { normaliseKeyframes, MAX_KEYFRAMES_PER_CLIP } = await import("../src/shared/video-timeline.ts");
+  const flood = Array.from({ length: 500 }, (_, i) => ({ frame: i, property: "scale", value: 1 + i / 500 }));
+  assert.equal(normaliseKeyframes(flood).length, MAX_KEYFRAMES_PER_CLIP);
+});
+
+test("the curve holds outside its own range and falls back to the preset when absent", async () => {
+  const { keyframeExpression, keyframeZoompan, keyframeVolume } = await import("../src/backend/video-compose.ts");
+  // HELD, not faded in from nothing — a property that vanished outside the
+  // keyframes someone set would be a surprise, and surprises in a render are
+  // expensive to discover.
+  const e = keyframeExpression([{ frame: 30, value: 2 }, { frame: 60, value: 3 }],
+    { counter: "on", perFrame: 1, lo: 0, hi: 8, fallback: 1 });
+  assert.ok(e.startsWith("if(lt(on,30.0000),2.0000"));
+  // The final else IS the held last value; it just closes as many parens as
+  // there are branches, which the first version of this assertion did not count.
+  assert.match(e, /,3\.0000\)+$/, "and after the last keyframe the last value");
+
+  assert.equal(keyframeZoompan(undefined, 60), null, "no curve means the camera preset runs");
+  assert.equal(keyframeZoompan([], 60), null);
+  assert.equal(keyframeZoompan([{ frame: 0, property: "scale", value: 2 }], 1), null, "one frame cannot hold a move");
+  assert.equal(keyframeZoompan([{ frame: 0, property: "volume", value: 1 }], 60), null,
+    "a volume curve must not hijack the picture");
+  assert.ok(keyframeVolume([{ frame: 0, property: "volume", value: 0.2 }], 30));
+  assert.equal(keyframeVolume([{ frame: 0, property: "scale", value: 2 }], 30), null);
+});
+
+test("the curve crosses every boundary between the page and ffmpeg", async () => {
+  // THE DEFECT THIS CODEBASE PRODUCES MORE THAN ANY OTHER is a value that exists
+  // on one side of a boundary and never crosses it. Four crossings, each pinned.
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  const save = page.slice(page.indexOf("const saveStoryboard"), page.indexOf("const planProduction"));
+  assert.match(save, /property: "scale", value: from \/ 100/);
+  assert.match(save, /property: "scale", value: to \/ 100/);
+  assert.match(save, /from === to \? undefined/, "equal values send NO curve, so the preset is not pinned flat");
+
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  // Exactly the class of defect the comment above `transition` in this same
+  // mapping records: a field the explicit map silently dropped.
+  assert.match(route, /keyframes: normaliseKeyframes\(o\.keyframes\)/);
+
+  const store = readFileSync(new URL("../src/backend/video-projects.ts", import.meta.url), "utf8");
+  assert.match(store, /keyframes: normaliseKeyframes\(d\.keyframes\)/, "the reader normalises rather than spreading");
+  assert.match(store, /keyframes: normaliseKeyframes\(s\.keyframes\)/, "and so does the writer");
+
+  const director = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  assert.match(director, /keyframes: scene\.keyframes/);
+});
+
+test("a keyframed scene's argv carries the curve, and the preset's does not", async () => {
+  const { sceneArgs } = await import("../src/backend/video-compose.ts");
+  const common = { imagePath: "/tmp/a.png", outputPath: "/tmp/b.mp4", seconds: 3, width: 640, height: 360, fps: 30 };
+  const curved = sceneArgs({ ...common, move: "hold", keyframes: [
+    { frame: 0, property: "scale", value: 1 },
+    { frame: 89, property: "scale", value: 1.6, ease: "ease-out" },
+  ] }).args.join(" ");
+  assert.match(curved, /zoompan=z='if\(lt\(on,/);
+  // A held scene with no curve emits no zoompan at all.
+  const heldArgs = sceneArgs({ ...common, move: "hold" }).args.join(" ");
+  assert.ok(!heldArgs.includes("zoompan"), "a held scene with no curve has no zoompan to ignore");
+
+  // A volume curve reaches -af, and without one the chain is the plain apad.
+  const loud = sceneArgs({ ...common, move: "hold", keyframes: [
+    { frame: 0, property: "volume", value: 0.2 },
+    { frame: 89, property: "volume", value: 1 },
+  ] }).args;
+  assert.match(loud[loud.indexOf("-af") + 1], /^volume='if\(lt\(t,/);
+  const quiet = sceneArgs({ ...common, move: "hold" }).args;
+  assert.equal(quiet[quiet.indexOf("-af") + 1], "apad");
+});
