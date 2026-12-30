@@ -18,6 +18,8 @@ if (typeof window !== "undefined") {
 // growth — never an impossible ranking guarantee. Every score here is a
 // transparent, labelled heuristic computed from inputs, never a promise.
 
+import { OPPORTUNITY_FACTORS, factorConfidence, type OpportunityFactorInputs } from "@/shared/opportunity-factors";
+
 export const HONEST_PROMISE =
   "Continuous competitive optimisation, maximum eligible visibility, and measurable organic revenue growth. No one can guarantee a permanent #1 or first-page ranking — search engines don't guarantee crawling, indexing or serving — so we don't. We make your business the strongest, clearest, most useful answer wherever customers search, and measure the revenue it produces.";
 
@@ -320,40 +322,45 @@ export function classifyIntent(query: string): { intent: string; commercial: boo
 // express it as a BOUNDED, transparent 0–100 heuristic: the mean of the positive
 // drivers, discounted by the mean of the negative drivers. It is a PRIORITY
 // signal, never a ranking promise. Inputs are 0–100 (missing → neutral 50).
-export type OpportunityInputs = {
-  demand?: number; purchaseIntent?: number; conversionProbability?: number; lifetimeValue?: number;
-  rankingFeasibility?: number; authorityPotential?: number; strategicImportance?: number; // positives
-  competition?: number; cost?: number; timeToImpact?: number; // negatives (higher = worse)
-};
+/**
+ * §232: DERIVED from `OPPORTUNITY_FACTORS`, not written out again.
+ * The ten fields were previously declared here, listed again as `positives` and
+ * `negatives` below, listed a third time in the dashboard form, and counted as a
+ * literal `10` for the confidence figure. The literal is what bit: see the header
+ * of `@/shared/opportunity-factors`.
+ */
+export type OpportunityInputs = OpportunityFactorInputs;
 
 const clamp01to100 = (n: unknown) => Math.max(0, Math.min(100, typeof n === "number" && Number.isFinite(n) ? n : 50));
 
 export function opportunityScore(inp: OpportunityInputs): { score: number; confidence: number; drivers: { label: string; value: number; kind: "positive" | "negative" }[] } {
-  const positives = {
-    "Search demand": clamp01to100(inp.demand),
-    "Purchase intent": clamp01to100(inp.purchaseIntent),
-    "Conversion probability": clamp01to100(inp.conversionProbability),
-    "Lifetime value": clamp01to100(inp.lifetimeValue),
-    "Ranking feasibility": clamp01to100(inp.rankingFeasibility),
-    "Authority potential": clamp01to100(inp.authorityPotential),
-    "Strategic importance": clamp01to100(inp.strategicImportance),
+  // §232: EVERY PART OF THIS IS DERIVED FROM `OPPORTUNITY_FACTORS`.
+  // The positives, the negatives, the drivers and the confidence denominator used
+  // to be four hand-written copies of the same ten factors. The copy that bit was
+  // the literal `10`: confidence counted every numeric key in the CALLER'S object,
+  // and this route hands `body.inputs` straight in, so ten real factors plus eight
+  // unknown keys measured 180%.
+  const drivers = OPPORTUNITY_FACTORS.map((f) => ({
+    label: f.label,
+    // A missing factor scores the neutral midpoint rather than zero, so an
+    // unanswered question does not read as a bad answer. `confidence` is what
+    // tells the reader how much of this was actually supplied.
+    value: clamp01to100(inp[f.key]),
+    kind: f.kind,
+  }));
+  const mean = (kind: "positive" | "negative") => {
+    const vals = drivers.filter((d) => d.kind === kind).map((d) => d.value);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
   };
-  const negatives = {
-    "Competition": clamp01to100(inp.competition),
-    "Cost": clamp01to100(inp.cost),
-    "Time to impact": clamp01to100(inp.timeToImpact),
-  };
-  const posMean = Object.values(positives).reduce((a, b) => a + b, 0) / Object.values(positives).length;
-  const negMean = Object.values(negatives).reduce((a, b) => a + b, 0) / Object.values(negatives).length;
+  const posMean = mean("positive");
+  const negMean = mean("negative");
   const score = Math.round((posMean / 100) * (1 - 0.5 * (negMean / 100)) * 100);
-  // Confidence = how many inputs were actually supplied (data completeness).
-  const supplied = Object.values(inp).filter((v) => typeof v === "number" && Number.isFinite(v)).length;
-  const confidence = Math.round((supplied / 10) * 100);
-  const drivers = [
-    ...Object.entries(positives).map(([label, value]) => ({ label, value, kind: "positive" as const })),
-    ...Object.entries(negatives).map(([label, value]) => ({ label, value, kind: "negative" as const })),
-  ];
-  return { score: Math.max(0, Math.min(100, score)), confidence, drivers };
+  return {
+    score: Math.max(0, Math.min(100, score)),
+    // Counted over the factors that exist, never over what the caller sent.
+    confidence: factorConfidence(inp),
+    drivers,
+  };
 }
 
 // §18 — AI Recommendation Readiness. Transparent mean of the readiness components

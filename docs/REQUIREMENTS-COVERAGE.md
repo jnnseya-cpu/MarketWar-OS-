@@ -18937,3 +18937,149 @@ the audit rather than the behaviour of a system today. The 78/100 grade B our ow
 scanner gave `marketwaros.com` is **not** fixed by this section: DMARC `p=none`
 and the CSP `'unsafe-inline'` remain owner-side DNS and header work, so nothing
 added here claims we pass our own scan.
+
+---
+
+## §232 — A score that reported 180% confidence
+
+### How this was found
+
+Continuing the §229 triage. `check:producers` flagged six inputs of
+`search-dominance.opportunityScore` as read-with-no-producer, which is what sent me
+to read the module. The six turned out to be a **false positive of a fifth shape**
+— a typed field populated through an untyped `Record<string, number>` collected
+from a dashboard form — but reading the scorer to establish that found a live
+defect.
+
+### ❗ The defect, reachable over HTTP right now
+
+`opportunityScore` returns a `confidence` figure, and the idea is a good one: *how
+much of this did you actually tell me* is the honest answer to *is this score worth
+anything*. It was computed as:
+
+```
+const supplied = Object.values(inp).filter((v) => typeof v === "number" && Number.isFinite(v)).length;
+const confidence = Math.round((supplied / 10) * 100);
+```
+
+Two faults in two lines. It counts every numeric key the **caller** sent rather
+than the factors that exist, and divides by a typed `10` with **no clamp**.
+`POST /api/search-dominance` passes `body.inputs` straight in. Measured:
+
+```
+all ten supplied      → confidence 100%
+ten + 8 unknown keys  → confidence 180%     <-- over 100
+```
+
+This is the **third appearance of one root cause**: §151 published "32 checks"
+against a code that said 31, §231 recorded `/security` deriving a count correctly
+from the wrong source, and here a count is taken over the wrong set *and* typed.
+Counted correctly, over the wrong thing.
+
+### ❗ And the ten factors were written out four times
+
+The `OpportunityInputs` type; the `positives` and `negatives` objects inside the
+scorer; `SCORE_FIELDS` in the dashboard page; and the literal `10`. Four
+hand-maintained copies of one list — a live breach of *one source of truth per
+concept*. The copy that bit was the one that did not look like a copy.
+
+### ✅ The fix — derive all four from one list
+
+`src/shared/opportunity-factors.ts` (NEW) holds `OPPORTUNITY_FACTORS`, frozen and
+declared `as const` so `key` keeps its literal type. From it:
+
+- **`OpportunityFactorKey`** — the union of the ten, derived
+- **`OpportunityFactorInputs`** — `Partial<Record<OpportunityFactorKey, number>>`;
+  `OpportunityInputs` in the backend is now an alias of it
+- **`suppliedFactors(input)`** — `{ supplied, total, missing }`, counted over the
+  factors and never over the caller's object. It returns both halves because "60%"
+  and "6 of 10" answer different questions, and `missing` names the unanswered
+  factors by label — the difference between *a low score* and *an unanswered
+  question*, which a customer can act on differently
+- **`factorConfidence(input)`** — the percentage, clamped
+- the scorer's `drivers`, `positives`, `negatives` and denominator all come from
+  the list
+- the dashboard **imports that list** instead of keeping `SCORE_FIELDS`
+
+It lives in `shared/` because the layer rules are right: only `src/app/api/**` and
+server files may import `@/backend/*`, so a list the page and the scorer must agree
+on cannot live in the backend module.
+
+A note on a wrong turn, since it is the useful part: the first cut annotated the
+array `readonly OpportunityFactor[]`, which widened `key` to `string` and quietly
+cost the type checking the change was meant to preserve — the ten fields became
+untyped index lookups, and `check:producers` reported them as *dead* rather than
+*produced*. Fixing a bug by deleting the types that would have caught the next one
+is not a fix. The `as const` form plus a `FACTORS_ARE_WELL_FORMED` assignment keeps
+both the literal keys and the shape check.
+
+### Measured, in the function and over the wire
+
+| Input | Before | After |
+|---|---|---|
+| All ten | 100% | 100% |
+| Ten + 8 unknown keys | **180%** | **100%** |
+| Nothing | 0% | 0% |
+| Five of ten | 50% | 50%, naming the five that are missing |
+
+Driven against the running server at `POST /api/search-dominance`: the padded
+payload returns `{"score":72,"confidence":100}` with ten drivers, and the empty one
+returns score 38, confidence 0%, ten drivers.
+
+An unanswered factor still scores the **neutral midpoint, not zero** — otherwise an
+empty form reports a terrible opportunity rather than an unmeasured one, and
+`confidence` is the field that carries that distinction.
+
+### Tests: the scorer had none
+
+Two functions in this repo are called `opportunityScore`. The one in
+`@/shared/trend-score` is well covered; **this one had nothing**, which is how 180%
+survived. `tests/search-dominance.test.mjs` (NEW) adds 6 tests, including hostile
+payloads (200 extra keys, `NaN`, `Infinity`, numeric strings, `null`).
+
+### Mutations
+
+| Mutation | Result |
+|---|---|
+| Restore the count-the-caller's-keys confidence | 2 tests fail |
+| Remove the clamp from `factorConfidence` | **passes — predicted** |
+| A missing factor scores zero instead of the midpoint | 1 test fails |
+| The page keeps its own copy of the ten | 1 test fails |
+
+The second was predicted to pass *before* it was run, and that is the point rather
+than a gap: once the count is taken over the factor list the clamp cannot fire. The
+fix is structural; the clamp is belt-and-braces kept because the figure is shown to
+a customer beside a number they may spend money on.
+
+### Baseline movement
+
+| | §230 | §231 | Now |
+|---|---|---|---|
+| Broken chains | 39 | 39 | **34** |
+| Untriaged | 31 | 31 | **25** |
+
+Five entries left the baseline because the fields are no longer hand-declared, and
+`SearchOpportunity.currentUrl` is triaged: that type is referenced by **nothing** —
+not the route, not the page, not a test. It is a blueprint shape kept under the
+additive-only law, since a declared intent is not a defect and deleting it would
+discard a specification nobody has replaced.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 15 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 20.8s |
+| `tests/search-dominance.test.mjs` | **6 pass** (new) |
+| Real HTTP against the running server | 180% → 100% |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,816 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1548 items |
+
+### What this does NOT fix
+
+The score remains a transparent heuristic over the customer's **own** estimates —
+it does not measure search demand, it arithmetises what someone typed, and the page
+says so. Nothing here makes the Search Dominance engine autonomous; most of
+`ENGINE_MODULES` is still `blueprint` or `connect`, by its own status field.

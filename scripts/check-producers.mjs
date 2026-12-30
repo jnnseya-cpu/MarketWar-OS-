@@ -94,12 +94,14 @@ const BASELINE = {
   "/backend/programmatic-seo.ts BatchInput.comparisons?": "not yet triaged",
   "/backend/roi-engine.ts ReadinessInput.hasLandingPage?": "not yet triaged",
   "/backend/roi-engine.ts ReadinessInput.audienceSpecific?": "not yet triaged",
-  "/backend/search-dominance.ts SearchOpportunity.currentUrl?": "not yet triaged",
-  "/backend/search-dominance.ts OpportunityInputs.lifetimeValue?": "not yet triaged",
-  "/backend/search-dominance.ts OpportunityInputs.rankingFeasibility?": "not yet triaged",
-  "/backend/search-dominance.ts OpportunityInputs.authorityPotential?": "not yet triaged",
-  "/backend/search-dominance.ts OpportunityInputs.strategicImportance?": "not yet triaged",
-  "/backend/search-dominance.ts OpportunityInputs.timeToImpact?": "not yet triaged",
+  // VERIFIED (§232). `SearchOpportunity` is declared in search-dominance.ts and
+  // referenced by NOTHING — not the route, not the page, not a test. It is a
+  // blueprint shape for the opportunity records the engine will store once there
+  // is a store, alongside ENGINE_MODULES' own "blueprint" status. It stays under
+  // the additive-only law: a declared intent is not a defect, and deleting it
+  // would discard a specification nobody has replaced. It becomes a real broken
+  // chain the day something reads it without writing it.
+  "/backend/search-dominance.ts SearchOpportunity.currentUrl?": "blueprint type, referenced by nothing yet — kept as a declared intent, not deleted",
   // VERIFIED (§230). These two are read by `upgradeRecommendation` and there is
   // no counter for either in this build — no storage metering, no campaign
   // registry. `countableUsage` deliberately OMITS them rather than inventing a
