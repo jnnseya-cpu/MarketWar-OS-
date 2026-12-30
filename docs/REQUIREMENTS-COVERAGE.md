@@ -17501,3 +17501,125 @@ here. Drag-to-trim on the timeline remains deliberately absent; the page comment
 that disclaimed keyframes was deleted the moment the renderer caught up, because a
 comment that still denies a shipped feature misleads as surely as a button that
 does nothing.
+
+---
+
+## §221 — Generated footage: the gateway the studio could not reach
+
+### The sixth instance, and the largest
+
+A **complete premium generative video gateway** has been in
+`src/backend/video-gateway.ts` all along:
+
+- **Veo and Sora** with automatic failover between them
+- a **brief reviewer** that refuses a render which would come back wrong
+  *before anything is charged* — words in the frame, too many actions for the
+  seconds available
+- per-provider **segment plans**, live **ACU pricing**, a **job store**
+- **hosted upload** to Storage and **filing in the customer's library**
+
+Reachable at `/api/video-render`. And `grep -rln video-gateway src/` returned five
+files, none of which was the Video Studio's director.
+
+### ❌ And the deeper half: premium was unreachable *by construction*
+
+Joining the gateway was not enough. `routingInputFor` hands the router
+`canGenerateStill: true` for **every** scene — deliberately, and the comment says
+why: *"that is what keeps a keyless production in the cheapest tier instead of
+falling through to paid generation."* So the router always routes to `STILL` or
+`CAMERA_MOTION`, and **premium could never be chosen by inference, however many
+keys were set.**
+
+The router already had the mechanism: a per-scene `override`, which `routeScene`
+refuses when it cannot run rather than silently replacing. So premium is now a
+**decision** — `VideoScene.premiumWanted`, set per scene, carried to the router as
+its override, off by default on every new scene because it is the only thing in
+this studio that costs money per second of output.
+
+### ✅ What was built
+
+| Piece | Detail |
+|---|---|
+| `executableMethods()` | `PREMIUM_GENERATIVE` joins the executable set exactly when the gateway has a key. `EXECUTABLE_METHODS` is unchanged, so every existing caller reads what it always read. |
+| `premiumAvailability()` | Available + why, in the words a customer should read. |
+| `premiumFootage()` | Starts the render through the existing gateway, polls, host-guards and downloads the clip, probes it as real video. |
+| `SceneComposition.videoPath` | The **same** segment contract — exactly W×H at `fps`, `seconds` long to the sample, one audio stream — because a clip that normalised differently could not be stream-copied beside a local scene and the fast concat path would silently stop being available. |
+| `tpad=stop_mode=clone` | A clip shorter than its scene holds its last frame. A black tail is the one thing a customer reads as a broken render. Added to `REQUIRED_FILTERS` (now 22), so a node without it refuses to start. |
+| `VideoScene.premiumNote` | What generated footage did for this scene, whether it worked or fell back — recorded on the scene, because the pass that generates is not the pass that assembles. |
+
+### ✅ The money, which is the real risk here
+
+- **The director never debits.** `startVideoRender` charges once, through
+  `spendAcus`, for the provider call it actually makes. The director records what
+  the gateway says it charged so the production's ledger matches the wallet's. A
+  second debit would be exactly the double-billing the cost controller exists to
+  prevent — and the test strips comments before asserting it, because the
+  director's own prose about billing is not a call.
+- **A premium miss falls back and says so.** The production finishes with the
+  scene rendered locally and a sentence explaining why. A paid feature that
+  quietly did not happen is the complaint this answers.
+- **A render still going hands off instead of falling back.** The gateway's
+  `jobIdFor` is deterministic on (brandId, prompt), so continuing the production
+  finds **the same job** — it is not started again and not charged again. Falling
+  back to a local still would throw away footage already paid for.
+- **Nothing is charged for footage that did not arrive** — measured on the
+  wallet, before and after.
+
+### ❌ Five of my own instruments, four of them repeats
+
+1. **The premium branch read the previous pass's decision.** `renderOneScene`
+   keyed off `scene.animationMethod`, which `runStages` writes **after** a scene
+   renders — so on the pass that chose premium it was usually empty, and it would
+   have fired on the *next* pass after the router had moved on. The defect this
+   codebase produces more than any other, in code I had just written. Now
+   `ctx.methods[scene.id] || scene.animationMethod`.
+2. **`acuBalance` is not a function** — the wallet reads through `getWallet`.
+3. **The debit check matched prose.** `!/spendAcus|debitAcus/` matched three
+   comments explaining how billing works, and failed on correct code.
+4. **The premium-mention count, for the third time.** `premiumAuthorised: `
+   matched the type declaration, then `(true|false|[a-z])` matched `: boolean`,
+   then bare `premiumAuthorised:` matched it again. It now **names what is
+   allowed** — the type declaration, or a read through `active.` — instead of
+   guessing a pattern that excludes it.
+5. **§220's pixel margin was flaky.** The scene frame is seeded from the scene id
+   and `newId` is random, so the two sides were compared on *different pictures*
+   and the margin drifted run to run (0.930 one run, 0.952 the next, against a
+   0.05 threshold). Fixed by pinning the scene id, so both productions paint the
+   same picture and the difference is purely the framing. A threshold that passes
+   on one picture and fails on the next is not a measurement.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| Premium reads the previous pass's decision | **4** driver checks fail |
+| `routingInputFor` stops passing the override | 3 fail — premium unreachable again |
+| `executableMethods()` becomes a constant | **6** fail |
+| A premium miss fails the production instead of falling back | 5 fail |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **248 proven, 0 broken** (222 → 248) |
+| `npm run verify:drivers` | **764 behaviours across 19 drivers, 0 broken** (738 → 764) |
+| `tests/video-studio.test.mjs` | **162 pass, 0 fail** (155 → 162) |
+| Full `npm test` | **2,768 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `probeFilters()` | 22 checked, ok, none missing |
+
+### ⚠️ NOT verified here, and this is the honest statement of it
+
+**No provider call has been made.** There is no `GEMINI_API_KEY` or
+`OPENAI_API_KEY` on this machine, so what is proven is: the gating both ways, the
+gateway's pre-spend refusal reaching the studio as a fallback with its reason, the
+clip→segment normalisation measured against a locally rendered control, the host
+guard, the no-double-charge rule, and the wallet showing nothing taken for footage
+that did not arrive.
+
+**What remains unverified until a key is set on the platform:** a real Veo or Sora
+render returning a clip, the hosted upload URL, and the download of that URL into
+a scene. The code path is the gateway's own, already exercised by
+`/api/video-render`, but the studio's use of it has not met a live provider.

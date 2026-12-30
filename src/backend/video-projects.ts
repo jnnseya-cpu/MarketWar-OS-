@@ -219,6 +219,13 @@ export type VideoScene = {
   actualAcu?: number;
   /** Asset ids this scene depends on. Invalidation walks these (§14). */
   assetIds: string[];
+  /**
+   * What generated footage did for this scene, in the words a customer reads.
+   * Set whether premium succeeded or fell back, because "this scene was rendered
+   * locally because the provider returned nothing" is exactly the sentence that
+   * was missing when a paid feature quietly did not happen.
+   */
+  premiumNote?: string;
   /** Where the rendered segment lives, once it exists. */
   segmentUrl?: string;
   status: SceneStatus;
@@ -234,6 +241,17 @@ export type VideoScene = {
   graphics?: boolean;
   physicalInteraction?: boolean;
   cameraMoveWanted?: boolean;
+  /**
+   * The customer asked for this ONE shot to be generated footage.
+   *
+   * Without it premium is unreachable however many keys are set: the router is
+   * handed `canGenerateStill: true` for every scene — deliberately, because that
+   * is what keeps a keyless production in the cheapest tier — so it will always
+   * route to STILL or CAMERA_MOTION on its own. Premium is a decision, not an
+   * inference, and this is where the decision is recorded. The router still
+   * refuses it when it cannot run, with its own reason.
+   */
+  premiumWanted?: boolean;
 };
 
 export type VideoChapter = { id: string; title: string; order: number };

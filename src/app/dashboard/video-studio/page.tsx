@@ -52,6 +52,8 @@ type Capability = {
   executableMethods: string[];
   prices: { acu: { image: number; llmCall: number; voicePer1000Chars: number; renderPerProcessingMinute: number } };
   narration: { available: boolean; why: string; acuPer1000Chars: number };
+  /** Whether generated footage can run at all, and why — read, never assumed. */
+  premium?: { available: boolean; why: string };
 };
 
 type Budget = {
@@ -126,6 +128,9 @@ const blankScene = (order: number) => ({
   // 130 is pushed 30% in. Equal values mean no keyframes at all and the camera
   // preset above is used instead — one mechanism per scene, never both.
   fromPct: 100, toPct: 100, ease: "ease-out",
+  // Off by default, always. Premium is the only thing in this studio that costs
+  // money per second of output, so it is never on because nobody looked.
+  premiumWanted: false,
   characters: 0, speaks: false, graphics: false, physicalInteraction: false,
   targetSeconds: 4, assetIds: [] as string[],
 });
@@ -531,15 +536,23 @@ export default function VideoStudioPage() {
                 <StatCard label="State" value={active.state.replace(/_/g, " ")} tone={active.state === "COMPLETED" ? "good" : active.state === "FAILED" ? "bad" : "neutral"} />
                 <StatCard label="Scenes" value={String(active.sceneCount)} sub={`${active.aspect} · ${active.quality} · ${active.fps}fps`} />
                 <StatCard label="Authorised" value={`${active.budget.authorisedAcu} ACU`} sub={`${active.budget.actualAcu} spent · ${active.budget.reservedAcu} held`} tone={active.budget.authorisedAcu > 0 ? "neutral" : "warn"} />
-                {/* HONEST, because there is nothing to switch on yet.
-                    `EXECUTABLE_METHODS` is STILL, CAMERA_MOTION and
-                    REUSED_ANIMATION — no premium method is executable, so
-                    authorising premium changes nothing today. This card used to
-                    read "Off · Nothing is billed per second", which is true and
-                    implies the customer merely has not turned it on. A
-                    placeholder presented as a feature is what the studio spec
-                    forbids by name. */}
-                <StatCard label="Premium footage" value="Not available yet" sub="Planned. Every scene here is rendered locally and nothing is billed per second." tone="neutral" />
+                {/* READ, NOT ASSUMED. §219 replaced "Off · nothing is billed per
+                    second" — true, and reading as though the customer merely had
+                    not switched it on — with a flat "Not available yet". That was
+                    honest for one section: §221 joined the studio to the video
+                    gateway that had been in the codebase all along, so whether
+                    premium can run is now a real capability and this card reports
+                    it. Hardcoding either answer would be wrong again. */}
+                <StatCard
+                  label="Premium footage"
+                  value={cap?.premium?.available === false ? "Not available yet" : active.premiumAuthorised ? "Authorised" : "Off"}
+                  sub={cap?.premium?.available === false
+                    ? cap.premium.why
+                    : active.premiumAuthorised
+                      ? "Generated footage is billed per second of output."
+                      : "Every scene is rendered locally and nothing is billed per second."}
+                  tone={cap?.premium?.available === false ? "neutral" : active.premiumAuthorised ? "warn" : "good"}
+                />
               </div>
 
               <div className="rounded-xl border border-slate-200/60 p-4 dark:border-slate-700/60">
@@ -687,6 +700,18 @@ export default function VideoStudioPage() {
                           title="End framing. Leave both at 100% to use the camera move above instead."
                         />
                       </div>
+                      {cap?.premium?.available ? (
+                        <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300" title="Generate this one shot as real footage. Billed per second of output.">
+                          <input
+                            type="checkbox"
+                            checked={d.premiumWanted === true}
+                            onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, premiumWanted: e.target.checked } : x)))}
+                            aria-label={`Generate scene ${i + 1} as real footage`}
+                            className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                          />
+                          <span>Generate</span>
+                        </label>
+                      ) : null}
                       <select
                         value={d.transition}
                         onChange={(e) => setDrafts((prev) => prev.map((x, j) => (j === i ? { ...x, transition: e.target.value } : x)))}

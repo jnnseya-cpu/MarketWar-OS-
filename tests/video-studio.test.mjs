@@ -1932,18 +1932,29 @@ test("the page calls the settings action, with controls for what §216 and §217
   assert.match(page, /saveSettings\(\{ autoApprove:/);
 });
 
-test("premium is NOT offered as a switch, because there is nothing to switch on", async () => {
-  // EXECUTABLE_METHODS is STILL, CAMERA_MOTION and REUSED_ANIMATION — no premium
-  // method is executable, so authorising premium changes nothing today. A
-  // placeholder presented as a completed feature is what the studio spec forbids
-  // by name.
+test("premium is offered only when it can actually run — §219's rule, now capability-driven", async () => {
+  // AS §219 WROTE IT: EXECUTABLE_METHODS is STILL, CAMERA_MOTION and
+  // REUSED_ANIMATION, no premium method was executable, and the card was changed
+  // from "Off · nothing is billed per second" — true, and reading as though the
+  // customer merely had not switched it on — to a flat "Not available yet".
+  //
+  // §221 then joined the studio to the video gateway that had been in the
+  // codebase all along, so premium CAN run, with a key. The rule is unchanged
+  // and the sentence is no longer a constant: the card still refuses to offer
+  // what cannot run, but it now asks instead of assuming.
   const { EXECUTABLE_METHODS } = await import("../src/backend/video-director.ts");
   const { isPremiumMethod } = await import("../src/shared/video-timeline.ts");
-  assert.ok(!EXECUTABLE_METHODS.some((m) => isPremiumMethod(m)));
+  assert.ok(!EXECUTABLE_METHODS.some((m) => isPremiumMethod(m)),
+    "the local-only set still contains nothing premium");
+
   const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /Not available yet/, "the card must say so rather than reading as merely off");
-  // Declared once, in the type the API fills in; never sent.
-  assert.equal((page.match(/premiumAuthorised/g) || []).length, 1);
+  assert.match(page, /Not available yet/, "which is still what it says when premium cannot run");
+  assert.match(page, /cap\?\.premium\?\.available === false/, "but it reads that rather than assuming it");
+  // Still never SENT — only read. Checked by naming what is allowed, because the
+  // type declaration has broken three versions of this assertion.
+  for (const l of page.split("\n").filter((x) => x.includes("premiumAuthorised"))) {
+    assert.ok(/premiumAuthorised: boolean;/.test(l) || /active\.premiumAuthorised/.test(l), l.trim());
+  }
 });
 
 test("a finished production can be re-finished, which the table always claimed", async () => {
@@ -2110,4 +2121,142 @@ test("a keyframed scene's argv carries the curve, and the preset's does not", as
   assert.match(loud[loud.indexOf("-af") + 1], /^volume='if\(lt\(t,/);
   const quiet = sceneArgs({ ...common, move: "hold" }).args;
   assert.equal(quiet[quiet.indexOf("-af") + 1], "apad");
+});
+
+// ---------------------------------------------------------------------------
+// §221 — generated footage. THE SIXTH INSTANCE, and the largest: a complete
+// premium generative video gateway has been in `backend/video-gateway.ts` all
+// along — Veo and Sora with failover, a brief reviewer that refuses a render
+// that would come back wrong before anything is charged, segment plans, live ACU
+// pricing, a job store, hosted upload, library filing — reachable at
+// /api/video-render, and the Video Studio's director did not import it.
+// ---------------------------------------------------------------------------
+
+test("what can execute is a function of configuration, not a constant", async () => {
+  const mod = await import("../src/backend/video-director.ts");
+  const had = process.env.GEMINI_API_KEY;
+  const hadO = process.env.OPENAI_API_KEY;
+  try {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    assert.ok(!mod.executableMethods().includes("PREMIUM_GENERATIVE"),
+      "a method no worker can run must not be offered to the router");
+    const off = mod.premiumAvailability();
+    assert.equal(off.available, false);
+    assert.match(off.why, /video provider key/, "and it says what is missing, not that it is switched off");
+
+    process.env.GEMINI_API_KEY = "test-key";
+    assert.ok(mod.executableMethods().includes("PREMIUM_GENERATIVE"));
+    assert.equal(mod.premiumAvailability().available, true);
+  } finally {
+    if (had) process.env.GEMINI_API_KEY = had; else delete process.env.GEMINI_API_KEY;
+    if (hadO) process.env.OPENAI_API_KEY = hadO; else delete process.env.OPENAI_API_KEY;
+  }
+  // The local-only constant is unchanged, so every existing caller reads what it
+  // always read.
+  assert.deepEqual(mod.EXECUTABLE_METHODS, ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION"]);
+});
+
+test("premium is a decision, carried to the router as its override", async () => {
+  const { routingInputFor } = await import("../src/backend/video-director.ts");
+  const base = {
+    id: "s1", projectId: "p", brandId: "b", order: 0, objective: "", description: "",
+    narration: "", visualPrompt: "", targetSeconds: 3, estimatedAcu: 0, assetIds: [],
+    status: "planned", createdAt: "", updatedAt: "",
+  };
+  // Every scene is handed `canGenerateStill: true` — deliberately, because that
+  // is what keeps a keyless production in the cheapest tier — so the router will
+  // never reach premium by inference. Without the override it is unreachable
+  // however many keys are set.
+  assert.equal(routingInputFor([base])[0].override, undefined);
+  assert.equal(routingInputFor([{ ...base, premiumWanted: true }])[0].override, "PREMIUM_GENERATIVE");
+  assert.equal(routingInputFor([base])[0].assets.canGenerateStill, true);
+});
+
+test("the gateway refuses a brief that would come back wrong, and charges nothing", async () => {
+  const had = process.env.GEMINI_API_KEY;
+  try {
+    process.env.GEMINI_API_KEY = "test-key-no-call-is-made";
+    const { startVideoRender } = await import("../src/backend/video-gateway.ts");
+    // Words in the frame plus four actions in four seconds. The reviewer runs
+    // BEFORE any network call, so this is deterministic and reaches no provider.
+    const job = await startVideoRender({
+      brandId: "brand_test_premium",
+      prompt: "A poster with the words BUY NOW SALE 50% OFF written large across the screen, then a man walks in, then he sits, then he waves",
+      seconds: 4,
+    });
+    assert.equal(job.status, "failed");
+    assert.equal(Number(job.chargedAcu), 0, "nothing may be charged for a render that was never attempted");
+    assert.match(job.note, /words in the picture/i);
+  } finally {
+    if (had) process.env.GEMINI_API_KEY = had; else delete process.env.GEMINI_API_KEY;
+  }
+});
+
+test("a generated clip normalises to exactly what a local scene produces", async () => {
+  const { sceneArgs } = await import("../src/backend/video-compose.ts");
+  const common = { imagePath: "/tmp/a.png", audioPath: "/tmp/a.m4a", seconds: 4, width: 640, height: 360, fps: 30, move: "hold" };
+  const clip = sceneArgs({ ...common, videoPath: "/tmp/clip.mp4", outputPath: "/tmp/o.mp4" }).args;
+  const local = sceneArgs({ ...common, outputPath: "/tmp/o.mp4" }).args;
+
+  // A clip has its own timebase and must not be looped.
+  assert.ok(!clip.includes("-loop"));
+  assert.ok(local.includes("-loop"));
+  // A clip shorter than its scene holds its last frame; a black tail is the one
+  // thing a customer reads as a broken render.
+  assert.match(clip.join(" "), /tpad=stop_mode=clone/);
+  assert.ok(!local.join(" ").includes("tpad"));
+  // The segment contract is otherwise identical — same encoder settings, same
+  // duration cut, same audio normalisation — so the two can still be
+  // stream-copied together.
+  assert.equal(clip[clip.indexOf("-t") + 1], local[local.indexOf("-t") + 1]);
+  assert.equal(clip[clip.indexOf("-r") + 1], local[local.indexOf("-r") + 1]);
+});
+
+test("tpad is required of any render node before it starts", async () => {
+  const src = readFileSync(new URL("../src/backend/video-render-local.ts", import.meta.url), "utf8");
+  assert.match(src, /"tpad"/, "a node without it would fail inside a premium scene's filtergraph");
+});
+
+test("the director never charges for premium itself, and hands off rather than wasting a paid clip", () => {
+  const src = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+  // COMMENTS STRIPPED. The director's own prose explains how billing works, and
+  // matching that prose is not the same as matching a call.
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.ok(!/\b(spendAcus|debitAcus)\(/.test(code),
+    "the gateway charges once, for the provider call it actually makes");
+
+  // A clip still rendering is handed off, not replaced by a local still: the
+  // money is spent and the gateway's job id is deterministic on brand + prompt,
+  // so the next pass finds the same render.
+  assert.match(src, /waiting: true/);
+  assert.match(src, /nothing is charged twice/);
+
+  // THIS pass's routing decision, not the one the previous pass stored.
+  assert.match(src, /ctx\.methods\[scene\.id\] \|\| scene\.animationMethod/);
+
+  // The clip is fetched only from our own storage host — the same guard the
+  // music bed uses, for the same reason.
+  assert.match(src, /musicHostAllowed\(current\.videoUrl\)/);
+});
+
+test("the surface reads whether premium can run instead of carrying a sentence", () => {
+  const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+  assert.match(route, /premium: premiumAvailability\(\)/);
+  assert.match(route, /executableMethods: executableMethods\(\)/);
+  assert.match(route, /premiumWanted: o\.premiumWanted === true/);
+
+  const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /cap\?\.premium\?\.available === false/);
+  // Every mention of premium authorisation is the type the API fills in or a read
+  // of it — never a value sent. Asked by naming what is allowed, because the type
+  // declaration has broken three versions of this check.
+  const lines = page.split("\n").filter((l) => l.includes("premiumAuthorised"));
+  assert.ok(lines.length > 0);
+  for (const l of lines) {
+    assert.ok(/premiumAuthorised: boolean;/.test(l) || /active\.premiumAuthorised/.test(l),
+      `the page sends a premium authorisation: ${l.trim()}`);
+  }
+  // And premium is off by default on every new scene, always.
+  assert.match(page, /premiumWanted: false/);
 });
