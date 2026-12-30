@@ -143,6 +143,32 @@ export type NarrationReport = {
  * somewhere else would otherwise be followed, and that is the whole SSRF bypass
  * in one line.
  */
+/**
+ * Fetch the customer's own video, once, for a repurposed production.
+ *
+ * Deliberately separate from `fetchMusic` rather than generalised into one
+ * "fetch a thing" helper: the ceilings are different by two orders of magnitude,
+ * the failure sentence is different, and a shared helper with a size argument
+ * would be one edit away from letting a 2 GB music bed through. The HOST CHECK is
+ * shared, because that is the part that must never diverge.
+ */
+async function fetchSource(url: string, dir: string): Promise<{ ok: true; path: string } | { ok: false; why: string }> {
+  try {
+    const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(300_000) });
+    if (!res.ok) return { ok: false, why: `The source video could not be read back (HTTP ${res.status}), so it was not used.` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 4096) return { ok: false, why: `The source video was only ${buf.length} bytes, which is not a video, so it was not used.` };
+    if (buf.length > 2 * 1024 * 1024 * 1024) return { ok: false, why: "The source video is larger than this renderer accepts, so it was not used." };
+    const path = join(dir, `source_${randomUUID()}.bin`);
+    await writeFile(path, buf);
+    const pr = await probeFile(path);
+    if (!pr || pr.durationSec <= 0) return { ok: false, why: "The source video could not be read as video, so it was not used." };
+    return { ok: true, path };
+  } catch (e) {
+    return { ok: false, why: `The source video could not be fetched (${(e as Error).message}), so it was not used.` };
+  }
+}
+
 async function fetchMusic(url: string, dir: string): Promise<{ ok: true; path: string } | { ok: false; why: string }> {
   try {
     const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(60_000) });
@@ -481,6 +507,24 @@ async function runStages(
     // stored is not a reason to render a white video.
     || { primary: "#1d4ed8", mood: "dark" as const };
 
+  // ---- THE SOURCE VIDEO, for a repurposed production, fetched ONCE.
+  //
+  // Every scene in a repurpose cuts a piece out of the SAME file, so fetching it
+  // per scene would download a customer's 200 MB upload forty times. The local
+  // copy lives in this pass's work directory and is passed down with the frame
+  // and the palette.
+  let sourcePath: string | undefined;
+  let sourceNote: string | undefined;
+  if (project.sourceUrl) {
+    if (!musicHostAllowed(project.sourceUrl)) {
+      sourceNote = "The source video is hosted somewhere this platform does not fetch from, so it was not used.";
+    } else {
+      const got = await fetchSource(project.sourceUrl, dir);
+      if (got.ok) sourcePath = got.path;
+      else sourceNote = got.why;
+    }
+  }
+
   // ---- scenes whose rendered file is GONE. Recover before deciding what is left.
   //
   // THE CASE THIS HANDLES. A render container dies mid-production and a
@@ -567,7 +611,7 @@ async function runStages(
     let spent = 0;
     for (const scene of batch) {
       const n = scenes.findIndex((s) => s.id === scene.id) + 1;
-      const r = await renderOneScene(scene, { dir, project, frame, fps, palette, methods, opts: sceneOpts }, sceneAcu[scene.id] ?? 0);
+      const r = await renderOneScene(scene, { dir, project, sourcePath, frame, fps, palette, methods, opts: sceneOpts }, sceneAcu[scene.id] ?? 0);
       // A SCENE WAITING ON A PROVIDER HAS NOT FAILED. The clip is being generated
       // and has already been paid for; marking the scene failed here would throw
       // that away, and the next pass finds the SAME job (the gateway's job id is
@@ -652,6 +696,8 @@ type SceneRenderCtx = {
   /** The production itself — the premium branch needs its brand, aspect and
    *  quality, and whether its customer authorised paid footage at all. */
   project: VideoProject;
+  /** The downloaded source video, for a repurposed production. Fetched once. */
+  sourcePath?: string;
   frame: { width: number; height: number };
   fps: number;
   palette: NonNullable<ProduceOptions["palette"]>;
@@ -810,7 +856,14 @@ async function renderOneScene(
   //     it. AFTER the duration is measured, because the provider is asked for a
   //     length and the narration is what decides that — asking first would
   //     generate a clip the scene then has to cut.
+  // 2a. THE CUSTOMER'S OWN FOOTAGE, for a repurposed production. This scene's
+  //     piece of it, taken from the one copy the production downloaded.
   let videoPath: string | undefined;
+  let sourceStartSeconds: number | undefined;
+  if (ctx.sourcePath && typeof scene.sourceStartSeconds === "number" && scene.sourceStartSeconds >= 0) {
+    videoPath = ctx.sourcePath;
+    sourceStartSeconds = scene.sourceStartSeconds;
+  }
   let premiumNote: string | undefined;
   let premiumAcu = 0;
   // THIS PASS'S ROUTING DECISION, not the one stored on the scene. `methods` is
@@ -820,7 +873,10 @@ async function renderOneScene(
   // would have meant premium never fired on the pass that chose it, and then
   // fired on the next one after the router had already moved on.
   const routed: AnimationMethod | undefined = ctx.methods[scene.id] || scene.animationMethod;
-  if (routed && isPremiumMethod(routed) && ctx.project.premiumAuthorised) {
+  // A REPURPOSED SCENE IS NOT GENERATED. The customer already supplied the
+  // picture; paying a provider to invent a different one would be spending money
+  // to throw their footage away.
+  if (!videoPath && routed && isPremiumMethod(routed) && ctx.project.premiumAuthorised) {
     const got = await premiumFootage(scene, ctx.project, dir, seconds);
     if (got.ok) {
       videoPath = got.path;
@@ -840,6 +896,12 @@ async function renderOneScene(
   const move: CameraMove = videoPath
     ? "hold"
     : isCameraMove(scene.cameraMove) ? scene.cameraMove : "ken_burns";
+  // The duration of a repurposed scene is the SHOT's, not the narration's: the
+  // whole point is to keep the customer's own cut. A scene that stretched to fit
+  // a voiceover would re-time footage they already approved.
+  if (videoPath && ctx.sourcePath && typeof scene.sourceStartSeconds === "number" && !audioPath) {
+    seconds = Math.max(0.3, scene.targetSeconds);
+  }
 
   const outPath = join(dir, `seg_${String(scene.order).padStart(4, "0")}_${scene.id}.mp4`);
   const { args } = sceneArgs({
@@ -847,6 +909,10 @@ async function renderOneScene(
     // The clip when there is one, and the still is still there as the fallback
     // the composition type documents.
     videoPath,
+    // WHERE IN IT. Without this line every scene of a repurposed video would be
+    // the same opening shot — the file would be fetched, the trim points stored,
+    // the composer able to seek, and the offset never handed over.
+    sourceStartSeconds,
     audioPath,
     outputPath: outPath,
     width: frame.width,

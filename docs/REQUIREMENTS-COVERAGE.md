@@ -17623,3 +17623,133 @@ that did not arrive.
 render returning a clip, the hosted upload URL, and the download of that URL into
 a scene. The code path is the gateway's own, already exercised by
 `/api/video-render`, but the studio's use of it has not met a live provider.
+
+---
+
+## §222 — Repurpose: the customer's own video, re-cut
+
+### The mode, and why this one needed building
+
+`repurpose_video` is **mode L** of §04's twelve, declared **Phase 3** by
+`modePhase` and not in `BUILDABLE_MODES`. Of the three modes marked Phase 3 —
+`business_explainer`, `product_advert`, `repurpose_video` — it is the **only one
+that needed capability rather than a different storyboard shape**. The other two
+are structural variations on `marketing_video` and `educational`; making them
+buildable without a genuinely different production would be three names for one
+feature, which is both the "one source of truth per concept" rule and §43's
+placeholder-button rule. Re-cutting a video the customer already has is a
+different thing.
+
+### ✅ There is no AI anywhere in it
+
+| Piece | What it is |
+|---|---|
+| `detectCuts()` | `select='gt(scene,T)'` scores each frame against the one before it; `metadata=print` writes the timestamp of every frame above the threshold. **Measured on a three-shot source joined at 3s and 6s: it returns exactly 3 and 6.** |
+| `planShots()` | Arithmetic, in `shared/` so it can be tested without rendering a video. |
+| `sourceStartSeconds` | `-ss` **before** `-i` — accurate because the stream is always re-encoded here, and it means a long source is not decoded from the beginning for every scene cut out of it. |
+
+A repurposed video costs **CPU and nothing else**. That is the commercial point of
+the mode, and it is why the planner lives next to the detector rather than behind
+a provider.
+
+### ✅ The planner's three rules, each because its absence makes a bad video
+
+- **A shot under 1.2s is merged forward.** A detector fires on a flash, a whip pan
+  or a one-frame dissolve, and a 0.2s scene in a finished cut reads as a glitch.
+  A short *last* shot merges backwards, having nothing after it to absorb.
+- **A shot over 12s is split into equal pieces.** One eight-minute take is a real
+  answer from the detector and a useless storyboard — the customer cannot caption
+  or reorder what is a single scene. The last piece takes the remainder, so
+  rounding loses no tail: a 30s take splits to exactly 30s.
+- **Capped at 40 shots.** A threshold set too low turns grain into cuts; 400
+  detected cuts yield 40 scenes, not 400.
+
+Hostile input is dropped rather than corrected to a guess: a cut past the end,
+before the start, duplicated, `NaN`, a string or `null`. A zero or negative
+duration yields no shots rather than a divide by zero.
+
+### ✅ Proven in pixels, which is the check that mattered
+
+Three shots of three unmistakable colours, joined at 3s and 6s:
+
+| Scene | Starts at | Rendered colour |
+|---|---|---|
+| 1 | 0s | **GREEN** |
+| 2 | 3s | **RED** |
+| 3 | 6s | **BLUE** |
+
+Without this, a trim point could be stored, validated, seekable and never handed
+to the composer — **every scene would be the opening shot and every structural
+check would still have passed.** That is the defect class this codebase produces
+more than any other, and it is why the proof is a colour and not a string match.
+
+### ✅ The guards, all reusing what exists
+
+- A source video is **host-guarded with the same `musicHostAllowed`** used for the
+  music bed and the generated clip. Two host checks that could disagree is how one
+  of them ends up weaker.
+- Refused **at the door** with `musicRefusal`, not stored to fail at render time.
+- The action refuses a production that is not a Repurpose, and refuses where
+  ffmpeg cannot run rather than reporting "no shots".
+- The scene ceiling is `MAX_SCENES_PER_WRITE` — the store's own number, not a
+  second one.
+- The downloaded copy is deleted in a `finally`.
+- The production downloads the source **once**, not once per scene; a 200 MB
+  upload must not be fetched forty times.
+- **A repurposed scene is never also generated.** Paying a provider to invent a
+  shot the customer already supplied would be spending money to throw their
+  footage away.
+- The duration of a repurposed scene is the **shot's**, not the narration's: a
+  scene that stretched to fit a voiceover would re-time footage they approved.
+
+### ❌ Two instruments of mine, one of them the recurring kind
+
+1. **"Every scene carries a trim point"** failed on the opening shot, which starts
+   at 0 and has nothing to seek to. The code was right.
+2. **The hand-over check matched a bare identifier.** `/sourceStartSeconds,/`
+   anywhere in the file would also match the local variable's declaration. The
+   pixel proof exercises the composer *directly* — the director's own path fetches
+   from storage, which cannot be done here — so that one string is all that stands
+   between a correct composer and every scene being the opening shot. It now
+   slices the `sceneArgs` call and asserts inside it, and a surgical removal of
+   just that line from just that call now fails.
+
+### Mutations run, all of which bit
+
+| Mutation | Result |
+|---|---|
+| The director stops handing over the offset | fails (and still fails when removed from the call alone) |
+| The planner stops merging flash frames | fails |
+| The planner stops splitting long takes | fails |
+| Premium allowed to overwrite repurposed footage | fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **276 proven, 0 broken** (248 → 276) |
+| `npm run verify:drivers` | **792 behaviours across 19 drivers, 0 broken** (764 → 792) |
+| `tests/video-studio.test.mjs` | **167 pass, 0 fail** (162 → 167) |
+| Full `npm test` | **2,773 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### ⚠️ Not verified here
+
+The **fetch of the source from storage** has not run: `musicHostAllowed` admits
+only `firebasestorage.googleapis.com`, which cannot be served from this machine,
+and there is no storage bucket configured. This is the same declared gap as the
+music bed's live fetch. Everything either side of that fetch is proven — the
+upload path (`/api/brand-assets` already accepts `video/mp4`, `webm` and
+`quicktime`), the door's guards, the detector, the planner, the trim, and the
+pixels.
+
+### Phase 3, as it now stands
+
+`business_explainer` and `product_advert` remain not buildable **on purpose**:
+neither needs a capability that is missing, and making them buildable without a
+genuinely different production shape would be the placeholder §43 forbids. What
+each should actually *be*, as a shape distinct from `marketing_video`, is the open
+product question — recorded here rather than answered by adding two names to a
+list.

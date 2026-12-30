@@ -295,6 +295,43 @@ export async function measureLoudness(path: string): Promise<{ lufs: number | nu
   return parseLoudness(`${r.stderr}\n${r.stdout}`);
 }
 
+/**
+ * FIND THE CUTS IN A CUSTOMER'S OWN VIDEO.
+ *
+ * This is the whole of the Repurpose Engine's intelligence and there is no AI in
+ * it: `select='gt(scene,T)'` scores each frame against the one before it and
+ * `metadata=print` writes the timestamp of every frame that scores above the
+ * threshold. Measured on a three-shot source joined at 2s and 4s, it returns
+ * exactly 2 and 4 — no provider, no key, no per-scene charge beyond CPU.
+ *
+ * An empty array is "one continuous shot", which is a real answer about a real
+ * video. Null is "could not tell" — the distinction `measureBlack` already draws
+ * and the one that stops a failed probe from being reported as a finding.
+ */
+export async function detectCuts(
+  path: string,
+  threshold = 0.3,
+): Promise<number[] | null> {
+  // Clamped, because it reaches a filtergraph expression. 0 would mark every
+  // frame a cut and 1 could never be exceeded.
+  const t = Math.min(0.95, Math.max(0.05, Number(threshold) || 0.3));
+  const r = await run(FFMPEG, [
+    "-hide_banner", "-nostdin", "-i", path,
+    "-filter_complex", `select='gt(scene,${t.toFixed(2)})',metadata=print:file=-`,
+    "-f", "null", "-",
+  ], 600_000);
+  if (!r.ok) return null;
+  const out: number[] = [];
+  for (const line of `${r.stdout}\n${r.stderr}`.split("\n")) {
+    const m = /pts_time:([0-9]+(?:\.[0-9]+)?)/.exec(line);
+    if (m) {
+      const at = Number(m[1]);
+      if (Number.isFinite(at) && at > 0) out.push(Math.round(at * 1000) / 1000);
+    }
+  }
+  return Array.from(new Set(out)).sort((a, b) => a - b);
+}
+
 /** Measure black frames. Null means "could not tell", never "none". */
 export async function measureBlack(path: string): Promise<number | null> {
   const r = await run(FFMPEG, blackDetectArgs(path), 300_000);

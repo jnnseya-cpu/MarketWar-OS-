@@ -56,6 +56,13 @@ type Capability = {
   premium?: { available: boolean; why: string };
 };
 
+type RepurposeResult = {
+  sourceSeconds: number;
+  cuts: number[];
+  scenes: number;
+  summary: string;
+};
+
 type Budget = {
   estimatedAcu: number; authorisedAcu: number; reservedAcu: number;
   actualAcu: number; savedByReuseAcu: number;
@@ -159,6 +166,7 @@ export default function VideoStudioPage() {
   // OFF by default, unlike captions: a bed under a corporate explainer that did
   // not ask for one is a defect, and the platform ships no track to default to.
   const [musicUrl, setMusicUrl] = useState("");
+  const [repurposed, setRepurposed] = useState<RepurposeResult | null>(null);
   const [musicName, setMusicName] = useState("");
   const [authoriseAcu, setAuthoriseAcu] = useState("");
 
@@ -288,6 +296,35 @@ export default function VideoStudioPage() {
     if (!hosted) throw new Error("The track uploaded but storage is not configured, so there is no hosted URL to use.");
     await call("settings", { projectId: active.id, musicUrl: hosted });
     await refreshList();
+    await openProject(active.id);
+  });
+
+  // ---- THE REPURPOSE PASS. Upload the customer's own video, find its shot
+  //      changes, and write a storyboard from them. The cuts are measured with
+  //      ffmpeg and nothing else: no AI, no provider, no charge beyond CPU.
+  const repurpose = (file: File) => guard("repurpose", async () => {
+    if (!active) return;
+    if (file.size > 24 * 1024 * 1024) {
+      throw new Error("That video is over 24 MB. Trim it or export it smaller — a longer source needs the upload path on the render host.");
+    }
+    const dataUrl = await new Promise<string>((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result));
+      r.onerror = () => rej(new Error("That file could not be read."));
+      r.readAsDataURL(file);
+    });
+    const up = await authedFetch("/api/brand-assets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ brandId, assetType: "source-video", dataUrl, fileName: file.name }),
+    });
+    const upBody = (await up.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!up.ok) throw new Error(String(upBody.error || "That video could not be uploaded."));
+    const hosted = typeof upBody.hostedUrl === "string" ? upBody.hostedUrl : "";
+    if (!hosted) throw new Error("The video uploaded but storage is not configured, so there is no hosted URL to re-cut from.");
+
+    const found = (await call("repurpose", { projectId: active.id, sourceUrl: hosted })) as unknown as RepurposeResult;
+    setRepurposed(found);
     await openProject(active.id);
   });
 
@@ -554,6 +591,29 @@ export default function VideoStudioPage() {
                   tone={cap?.premium?.available === false ? "neutral" : active.premiumAuthorised ? "warn" : "good"}
                 />
               </div>
+
+              {active.mode === "repurpose_video" ? (
+                <div className="rounded-xl border border-slate-200/60 p-4 dark:border-slate-700/60">
+                  <h3 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Your own video, re-cut</h3>
+                  <p className="mb-3 text-[11px] text-slate-500 dark:text-slate-400">
+                    Upload it and we find its shot changes, then turn each shot into a scene you can caption, reorder and re-brand.
+                    The shots are measured, not guessed, and finding them costs nothing.
+                  </p>
+                  <input
+                    type="file"
+                    accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+                    disabled={busy === "repurpose"}
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) void repurpose(f); }}
+                    className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200 dark:text-slate-300 dark:file:bg-slate-700 dark:file:text-slate-100"
+                  />
+                  {busy === "repurpose" ? (
+                    <p className="mt-2 text-[11px] text-slate-500">Reading the video and measuring its shots…</p>
+                  ) : null}
+                  {repurposed ? (
+                    <p className="mt-2 text-xs font-semibold text-emerald-600 dark:text-emerald-400">{repurposed.summary}</p>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="rounded-xl border border-slate-200/60 p-4 dark:border-slate-700/60">
                 <h3 className="mb-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">How this production is finished</h3>
