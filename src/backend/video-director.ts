@@ -50,7 +50,7 @@ import {
 } from "@/backend/video-projects";
 import { estimateProduction, reserve, settle, release, refundSpend, fitsAuthorisation, premiumPerSecondAcu, type SceneCostInput } from "@/backend/video-budget";
 import { routeProduction, type SceneRequirement, type SceneAssets } from "@/shared/animation-router";
-import { type AnimationMethod } from "@/shared/video-timeline";
+import { type AnimationMethod, isPremiumMethod } from "@/shared/video-timeline";
 import {
   sceneArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
   transitionPlan, hasRealTransition, assembledSeconds,
@@ -61,6 +61,10 @@ import { renderTo, probeFile, measureLoudness, measureBlack, renderCapability } 
 import { runQc, type QcReport } from "@/backend/video-qc";
 import type { StudioQuality } from "@/shared/video-timeline";
 import { narrateScenes, type NarrationSettings } from "@/backend/video-narration";
+// REUSED, NOT REBUILT. Everything about talking to a video provider — the key
+// chain, the failover, the brief reviewer, the pricing, the job store, the
+// hosted upload — already exists here and is exercised by /api/video-render.
+import { startVideoRender, getVideoRender, videoGatewayConfigured } from "@/backend/video-gateway";
 import type { Spender } from "@/backend/wallet";
 import { musicHostAllowed, musicRefusal } from "@/shared/video-music";
 import { paletteFromIdentity, paletteNote, type VideoPalette, type PaletteChoice } from "@/shared/video-palette";
@@ -84,6 +88,35 @@ export const SCENES_PER_PASS = Number(process.env.VIDEO_SCENES_PER_PASS || 8);
  * moved, which is worse than refusing it at the door.
  */
 export const EXECUTABLE_METHODS: AnimationMethod[] = ["STILL", "CAMERA_MOTION", "REUSED_ANIMATION"];
+
+/**
+ * What this build can execute RIGHT NOW, which is not a constant.
+ *
+ * THE SIXTH INSTANCE of this codebase's defining defect, and the largest: a
+ * complete premium generative video gateway has been in `backend/video-gateway.ts`
+ * all along — Veo and Sora with automatic failover, a brief reviewer that refuses
+ * a render that would come back wrong before anything is charged, per-provider
+ * segment plans, live ACU pricing, a job store, hosted upload and filing in the
+ * customer's library — reachable at `/api/video-render`, and the Video Studio did
+ * not import it. `grep -rln video-gateway src/` returned five files and none of
+ * them was the director.
+ *
+ * So PREMIUM_GENERATIVE is executable exactly when that gateway has a key. The
+ * comment above still holds for the other six methods: a method offered to the
+ * router that no worker can run is a promise broken after the money moved.
+ */
+export function executableMethods(): AnimationMethod[] {
+  return videoGatewayConfigured()
+    ? [...EXECUTABLE_METHODS, "PREMIUM_GENERATIVE"]
+    : [...EXECUTABLE_METHODS];
+}
+
+/** Why premium is or is not on offer, in the words a customer should read. */
+export function premiumAvailability(): { available: boolean; why: string } {
+  return videoGatewayConfigured()
+    ? { available: true, why: "Generated footage is available. It is billed per second of output and only on scenes you authorise." }
+    : { available: false, why: "Generated footage needs a video provider key on the platform. Until then every scene is rendered locally and nothing is billed per second." };
+}
 
 /** What the narration pass did, reported whatever the production's outcome. */
 export type NarrationReport = {
@@ -144,6 +177,8 @@ export type DirectorOutcome =
       palette?: VideoPalette & { source: IdentitySource; skipped: { hex: string; why: string }[] };
       /** Why there is no music bed, when one was asked for and not used. */
       musicNote?: string;
+      /** One line per scene that asked for generated footage, worked or not. */
+      premiumNotes?: string[];
     }
   | { status: "paused_for_funds"; shortfallAcu: number; message: string }
   | { status: "blocked"; reason: string; message: string }
@@ -218,6 +253,13 @@ export function routingInputFor(scenes: VideoScene[]): RouterInput[] {
       // cheapest tier instead of falling through to paid generation.
       canGenerateStill: true,
     },
+    // THE CUSTOMER'S OWN CHOICE for this one shot, handed to the router as its
+    // override. Everything above routes a scene to the cheapest thing that
+    // satisfies it, which is exactly right and is also why premium could never
+    // be reached by inference. `routeScene` refuses an override it cannot run
+    // rather than silently replacing it, so an unaffordable or unconfigured
+    // request comes back as a refusal with a reason instead of a surprise.
+    override: s.premiumWanted === true ? ("PREMIUM_GENERATIVE" as AnimationMethod) : undefined,
   }));
 }
 
@@ -280,7 +322,7 @@ export async function produce(opts: ProduceOptions): Promise<DirectorOutcome> {
     // ONLY what this build can genuinely execute. Listing a method here that no
     // worker can run is how a production gets routed to something that then
     // fails at the renderer, which is a promise broken after the money moved.
-    available: EXECUTABLE_METHODS,
+    available: executableMethods(),
     quality: project.qualityMode,
     premiumAuthorised: project.premiumAuthorised,
     remainingBudgetAcu: Math.max(0, project.budget.authorisedAcu - project.budget.actualAcu - project.budget.reservedAcu),
@@ -525,7 +567,25 @@ async function runStages(
     let spent = 0;
     for (const scene of batch) {
       const n = scenes.findIndex((s) => s.id === scene.id) + 1;
-      const r = await renderOneScene(scene, { dir, frame, fps, palette, methods, opts: sceneOpts }, sceneAcu[scene.id] ?? 0);
+      const r = await renderOneScene(scene, { dir, project, frame, fps, palette, methods, opts: sceneOpts }, sceneAcu[scene.id] ?? 0);
+      // A SCENE WAITING ON A PROVIDER HAS NOT FAILED. The clip is being generated
+      // and has already been paid for; marking the scene failed here would throw
+      // that away, and the next pass finds the SAME job (the gateway's job id is
+      // deterministic on brand and prompt) rather than starting a second one.
+      if (!r.ok && r.waiting) {
+        // What is settled is what was actually rendered on this pass, and the
+        // rest of the hold stays held for the scenes still to come.
+        await settle(project.id, project.brandId, share, spent + narrationAcu, 0);
+        await patchScene(project.id, scene.id, project.brandId, { status: "planned", error: r.error });
+        await patchProject(project.id, project.brandId, { state: "QUEUED" });
+        return {
+          status: "rendered_scenes",
+          done: Math.max(0, batch.findIndex((b) => b.id === scene.id)),
+          remaining: pending.length - Math.max(0, batch.findIndex((b) => b.id === scene.id)),
+          message: `Scene ${n} is still being generated by the video provider. Continue the production and it will pick up the same render — nothing is charged twice.`,
+          narration: narrationReport,
+        };
+      }
       if (!r.ok) {
         // Nothing reached a provider, so nothing is owed for this scene.
         await release(project.id, project.brandId, share - spent);
@@ -542,6 +602,9 @@ async function runStages(
         actualSeconds: r.seconds,
         actualAcu: r.acu,
         animationMethod: methods[scene.id] || "STILL",
+        // Recorded on the scene rather than only returned, because the pass that
+        // produced it is not the pass that writes the finished message.
+        premiumNote: r.premium,
       });
     }
     await settle(project.id, project.brandId, share, spent + narrationAcu, 0);
@@ -586,6 +649,9 @@ async function setStage(project: VideoProject, to: VideoProject["state"]): Promi
 
 type SceneRenderCtx = {
   dir: string;
+  /** The production itself — the premium branch needs its brand, aspect and
+   *  quality, and whether its customer authorised paid footage at all. */
+  project: VideoProject;
   frame: { width: number; height: number };
   fps: number;
   palette: NonNullable<ProduceOptions["palette"]>;
@@ -593,11 +659,124 @@ type SceneRenderCtx = {
   opts: ProduceOptions;
 };
 
+/** How long one invocation will wait for a provider before handing off. */
+const PREMIUM_POLL_MS = 150_000;
+const PREMIUM_POLL_EVERY_MS = 6_000;
+/** A generated clip of a few seconds. Anything outside this is not that. */
+const PREMIUM_MIN_BYTES = 2048;
+const PREMIUM_MAX_BYTES = 96 * 1024 * 1024;
+
+type PremiumFootage =
+  | { ok: true; path: string; acu: number; note: string }
+  | { ok: false; note: string; waiting?: true };
+
+/**
+ * Get generated footage for one scene, through the gateway that already exists.
+ *
+ * THE EFFORT LAW, as `ai-effort.ts` states it rather than as it is often
+ * paraphrased: there is no cap on how long the work runs, and an invocation is
+ * not the work. `jobIdFor` in the gateway is DETERMINISTIC on (brandId, prompt),
+ * so a scene whose render is still going when this invocation runs out finds THE
+ * SAME JOB when the production is continued — it is not started again and it is
+ * not charged again. That is why `waiting` hands off instead of falling back: a
+ * local still would throw away footage the customer has already paid for.
+ *
+ * NOTHING IS CHARGED HERE. `startVideoRender` debits once, through `spendAcus`,
+ * for the provider call it actually makes; this records what the gateway says it
+ * charged so the production's ledger matches the wallet's. A second debit here is
+ * exactly the double-billing the cost controller exists to prevent.
+ */
+async function premiumFootage(
+  scene: VideoScene,
+  project: VideoProject,
+  dir: string,
+  seconds: number,
+): Promise<PremiumFootage> {
+  const prompt = (scene.visualPrompt || scene.description || scene.objective || "").trim();
+  if (!prompt) return { ok: false, note: "this scene has nothing to generate from, so it was rendered locally" };
+
+  let job;
+  try {
+    job = await startVideoRender({
+      brandId: project.brandId,
+      prompt,
+      seconds: Math.max(1, Math.round(seconds)),
+      aspect: project.aspect,
+      resolution: project.quality,
+      // The studio's own spender, so staff renders are not billed to a customer
+      // — the same rule the gateway already applies on its own route.
+      spender: null,
+    });
+  } catch (e) {
+    return { ok: false, note: `generated footage could not be started (${(e as Error).message}), so this scene was rendered locally` };
+  }
+
+  // A brief the reviewer refused, or no key at all. Both are honest terminal
+  // states that cost nothing, and both mean this scene renders locally.
+  if (job.status === "demo") return { ok: false, note: "generated footage is not configured, so this scene was rendered locally" };
+  if (job.status === "failed") return { ok: false, note: `generated footage was not produced — ${job.note || "the provider returned nothing"} — so this scene was rendered locally` };
+
+  const deadline = Date.now() + PREMIUM_POLL_MS;
+  let current = job;
+  while (current.status === "rendering" && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, PREMIUM_POLL_EVERY_MS));
+    const next = await getVideoRender(current.jobId);
+    if ("error" in next) return { ok: false, note: `the render job was lost (${next.error}), so this scene was rendered locally` };
+    current = next;
+  }
+
+  if (current.status === "rendering") {
+    return {
+      ok: false,
+      waiting: true,
+      note: "the provider is still generating this scene's footage — continue the production and it will pick up the same render, with nothing charged twice",
+    };
+  }
+  if (current.status !== "ready" || !current.videoUrl) {
+    return { ok: false, note: `generated footage did not arrive — ${current.note || "no clip was returned"} — so this scene was rendered locally` };
+  }
+
+  // THE SAME HOST GUARD THE MUSIC BED USES, and for the same reason: the gateway
+  // hosts a finished clip on our own storage, so a URL that is anywhere else is
+  // not a clip of ours and this fetch is not going to it.
+  if (!musicHostAllowed(current.videoUrl)) {
+    return { ok: false, note: "the generated clip was hosted somewhere this platform does not fetch from, so this scene was rendered locally" };
+  }
+
+  try {
+    const res = await fetch(current.videoUrl, { signal: AbortSignal.timeout(120_000) });
+    if (!res.ok) return { ok: false, note: `the generated clip could not be downloaded (HTTP ${res.status}), so this scene was rendered locally` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < PREMIUM_MIN_BYTES) return { ok: false, note: `the generated clip was only ${buf.length} bytes, which is not a video, so this scene was rendered locally` };
+    if (buf.length > PREMIUM_MAX_BYTES) return { ok: false, note: "the generated clip was larger than this renderer accepts, so this scene was rendered locally" };
+    const path = join(dir, `premium_${randomUUID()}.mp4`);
+    await writeFile(path, buf);
+    // IT HAS TO BE READABLE BY FFMPEG, not merely downloaded. A clip that probes
+    // as nothing would fail inside the scene render with a filtergraph error
+    // instead of here with a sentence.
+    const pr = await probeFile(path);
+    if (!pr || pr.durationSec <= 0) {
+      return { ok: false, note: "the generated clip could not be read back as video, so this scene was rendered locally" };
+    }
+    return {
+      ok: true,
+      path,
+      acu: Math.max(0, Math.round(Number(current.chargedAcu) || 0)),
+      note: `${pr.durationSec.toFixed(1)}s of generated footage from ${current.provider}`,
+    };
+  } catch (e) {
+    return { ok: false, note: `the generated clip could not be fetched (${(e as Error).message}), so this scene was rendered locally` };
+  }
+}
+
 async function renderOneScene(
   scene: VideoScene,
   ctx: SceneRenderCtx,
   costAcu: number,
-): Promise<{ ok: true; path: string; seconds: number; acu: number } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; path: string; seconds: number; acu: number; premium?: string }
+  | { ok: false; error: string; waiting?: true }
+> {
   const { dir, frame, fps, palette, opts } = ctx;
 
   // 1. The picture. Deterministic from the scene id, so a re-render of this scene
@@ -627,12 +806,47 @@ async function renderOneScene(
     seconds = estimateSceneSeconds(scene.narration);
   }
 
+  // 2b. GENERATED FOOTAGE, when the router chose it and the customer authorised
+  //     it. AFTER the duration is measured, because the provider is asked for a
+  //     length and the narration is what decides that — asking first would
+  //     generate a clip the scene then has to cut.
+  let videoPath: string | undefined;
+  let premiumNote: string | undefined;
+  let premiumAcu = 0;
+  // THIS PASS'S ROUTING DECISION, not the one stored on the scene. `methods` is
+  // computed by `routeProduction` in `produce()` and written onto the scene only
+  // AFTER it renders, so `scene.animationMethod` on the way in is the PREVIOUS
+  // pass's answer — on the first pass, usually nothing at all. Reading it here
+  // would have meant premium never fired on the pass that chose it, and then
+  // fired on the next one after the router had already moved on.
+  const routed: AnimationMethod | undefined = ctx.methods[scene.id] || scene.animationMethod;
+  if (routed && isPremiumMethod(routed) && ctx.project.premiumAuthorised) {
+    const got = await premiumFootage(scene, ctx.project, dir, seconds);
+    if (got.ok) {
+      videoPath = got.path;
+      premiumAcu = got.acu;
+      premiumNote = got.note;
+    } else if (got.waiting) {
+      // NOT a local fallback. The money is already spent and the clip is coming.
+      return { ok: false, error: got.note, waiting: true };
+    } else {
+      premiumNote = got.note;
+    }
+  }
+
   // 3. The move. Only a move this build actually performs.
-  const move: CameraMove = isCameraMove(scene.cameraMove) ? scene.cameraMove : "ken_burns";
+  //    A generated clip has its own motion, so a camera move on top of it is two
+  //    moves fighting; the clip is held and its own motion is the shot.
+  const move: CameraMove = videoPath
+    ? "hold"
+    : isCameraMove(scene.cameraMove) ? scene.cameraMove : "ken_burns";
 
   const outPath = join(dir, `seg_${String(scene.order).padStart(4, "0")}_${scene.id}.mp4`);
   const { args } = sceneArgs({
     imagePath: pngPath,
+    // The clip when there is one, and the still is still there as the fallback
+    // the composition type documents.
+    videoPath,
     audioPath,
     outputPath: outPath,
     width: frame.width,
@@ -656,7 +870,13 @@ async function renderOneScene(
   if (Math.abs(r.probe.durationSec - seconds) > 0.5) {
     return { ok: false, error: `the rendered scene is ${r.probe.durationSec.toFixed(2)}s but should be ${seconds.toFixed(2)}s` };
   }
-  return { ok: true, path: outPath, seconds, acu: costAcu };
+  // The gateway's charge REPLACES the local estimate for this scene. Adding them
+  // would bill a customer for a local render that never happened.
+  return {
+    ok: true, path: outPath, seconds,
+    acu: videoPath ? premiumAcu : costAcu,
+    premium: premiumNote,
+  };
 }
 
 async function assembleFinished(
@@ -670,6 +890,10 @@ async function assembleFinished(
 ): Promise<DirectorOutcome> {
   const scenes = (await listScenes(project.id, project.brandId)).filter((s) => s.segmentUrl);
   if (!scenes.length) return { status: "failed", reason: "no_segments", message: "No rendered scenes to assemble." };
+
+  // Read off the scenes rather than carried through the loop: the pass that
+  // generated a clip is often not the pass that assembles the video.
+  const premiumNotes = scenes.map((sc) => sc.premiumNote).filter((n): n is string => Boolean(n));
 
   const asmErr = await setStage(project, "ASSEMBLING");
   if (asmErr) return { status: "blocked", reason: "bad_state", message: asmErr };
@@ -840,13 +1064,17 @@ async function assembleFinished(
     // uploaded music and got a silent bed with no explanation has no way to tell
     // a rejected host from a broken file.
     musicNote: musicNote || undefined,
+    // WHAT GENERATED FOOTAGE DID, per scene, whether it worked or fell back. A
+    // paid feature that quietly did not happen is the complaint this answers.
+    premiumNotes: premiumNotes.length ? premiumNotes : undefined,
     message:
       `Finished: ${scenes.length} scene(s), ${outcome.probe.durationSec.toFixed(2)}s at ${frame.width}×${frame.height}` +
       (cueCount ? `, ${cueCount} caption(s) burnt in` : "") +
       (musicPath ? ", music bed mixed under the voice" : "") +
       `. ${qc.summary}` +
       (brandPalette ? ` ${paletteNote(brandPalette)}` : "") +
-      (musicNote ? ` ${musicNote}` : ""),
+      (musicNote ? ` ${musicNote}` : "") +
+      (premiumNotes.length ? ` Generated footage: ${premiumNotes.join("; ")}.` : ""),
   };
 }
 

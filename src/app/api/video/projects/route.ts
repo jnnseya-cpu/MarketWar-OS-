@@ -8,7 +8,7 @@ import {
 import {
   priceCatalogue, estimateProduction, authorise, budgetReport, fitsAuthorisation,
 } from "@/backend/video-budget";
-import { produce, routingInputFor, costInputFor, timelineFromScenes, EXECUTABLE_METHODS } from "@/backend/video-director";
+import { produce, routingInputFor, costInputFor, timelineFromScenes, EXECUTABLE_METHODS, executableMethods, premiumAvailability } from "@/backend/video-director";
 import { routeProduction } from "@/shared/animation-router";
 import { renderCapability } from "@/backend/video-render-local";
 import { resolveBrandAccess } from "@/backend/brand-access";
@@ -86,7 +86,11 @@ export async function POST(req: NextRequest) {
       why: cap.why,
       modes: PRODUCTION_MODES.map((m) => ({ mode: m, available: modeBuildable(m), phase: modePhase(m) })),
       buildableModes: BUILDABLE_MODES,
-      executableMethods: EXECUTABLE_METHODS,
+      // WHAT CAN ACTUALLY RUN, which is not a constant: premium generative
+      // footage joins the list exactly when the video gateway has a key. The
+      // page reads this rather than carrying a hardcoded sentence about premium.
+      executableMethods: executableMethods(),
+      premium: premiumAvailability(),
       prices: priceCatalogue(),
       // WHETHER A PRODUCTION CAN SPEAK. Without this the page cannot tell the
       // customer the truth about narration: scene length is MEASURED from the
@@ -192,6 +196,9 @@ export async function POST(req: NextRequest) {
           // an FFmpeg expression, so they go through the one normaliser every
           // crossing uses rather than being trusted here.
           keyframes: normaliseKeyframes(o.keyframes),
+          // The one shot the customer wants generated. Authorising premium on
+          // the production sets the ceiling; this says WHERE it is spent.
+          premiumWanted: o.premiumWanted === true,
           estimatedAcu: 0,
           assetIds: Array.isArray(o.assetIds) ? (o.assetIds as unknown[]).filter((a): a is string => typeof a === "string") : [],
         };

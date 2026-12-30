@@ -441,6 +441,199 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
+  head("Generated footage — the gateway the studio could not reach");
+  // -------------------------------------------------------------------------
+  {
+    // THE SIXTH INSTANCE, and the largest. A complete premium generative video
+    // gateway has been in `backend/video-gateway.ts` all along — Veo and Sora
+    // with automatic failover, a brief reviewer that refuses a render that would
+    // come back wrong BEFORE anything is charged, per-provider segment plans,
+    // live ACU pricing, a job store, hosted upload, filing in the customer's
+    // library — reachable at /api/video-render. `grep -rln video-gateway src/`
+    // returned five files and the Video Studio's director was not one of them.
+    const dirP = await mkdtemp(join(tmpdir(), "mw-drive-premium-"));
+    const hadKey = process.env.GEMINI_API_KEY;
+    try {
+      const { executableMethods, premiumAvailability, EXECUTABLE_METHODS } = await import("../src/backend/video-director.ts");
+      const { sceneArgs } = await import("../src/backend/video-compose.ts");
+      const { probeFilters } = await import("../src/backend/video-render-local.ts");
+
+      // ---- the gate, both ways, and it is a FUNCTION of the key
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.OPENAI_API_KEY;
+      ok(!executableMethods().includes("PREMIUM_GENERATIVE"),
+        "with no provider key, premium is not offered to the router — a method no worker can run is a promise broken after the money moved",
+        executableMethods().join(","));
+      const offWhy = premiumAvailability();
+      ok(offWhy.available === false && /video provider key/.test(offWhy.why),
+        "and the reason says what is missing rather than implying the customer switched it off", offWhy.why.slice(0, 60));
+
+      process.env.GEMINI_API_KEY = "drive-probe-not-a-real-key";
+      ok(executableMethods().includes("PREMIUM_GENERATIVE"),
+        "with a key it IS offered — the executable set is a function of configuration, not a constant",
+        executableMethods().join(","));
+      ok(premiumAvailability().available === true, "and the capability says so", "");
+      ok(!EXECUTABLE_METHODS.includes("PREMIUM_GENERATIVE"),
+        "while the local-only constant is unchanged, so every existing caller reads what it always read", "");
+
+      // ---- the gateway refuses a bad brief BEFORE spending, and the studio hears it
+      const { startVideoRender } = await import("../src/backend/video-gateway.ts");
+      const refused = await startVideoRender({
+        brandId: "brand_drive_premium",
+        prompt: "A poster with the words BUY NOW SALE 50% OFF written large across the screen, then a man walks in, then he sits, then he waves",
+        seconds: 4,
+      });
+      ok(refused.status === "failed" && Number(refused.chargedAcu) === 0,
+        "the gateway refuses a brief that would come back wrong and charges NOTHING — no provider was reached",
+        `${refused.status}, ${refused.chargedAcu} ACU`);
+      ok(/words in the picture/i.test(refused.note || ""),
+        "with the reason a person can act on", (refused.note || "").slice(0, 60));
+
+      // ---- A PREMIUM SCENE STILL PRODUCES A VIDEO. The money is the risk here:
+      //      a paid feature that fails must fall back and SAY so, never fail the
+      //      production and never charge for footage that did not arrive.
+      const { creditAcus, getWallet } = await import("../src/backend/wallet.ts");
+      const { walletIdForBrand } = await import("../src/backend/brand-access.ts");
+      const { authorise } = await import("../src/backend/video-budget.ts");
+      const PB = "brand_drive_premium";
+      const wallet = await walletIdForBrand(PB);
+      await creditAcus(wallet, 20_000);
+      const before = (await getWallet(wallet)).balanceAcu;
+
+      const made = await createProject({
+        brandId: PB, orgId: "org_drive_premium", title: "Premium", mode: "marketing_video",
+        brief: "A production whose scene asks for generated footage.",
+        aspect: "16:9", quality: "480p", fps: 30, targetSeconds: 4, qualityMode: "premium",
+        captions: false,
+      });
+      ok(Boolean(made.ok && made.project), "a production was created", made.error || "");
+
+      if (made.ok && made.project) {
+        const pid = made.project.id;
+        await patchProject(pid, PB, { premiumAuthorised: true });
+        await putScenes(pid, PB, [{
+          order: 0, objective: "P", description: "P",
+          narration: "This scene asked for generated footage.",
+          // The same brief the reviewer refuses, so the fallback is reached with
+          // NO network call and no provider charge — deterministic, not flaky.
+          visualPrompt: "A poster with the words BUY NOW SALE 50% OFF written large across the screen, then a man walks in, then he sits, then he waves",
+          cameraMove: "ken_burns", cameraMoveWanted: true, motion: "camera",
+          characters: 1, speaks: false, graphics: true, physicalInteraction: true,
+          targetSeconds: 3, estimatedAcu: 0, assetIds: [], transition: "cut",
+          // THE REQUEST, not a pre-stamped decision. `routingInputFor` hands the
+          // router `canGenerateStill: true` for every scene, so it routes to the
+          // cheapest thing that satisfies the shot and premium is unreachable by
+          // inference. This is the customer asking for this one shot.
+          premiumWanted: true,
+        }]);
+        await authorise(pid, PB, 12_000);
+        await patchProject(pid, PB, { state: "PLANNING" });
+        await patchProject(pid, PB, { state: "QUEUED" });
+        let out = null;
+        for (let i = 0; i < 8; i++) {
+          out = await produce({ brandId: PB, projectId: pid, workDir: dirP, maxScenes: 1 });
+          if (out.status !== "rendered_scenes") break;
+        }
+        ok(out?.status === "completed",
+          "the production FINISHED even though generated footage did not arrive — it falls back, it does not fail",
+          `${out?.status} — ${String(out?.message || "").slice(0, 80)}`);
+        const notes = out?.premiumNotes || [];
+        ok(notes.length === 1 && /rendered locally/.test(notes[0]),
+          "and it SAYS the scene was rendered locally instead, which is the sentence that was missing when a paid feature quietly did not happen",
+          notes[0] ? notes[0].slice(0, 90) : "none");
+        ok(/Generated footage:/.test(String(out?.message || "")),
+          "the finished message carries it too, not just the structured field", "");
+
+        const scenes = await listScenes(pid, PB);
+        ok(Boolean(scenes[0]?.premiumNote), "the note is stored on the scene, so a later pass can still report it", "");
+        ok(scenes[0]?.status === "rendered", "and the scene is rendered, not failed", `${scenes[0]?.status}`);
+      }
+
+      // ---- NOTHING WAS CHARGED FOR FOOTAGE THAT DID NOT ARRIVE
+      const after = (await getWallet(wallet)).balanceAcu;
+      const spent = before - after;
+      ok(spent < 2000,
+        "nothing like a per-second premium charge was taken for a clip that never came",
+        `${spent} ACU spent on the whole production`);
+
+      // ---- THE SEGMENT CONTRACT. A generated clip has to normalise to exactly
+      //      what a locally rendered scene produces, or the fast concat path
+      //      silently stops being available for any production that used one.
+      const srcPng = join(dirP, "still.png");
+      const clip = join(dirP, "clip.mp4");
+      const narr = join(dirP, "narr.m4a");
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=navy:size=64x64", "-frames:v", "1", srcPng], 120_000);
+      // Deliberately WRONG in every dimension: bigger, slower, shorter, and with
+      // an audio track of its own.
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc=size=1920x1080:duration=2:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=200:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clip], 300_000);
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:a", "aac", narr], 120_000);
+
+      const common = { imagePath: srcPng, audioPath: narr, seconds: 4, width: 640, height: 360, fps: 30, move: "hold" };
+      const segLocal = join(dirP, "seg_local.mp4");
+      const segPrem = join(dirP, "seg_prem.mp4");
+      await run(FFMPEG, sceneArgs({ ...common, outputPath: segLocal }).args, 300_000);
+      await run(FFMPEG, sceneArgs({ ...common, videoPath: clip, outputPath: segPrem }).args, 300_000);
+
+      const shape = async (f) => {
+        const r = await run("ffprobe", ["-v", "error", "-select_streams", "v:0",
+          "-show_entries", "stream=codec_name,width,height,r_frame_rate", "-show_entries", "format=duration",
+          "-of", "default=nw=1", f], 120_000);
+        return r.stdout.replace(/\s+/g, " ").trim();
+      };
+      const shLocal = await shape(segLocal), shPrem = await shape(segPrem);
+      ok(shLocal === shPrem,
+        "a generated clip normalises to EXACTLY what a local scene produces, so the two can still be stream-copied together",
+        `${shPrem} vs ${shLocal}`);
+
+      const prem = sceneArgs({ ...common, videoPath: clip, outputPath: segPrem }).args.join(" ");
+      ok(!prem.includes("-loop"), "a clip is not looped — it has its own timebase", "");
+      ok(prem.includes("tpad=stop_mode=clone"),
+        "and a clip SHORTER than its scene holds its last frame, because a black tail reads as a broken render", "");
+      const f = await probeFilters();
+      ok(f.ok && f.checked >= 22, "tpad is in the filters the render node refuses to start without", `${f.checked} checked, ok=${f.ok}`);
+
+      // The held tail is a real picture, not black. Measured, not assumed.
+      const tail = join(dirP, "tail.png");
+      await run(FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-ss", "3.8", "-i", segPrem, "-frames:v", "1", tail], 120_000);
+      const lum = await run(FFMPEG, ["-hide_banner", "-i", tail, "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "-f", "null", "-"], 120_000)
+        .catch((e) => ({ stdout: "", stderr: String(e.message || "") }));
+      const yavg = /YAVG=([0-9.]+)/.exec(`${lum.stdout}${lum.stderr}`);
+      ok(yavg && Number(yavg[1]) > 40,
+        "and that held frame carries picture rather than going black",
+        `mean luminance ${yavg ? yavg[1] : "?"} (black would be about 16)`);
+
+      // ---- the fetch is host-guarded, exactly as the music bed is
+      const dsrc = readFileSync(new URL("../src/backend/video-director.ts", import.meta.url), "utf8");
+      ok(/musicHostAllowed\(current\.videoUrl\)/.test(dsrc),
+        "a generated clip is fetched only from our own storage host, using the SAME guard as the music bed", "");
+      ok(/ctx\.methods\[scene\.id\] \|\| scene\.animationMethod/.test(dsrc),
+        "and the premium branch reads THIS pass's routing decision, not the one stored by the previous pass", "");
+      ok(/waiting: true/.test(dsrc) && /nothing is charged twice/.test(dsrc),
+        "a render still running hands off rather than falling back — the clip is paid for and the job id is deterministic", "");
+      // STRIPPED OF COMMENTS FIRST. The first version matched the director's own
+      // prose about how billing works and failed on correct code — the same
+      // mistake as reading a type declaration as a value being sent.
+      const dcode = dsrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      ok(!/\b(spendAcus|debitAcus)\(/.test(dcode),
+        "and the director never debits for premium itself; the gateway charges once, for the call it actually makes", "");
+
+      // ---- the surface reads the capability instead of carrying a sentence
+      const route = readFileSync(new URL("../src/app/api/video/projects/route.ts", import.meta.url), "utf8");
+      ok(/premium: premiumAvailability\(\)/.test(route), "the capability action reports whether premium can run", "");
+      ok(/executableMethods: executableMethods\(\)/.test(route), "and what can actually execute right now", "");
+      const page = readFileSync(new URL("../src/app/dashboard/video-studio/page.tsx", import.meta.url), "utf8");
+      ok(/cap\?\.premium\?\.available === false/.test(page),
+        "and the card reads that rather than the hardcoded sentence §219 put there", "");
+    } finally {
+      if (hadKey) process.env.GEMINI_API_KEY = hadKey; else delete process.env.GEMINI_API_KEY;
+      await rm(dirP, { recursive: true, force: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   head("Keyframed framing — the curve the schema has carried since Phase 1");
   // -------------------------------------------------------------------------
   {
@@ -532,6 +725,12 @@ async function main() {
         });
         if (!made.ok || !made.project) return null;
         await putScenes(made.project.id, KB, [{
+          // A FIXED SCENE ID, so both productions paint the SAME picture: the
+          // frame is seeded from the scene id and `newId` is random, so the two
+          // sides were being compared on different images and the margin drifted
+          // run to run. A threshold that passes on one picture and fails on the
+          // next is not a measurement.
+          id: "vs_framing_fixed",
           order: 0, objective: "F", description: "F",
           narration: "The framing of this shot is set by two numbers.",
           visualPrompt: "a bold geometric poster with fine detail",
@@ -645,9 +844,21 @@ async function main() {
       // reads it; what it must never do is SEND a value for it. The first
       // version of this check matched the type declaration and failed on
       // perfectly correct code.
-      ok((page.match(/premiumAuthorised/g) || []).length === 1,
-        "the page mentions premium ONCE, in the type the API fills in, and never sends a value for it",
-        `${(page.match(/premiumAuthorised/g) || []).length} mention(s)`);
+      // THE RIGHT QUESTION, which changed when §221 made premium real. Counting
+      // mentions encoded "premium is never offered"; what must stay true is that
+      // the page never SENDS a premium authorisation — it reads one.
+      //
+      // And it is asked by NAMING WHAT IS ALLOWED rather than by a pattern that
+      // keeps matching the type declaration. That declaration has now broken
+      // three versions of this check: `premiumAuthorised: ` matched it,
+      // `(true|false|[a-z])` matched ": boolean", and so did bare
+      // "premiumAuthorised:". A declaration is not a value being sent.
+      const premLines = page.split("\n").filter((l) => l.includes("premiumAuthorised"));
+      const badPrem = premLines.filter((l) =>
+        !/premiumAuthorised: boolean;/.test(l) && !/active\.premiumAuthorised/.test(l));
+      ok(premLines.length > 0 && badPrem.length === 0,
+        "every mention of premium authorisation on the page is the type the API fills in or a READ of it — never a value sent",
+        badPrem.length ? badPrem[0].trim().slice(0, 70) : `${premLines.length} mention(s), all reads`);
 
       const made = await createProject({
         brandId: SB, orgId: "org_drive_settings", title: "Settings", mode: "marketing_video",

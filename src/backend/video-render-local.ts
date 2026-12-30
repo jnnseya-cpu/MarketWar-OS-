@@ -121,6 +121,8 @@ export const REQUIRED_FILTERS = [
   "scale", "pad", "setsar", "fps", "format",
   // the camera move
   "zoompan", "crop",
+  // holding the last frame of premium footage that is shorter than its scene
+  "tpad",
   // joining: a hard cut, and the transitions of §214
   "concat", "xfade", "null",
   // audio: normalisation, the music bed, ducking, the limiter

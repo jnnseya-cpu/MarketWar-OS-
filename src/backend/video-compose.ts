@@ -114,6 +114,20 @@ const OVERSAMPLE = 2;
 export type SceneComposition = {
   /** The still image this scene is built from. */
   imagePath: string;
+  /**
+   * A MOVING source to use instead of the still — premium generated footage.
+   *
+   * The segment contract is unchanged and that is the whole point of putting it
+   * here rather than in a second builder: exactly W×H at `fps`, `seconds` long to
+   * the sample, one audio stream whatever the source had, the same encoder
+   * settings. A premium clip that normalised differently could not be
+   * stream-copied beside a locally rendered one, and the fast concat path would
+   * silently stop being available for every production that used one.
+   *
+   * `imagePath` stays required, because it is the FALLBACK: a premium clip that
+   * cannot be fetched leaves a scene that still has to render.
+   */
+  videoPath?: string;
   /** Narration/dialogue for this scene. Omit for a silent scene. */
   audioPath?: string;
   /** Scene length in seconds — measured from the audio where there is any. */
@@ -390,15 +404,34 @@ export function sceneArgs(c: SceneComposition): { args: string[]; label: string;
     }
   }
 
-  const chain = [geometry, motion, `fps=${fps}`, "setsar=1", "format=yuv420p"]
+  const chain = [
+    geometry,
+    motion,
+    `fps=${fps}`,
+    // Hold the last frame if the clip runs out before the narration does. `-t`
+    // still cuts at the scene length, so this can only ever ADD to a clip that
+    // was too short, never extend one that was long enough.
+    c.videoPath ? "tpad=stop_mode=clone:stop_duration=30" : "",
+    "setsar=1",
+    "format=yuv420p",
+  ]
     .filter(Boolean)
     .join(",");
 
-  const args: string[] = [
-    "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-    // The image, looped at the delivery frame rate so `on` and `t` advance.
-    "-loop", "1", "-framerate", String(fps), "-i", c.imagePath,
-  ];
+  const args: string[] = c.videoPath
+    ? [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        // A clip is not looped: it has its own timebase. If it is SHORTER than
+        // the scene the last frame is held (`tpad`, in the chain below) rather
+        // than the picture ending early — a black tail is the one thing a
+        // customer reads as a broken render.
+        "-i", c.videoPath,
+      ]
+    : [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        // The image, looped at the delivery frame rate so `on` and `t` advance.
+        "-loop", "1", "-framerate", String(fps), "-i", c.imagePath,
+      ];
 
   // Built before the args so a keyframed volume cannot be silently dropped by an
   // ordering mistake: it is either in the chain or the expression is null.
