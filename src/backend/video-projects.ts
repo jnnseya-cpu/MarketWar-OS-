@@ -46,6 +46,7 @@ import {
   frameSize,
 } from "@/shared/video-timeline";
 import { type AnimationMethod, type Keyframe, normaliseKeyframes } from "@/shared/video-timeline";
+import { lengthFits, shapeFor } from "@/shared/video-modes";
 import { musicHostAllowed } from "@/shared/video-music";
 import { type QualityMode, type MotionDemand } from "@/shared/animation-router";
 import { type CameraMove } from "@/backend/video-compose";
@@ -159,6 +160,13 @@ export const BUILDABLE_MODES: ProductionMode[] = [
   // nothing else, and `planShots` turns them into scenes. No AI, no provider,
   // no per-scene charge beyond CPU.
   "repurpose_video",      // L
+  // §223: these two were the last modes marked Phase 3, and they are buildable
+  // now because a mode finally MEANS something — a beat structure, a length the
+  // door enforces and a pacing, in `shared/video-modes.ts`. Adding the names
+  // without that would have been two more labels for an identical video, which
+  // is the placeholder §43 forbids.
+  "business_explainer",   // F
+  "product_advert",       // I
   "image_motion",         // one image, camera motion
   "toon_story",           // generated images + narration + camera motion
   "marketing_video",      // the above, from a brand/campaign
@@ -495,6 +503,32 @@ export async function createProject(input: {
   if (!(PRODUCTION_MODES as readonly string[]).includes(input.mode)) {
     return { ok: false, error: `"${String(input.mode)}" is not a production mode.` };
   }
+  // THE MODE'S OWN LENGTH BOUND. A 5-second explainer and a 4-minute advert are
+  // both things this door accepted until now, and neither is the thing the
+  // customer thought they were asking for. Refused with the reason rather than
+  // clamped, because a production that quietly became a different length is
+  // worse than one that was refused. Freeform modes answer `ok` always, so
+  // nothing that worked before is refused now.
+  // Checked against the length that will actually be STORED, not the raw input.
+  // Omitting `targetSeconds` has always been legal — the store falls back to a
+  // default — so a guard that read the raw input refused a call that had worked
+  // since Phase 1, which the driver caught at once. A mode with a shape of its
+  // own supplies its ideal length instead of the generic 60.
+  const shape = shapeFor(input.mode);
+  const asked = Number(input.targetSeconds);
+  // The 60s fallback is kept for every mode that shipped before §223. A shape's
+  // `idealSeconds` applies only to the STRUCTURED modes, which are new: letting
+  // it set the default for the freeform ones would silently change the length of
+  // productions that already worked — a slideshow would have gone from 60s to
+  // 45s with nobody asking for it, which is the behaviour change the additive
+  // law exists to stop.
+  const resolved = Number.isFinite(asked) && asked > 0
+    ? asked
+    : (shape && shape.kind === "structured" ? shape.idealSeconds : 60);
+  const fits = lengthFits(input.mode, resolved);
+  if (!fits.ok && modeBuildable(input.mode)) {
+    return { ok: false, error: fits.why };
+  }
   if (!modeBuildable(input.mode)) {
     // Refusing is the honest answer. Creating a project in a mode nothing can
     // produce would leave a customer with a production that never moves.
@@ -523,7 +557,7 @@ export async function createProject(input: {
     quality,
     customFrame: aspect === "custom" ? input.customFrame : undefined,
     fps: input.fps || 30,
-    targetSeconds: Math.max(5, Math.min(3600, Math.round(Number(input.targetSeconds) || 60))),
+    targetSeconds: Math.max(5, Math.min(3600, Math.round(resolved))),
     qualityMode: input.qualityMode || "economy",
     // Premium is OFF unless it was explicitly turned on. §11 Tier 6.
     premiumAuthorised: input.premiumAuthorised === true,

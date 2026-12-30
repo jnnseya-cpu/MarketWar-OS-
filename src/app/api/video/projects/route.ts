@@ -12,6 +12,7 @@ import { produce, routingInputFor, costInputFor, timelineFromScenes, EXECUTABLE_
 import { routeProduction } from "@/shared/animation-router";
 import { renderCapability, detectCuts, probeFile } from "@/backend/video-render-local";
 import { planShots, shotSummary } from "@/shared/video-repurpose";
+import { shapeFor, beatPlan, lengthFits, shapeSummary, MODE_SHAPES } from "@/shared/video-modes";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,7 +113,26 @@ export async function POST(req: NextRequest) {
       renderVia: cap.via,
       canProduce: cap.canRender || cap.via === "worker",
       why: cap.why,
-      modes: PRODUCTION_MODES.map((m) => ({ mode: m, available: modeBuildable(m), phase: modePhase(m) })),
+      // WHAT EACH MODE IS, not just whether it can run. Until §223 a mode was a
+      // name with no consequence, so there was nothing to say about it; now it
+      // carries a purpose, a length range, a beat structure and a pacing, and
+      // the page shows them rather than listing twelve interchangeable words.
+      modes: PRODUCTION_MODES.map((m) => {
+        const sh = MODE_SHAPES[m];
+        return {
+          mode: m,
+          available: modeBuildable(m),
+          phase: modePhase(m),
+          purpose: sh?.purpose,
+          structured: sh?.kind === "structured",
+          minSeconds: sh?.minSeconds,
+          maxSeconds: sh?.maxSeconds,
+          idealSeconds: sh?.idealSeconds,
+          narration: sh?.narration,
+          pacing: sh?.pacing,
+          beats: sh?.beats.map((b) => ({ name: b.name, purpose: b.purpose })),
+        };
+      }),
       buildableModes: BUILDABLE_MODES,
       // WHAT CAN ACTUALLY RUN, which is not a constant: premium generative
       // footage joins the list exactly when the video gateway has a key. The
@@ -261,6 +281,86 @@ export async function POST(req: NextRequest) {
       const r = await patchScene(s("projectId"), s("sceneId"), brandId, patch);
       if (!r.ok) return NextResponse.json({ error: r.error }, { status: 404 });
       return NextResponse.json({ scene: r.scene, invalidated: r.invalidated });
+    }
+
+    // ---- THE MODE'S OWN STRUCTURE, written as a storyboard skeleton.
+    //
+    //      §223's whole point: `mode` was stored, validated and refused since
+    //      Phase 1 and changed NOTHING — every buildable mode produced an
+    //      identical video. A mode now carries a beat structure, and this is
+    //      where it reaches the customer.
+    //
+    //      IT DOES NOT WRITE THE SCRIPT. Every scene comes back with its
+    //      objective, what the beat is for and a duration, and an EMPTY
+    //      narration. Inventing words and presenting them as the customer's
+    //      message would be the faked content the directive forbids.
+    case "shape": {
+      const p = await getProject(s("projectId"), brandId);
+      if (!p) return NextResponse.json({ error: "No such production." }, { status: 404 });
+      const shape = shapeFor(p.mode);
+      if (!shape || shape.kind !== "structured") {
+        return NextResponse.json({
+          error: `${p.mode.replace(/_/g, " ")} has no structure of its own — you build its scenes yourself. ${shape ? shape.purpose : ""}`.trim(),
+        }, { status: 400 });
+      }
+      const want = typeof body.targetSeconds === "number" ? body.targetSeconds : p.targetSeconds;
+      const fits = lengthFits(p.mode, want);
+      if (!fits.ok) return NextResponse.json({ error: fits.why }, { status: 400 });
+
+      // IT WILL NOT OVERWRITE WORK WITHOUT BEING TOLD TO. `putScenes` replaces
+      // every scene, so a skeleton written over a storyboard someone had already
+      // filled in would destroy it — and the additive law is not a style guide.
+      const existing = await listScenes(p.id, brandId);
+      const written = existing.some((sc) => sc.narration.trim() || sc.visualPrompt.trim());
+      if (written && body.replace !== true) {
+        return NextResponse.json({
+          error: `This storyboard already has ${existing.length} scene(s) with your own words in them. Starting from the ${p.mode.replace(/_/g, " ")} structure would replace them — send it again with replace:true if that is what you want.`,
+        }, { status: 409 });
+      }
+
+      const plan = beatPlan(p.mode, want);
+      if (!plan.length) return NextResponse.json({ error: "That mode produced no beats." }, { status: 422 });
+
+      const fps = p.fps || 30;
+      const saved = await putScenes(p.id, brandId, plan.map((b) => {
+        const last = Math.max(1, Math.round(b.targetSeconds * fps) - 1);
+        // The pacing is the studio's OWN keyframed framing from §220, not a
+        // second mechanism: a punchy mode pushes in across each beat.
+        const keyframes = b.fromPct === b.toPct ? undefined : [
+          { frame: 0, property: "scale", value: b.fromPct / 100 },
+          { frame: last, property: "scale", value: b.toPct / 100, ease: "ease-out" },
+        ];
+        return {
+          order: b.order,
+          objective: b.objective,
+          description: b.description,
+          // EMPTY ON PURPOSE. The customer's message is the customer's to write.
+          narration: "",
+          visualPrompt: "",
+          cameraMove: b.cameraMove as never,
+          cameraMoveWanted: b.cameraMove !== "hold",
+          motion: (b.cameraMove === "hold" ? "none" : "camera") as never,
+          characters: 0, speaks: false, graphics: false, physicalInteraction: false,
+          targetSeconds: b.targetSeconds,
+          transition: isTransitionKind(b.transition) ? b.transition : "cut",
+          keyframes: normaliseKeyframes(keyframes),
+          estimatedAcu: 0,
+          assetIds: [],
+        };
+      }));
+      if (!saved.ok) return NextResponse.json({ error: saved.error }, { status: 400 });
+      await patchProject(p.id, brandId, { targetSeconds: want });
+      return NextResponse.json({
+        ok: true,
+        mode: p.mode,
+        purpose: shape.purpose,
+        narration: shape.narration,
+        pacing: shape.pacing,
+        seconds: plan.reduce((n, b) => n + b.targetSeconds, 0),
+        beats: plan.map((b) => ({ objective: b.objective, purpose: b.description, seconds: b.targetSeconds })),
+        scenes: saved.scenes.length,
+        summary: shapeSummary(p.mode, want),
+      });
     }
 
     // ---- THE REPURPOSE PASS. Find the shot changes in the customer's own video
