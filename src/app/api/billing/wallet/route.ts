@@ -27,5 +27,29 @@ export async function GET(req: NextRequest) {
   }
 
   const wallet = await getWallet(auth.uid);
-  return NextResponse.json({ live: true, wallet });
+
+  // §230: THE UPGRADE SIGNAL, JOINED TO THE PRODUCT AT LAST.
+  //
+  // `upgradeRecommendation` has had six signals and one caller since it was
+  // written: a POST action on /api/subscription that NO PAGE IN THIS PRODUCT HAS
+  // EVER INVOKED. `check:producers` is what found it — four of its inputs are
+  // read there and produced nowhere, and the only producer of any of them is a
+  // demo fixture. So the most reliable upsell moment in subscription software,
+  // the customer who has just hit a plan limit, had never once been detected.
+  //
+  // It belongs HERE rather than behind an action the client has to think to
+  // call, and it takes NOTHING from the client: the plan comes off the wallet we
+  // just read and the counts are made server-side, so a customer cannot report
+  // themselves inside their limits by sending different numbers.
+  const { countableUsage, upgradeRecommendation } = await import("@/backend/subscription");
+  let upgrade = null;
+  try {
+    upgrade = upgradeRecommendation(await countableUsage(auth.uid, wallet.planId || "free"));
+  } catch {
+    // A counter that cannot be read must not take the wallet down with it: the
+    // balance is what this route exists for, and a missing recommendation is a
+    // missing recommendation, not a failed billing page.
+    upgrade = null;
+  }
+  return NextResponse.json({ live: true, wallet, upgrade });
 }

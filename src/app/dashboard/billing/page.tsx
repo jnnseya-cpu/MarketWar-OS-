@@ -62,6 +62,10 @@ export default function BillingPage() {
   const [data, setData] = useState<SubResponse | null>(null);
   const [cycle, setCycle] = useState<"monthly" | "annual">("monthly");
   const [error, setError] = useState(false);
+  // §230: the upgrade signal. Computed server-side from counts the customer
+  // cannot set, and carrying what was NOT measured so the page never implies a
+  // limit was checked when there is no counter for it.
+  const [upgrade, setUpgrade] = useState<{ shouldUpgrade: boolean; signals: string[]; currentPlan: string; proposedPlan: string | null; note: string; measured: string[]; unmeasured: string[] } | null>(null);
   const [subscribing, setSubscribing] = useState<string | null>(null);
   const [buying, setBuying] = useState<number | null>(null);
   const [checkout, setCheckout] = useState<{ ok: boolean; mode: string; url: string | null; acus: number; note: string; error?: string } | null>(null);
@@ -76,7 +80,10 @@ export default function BillingPage() {
     // Real ACU wallet (credited by the Stripe webhook, debited by AI use).
     authedFetch("/api/billing/wallet")
       .then((r) => r.json())
-      .then((d) => { if (d && d.wallet) setWallet({ live: Boolean(d.live), balanceAcu: d.wallet.balanceAcu, planId: d.wallet.planId, lifetimeCreditedAcu: d.wallet.lifetimeCreditedAcu, lifetimeDebitedAcu: d.wallet.lifetimeDebitedAcu }); })
+      .then((d) => {
+        if (d && d.wallet) setWallet({ live: Boolean(d.live), balanceAcu: d.wallet.balanceAcu, planId: d.wallet.planId, lifetimeCreditedAcu: d.wallet.lifetimeCreditedAcu, lifetimeDebitedAcu: d.wallet.lifetimeDebitedAcu });
+        if (d && d.upgrade) setUpgrade(d.upgrade);
+      })
       .catch(() => {});
   }, []);
 
@@ -174,6 +181,33 @@ export default function BillingPage() {
           </div>
         }
       />
+
+      {/* §230: THE UPGRADE SIGNAL HAS A SURFACE.
+          Six signals and one caller — an API action no page ever invoked — meant
+          a customer at their plan limit was never told. It shows ONLY when a
+          signal actually fired, because a permanent "you could upgrade" banner
+          is an advert; this is a measurement. And it names what was NOT measured,
+          so it never implies a limit was checked that has no counter. */}
+      {upgrade && upgrade.shouldUpgrade && (
+        <div className="mb-6 rounded-xl border border-amber-400/30 bg-amber-400/[0.07] p-5">
+          <p className="text-sm font-semibold text-white">
+            You have reached {upgrade.signals.length === 1 ? "a limit" : `${upgrade.signals.length} limits`} on {upgrade.currentPlan}.
+          </p>
+          <ul className="mt-2 space-y-1">
+            {upgrade.signals.map((sig) => (
+              <li key={sig} className="text-xs leading-relaxed text-amber-100/90">· {sig}</li>
+            ))}
+          </ul>
+          <p className="mt-2.5 text-xs leading-relaxed text-amber-100/80">{upgrade.note}</p>
+          {upgrade.unmeasured.length > 0 && (
+            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+              Counted from your account: {upgrade.measured.join(", ")}. Not counted: {upgrade.unmeasured.join(", ")} — there is no meter for
+              {upgrade.unmeasured.length === 1 ? " that" : " those"} yet, so nothing above is a claim about
+              {upgrade.unmeasured.length === 1 ? " it" : " them"}.
+            </p>
+          )}
+        </div>
+      )}
 
       {isAdmin && (
         <div className="mb-6 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-5">
