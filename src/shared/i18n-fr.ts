@@ -98,6 +98,7 @@ export const FR: Readonly<Record<string, string>> = {
   "repurpose video": "remontage d'une vidéo existante",
   "business explainer": "vidéo explicative",
   "product advert": "publicité produit",
+  "talking characters": "présentateur à l'écran",
   "Landing Pages": "Pages de destination",
   "Conversion Architect": "Architecte de conversion",
   "Publish Center": "Centre de publication",

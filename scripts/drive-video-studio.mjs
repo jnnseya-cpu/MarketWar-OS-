@@ -462,8 +462,12 @@ async function main() {
       ok(modeBuildable("repurpose_video") && modePhase("repurpose_video") === "available",
         "the mode is buildable, so the surface may offer it — §43's rule about placeholder buttons, read the other way",
         modePhase("repurpose_video"));
-      ok(!modeBuildable("talking_characters") && modePhase("talking_characters") === "Phase 4",
-        "and the modes that still are not stay refused, with the phase they land in", modePhase("talking_characters"));
+      // UPDATED, NOT DELETED (§225). This named `talking_characters` while it was
+      // Phase 4; it shipped, so the assertion now names a mode that genuinely
+      // still cannot run. The rule it tests is unchanged — a mode that is not
+      // buildable reports the phase it lands in rather than pretending.
+      ok(!modeBuildable("cinematic_story") && modePhase("cinematic_story") === "Phase 5",
+        "and the modes that still are not stay refused, with the phase they land in", modePhase("cinematic_story"));
 
       // ---- THE DETECTOR, on a source whose cuts are known exactly
       const src = join(dirR, "src.mp4");
@@ -1852,8 +1856,180 @@ async function main() {
     const noMoney = shapeCase.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
     ok(!/\b(spendAcus|debitAcus)\(/.test(noMoney),
       "and it reaches no provider and charges nothing — laying out beats is arithmetic");
-    ok(shapeFor("talking_characters") === null,
+    ok(shapeFor("premium_hybrid") === null && shapeFor("documentary") === null,
       "a mode that cannot run publishes no structure for anyone to start writing into");
+  }
+
+  // =========================================================================
+  // §225 — THE PRESENTER. Mode J, and the seventh time a complete gateway sat
+  // on the other side of a boundary the studio never crossed.
+  //
+  // The safety property here is the ORDER, and it is the reason these checks
+  // measure money rather than read strings: a presenter puts a real person's
+  // face on screen saying words they never said, so a studio path that reached
+  // the provider before the consent check would be the worst defect available in
+  // this codebase.
+  // =========================================================================
+  {
+    console.log("\n--- §225 the presenter, and the gates it cannot go round");
+    const { ACTION_COST_ACU } = await import("@/backend/wallet");
+    const { billableMinutes, restrictedUse } = await import("@/backend/avatar-gateway");
+    const { presenterAvailability, executableMethods: execM } = await import("@/backend/video-director");
+
+    // 1. WITH NO KEY, NOTHING IS OFFERED AND THE MODE IS REFUSED.
+    ok(presenterAvailability().available === false, "with no provider key a presenter is not offered");
+    ok(!execM().includes("TALKING_CHARACTER"), "and the method is not executable");
+    const noKey = await createProject({
+      brandId: BRAND, orgId: ORG, title: "No provider", mode: "talking_characters", brief: "x",
+      aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 30, qualityMode: "standard",
+    });
+    ok(noKey.ok === false && /avatar provider/i.test(noKey.error || ""),
+      "and the mode is refused at the door rather than producing stills of nobody", noKey.error || "accepted");
+
+    // 2. THE RESTRICTED-CATEGORY GATE, every inflection of every listed word.
+    //
+    //    FOUND BY RUNNING THE FORMS THROUGH IT: a trailing \b after a bare stem
+    //    meant nine of sixteen medical forms PASSED a gate the public pages say
+    //    declines medical scripts outright. "This supplement cures arthritis in
+    //    two weeks" rendered.
+    let slipped = [];
+    for (const w of ["cure", "cures", "cured", "curing", "treat", "treats", "treated", "treatment",
+      "diagnose", "diagnosis", "diagnostic", "prescribe", "prescription", "medical",
+      "invest", "investing", "investment", "vote", "votes", "voting", "candidate", "candidates"]) {
+      if (!restrictedUse(`This product ${w} the condition.`).restricted) slipped.push(w);
+    }
+    ok(slipped.length === 0, "every inflection of every restricted word is refused",
+      slipped.length ? `still passing: ${slipped.join(", ")}` : "22 forms checked");
+    for (const fine of ["Our coffee beans are roasted in small batches.", "Book a table for Friday night.",
+      "The jacket is waterproof and machine washable."]) {
+      ok(restrictedUse(fine).restricted === false, `and ordinary copy is still allowed — ${fine.slice(0, 34)}…`);
+    }
+
+    // 3. WITH A KEY: the studio reaches the gateway, and the gates hold.
+    process.env.HEYGEN_API_KEY = "driver-stand-in";
+    try {
+      ok(presenterAvailability().available === true, "with a provider key a presenter IS offered");
+      ok(execM().includes("TALKING_CHARACTER"), "and the method becomes executable");
+
+      // An economy presenter production is a contradiction, named rather than
+      // quietly fixed: TALKING_CHARACTER is tier 4 and economy stops at tier 1.
+      const eco = await createProject({
+        brandId: BRAND, orgId: ORG, title: "Economy presenter", mode: "talking_characters", brief: "x",
+        aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 30, qualityMode: "economy",
+        presenter: { kind: "stock", avatarId: "av_1" },
+      });
+      ok(eco.ok === false && /tier/i.test(eco.error || ""),
+        "an economy presenter production is refused, because it would route every scene away from the presenter",
+        eco.error || "accepted");
+
+      const minuteAcu = ACTION_COST_ACU.avatar;
+      ok(minuteAcu > 0, "a presenter minute has a real price", `${minuteAcu} ACU/minute`);
+
+      // THE MEASUREMENT THAT MATTERS. Three ways a presenter can fail, each
+      // run as a whole production, each compared against the IDENTICAL
+      // production with no presenter asked for. A string match on the refusal
+      // would prove the message; only the money proves the order.
+      const runOne = async (label, narration, presenter, wanted) => {
+        __resetVideoProjects();
+        const made = await createProject({
+          brandId: BRAND, orgId: ORG, title: label, mode: "marketing_video", brief: "x",
+          aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 30, qualityMode: "standard", presenter,
+        });
+        await putScenes(made.project.id, BRAND, [{
+          order: 0, objective: "To camera", description: "", narration, visualPrompt: "",
+          cameraMove: "hold", motion: "none", characters: 0, speaks: false, graphics: false,
+          physicalInteraction: false, targetSeconds: 5, transition: "cut", estimatedAcu: 0,
+          assetIds: [], presenterWanted: wanted,
+        }]);
+        await authorise(made.project.id, BRAND, 5000);
+        await patchProject(made.project.id, BRAND, { state: "PLANNING" });
+        await patchProject(made.project.id, BRAND, { state: "QUEUED" });
+        const dirP = await mkdtemp(join(tmpdir(), "mw-presenter-"));
+        try {
+          const out = await produce({ brandId: BRAND, projectId: made.project.id, workDir: dirP });
+          const after = await getProject(made.project.id, BRAND);
+          const sc = await listScenes(made.project.id, BRAND);
+          return { status: out.status, acu: after.budget.actualAcu, reserved: after.budget.reservedAcu, note: sc[0].premiumNote || "" };
+        } finally {
+          await rm(dirP, { recursive: true, force: true });
+        }
+      };
+
+      const CLEAN = "Our coffee is roasted in small batches every morning.";
+      const control = await runOne("control", CLEAN, { kind: "stock", avatarId: "av_1" }, false);
+      ok(control.status === "completed", "the control production finishes", `${control.acu} ACU`);
+
+      const restricted = await runOne("restricted", "Invest now and double your money guaranteed.", { kind: "stock", avatarId: "av_1" }, true);
+      ok(/cannot be used for/i.test(restricted.note), "a restricted script is refused a presenter", restricted.note.slice(0, 90));
+      ok(restricted.acu === control.acu,
+        "and it costs EXACTLY what the same production costs with no presenter asked for — a refusal is not a charge",
+        `${restricted.acu} vs ${control.acu} ACU, against ${minuteAcu} ACU a minute`);
+      // THE OBSERVABLE OF THE ORDER, and the check that was missing.
+      //
+      // Swapping `gateAvatar` and `reserve` produced ZERO failing checks on the
+      // first run of this section, because reserving moves `reservedAcu` and
+      // every assertion here read `actualAcu`. A refused presenter that had
+      // already reserved would sit holding part of the customer's authorisation
+      // for a render that will never happen — invisible to a spend check and
+      // obvious to this one.
+      ok(restricted.reserved === 0,
+        "and it holds NONE of the budget — proof the gate ran before the wallet, not merely before the provider",
+        `${restricted.reserved} ACU still reserved`);
+
+      const noConsent = await runOne("no consent", CLEAN, { kind: "custom", personName: "Amelia Okafor" }, true);
+      ok(/No consent on record/i.test(noConsent.note),
+        "a real person's face with no consent on record is refused a presenter", noConsent.note.slice(0, 90));
+      ok(noConsent.acu === control.acu,
+        "and that refusal costs nothing either — the consent gate runs before the wallet",
+        `${noConsent.acu} vs ${control.acu} ACU`);
+      ok(noConsent.reserved === 0,
+        "and holds none of the budget — a face without consent never reaches the wallet at all",
+        `${noConsent.reserved} ACU still reserved`);
+
+      // The provider itself failing, which is the one path that gets past the
+      // gates and takes a reservation.
+      const failed = await runOne("provider down", CLEAN, { kind: "stock", avatarId: "av_1" }, true);
+      ok(/HeyGen|request failed|could not/i.test(failed.note),
+        "a provider that cannot be reached is reported, not hidden", failed.note.slice(0, 90));
+      ok(failed.reserved === 0, "and its reservation is released rather than left holding the budget");
+      ok(failed.acu === control.acu,
+        "and a presenter that never rendered is not billed",
+        `${failed.acu} vs ${control.acu} ACU`);
+
+      // The scene still came back as a video. A refused presenter degrades to a
+      // local render with the reason recorded, which is the §221 rule.
+      ok(failed.status === "completed", "and the production still finishes, with the reason on the scene");
+
+      // 4. ROUTING. A presenter is chosen, and the scenes that are not
+      //    presenters stay in the cheapest tier.
+      __resetVideoProjects();
+      const rp = await createProject({
+        brandId: BRAND, orgId: ORG, title: "Routing", mode: "talking_characters", brief: "x",
+        aspect: "16:9", quality: "720p", fps: 30, targetSeconds: 30, qualityMode: "standard",
+        presenter: { kind: "stock", avatarId: "av_1" },
+      });
+      await putScenes(rp.project.id, BRAND, [
+        { order: 0, objective: "To camera", description: "", narration: CLEAN, visualPrompt: "", cameraMove: "hold", motion: "none", characters: 0, speaks: false, graphics: false, physicalInteraction: false, targetSeconds: 6, transition: "cut", estimatedAcu: 0, assetIds: [], presenterWanted: true },
+        { order: 1, objective: "The roastery", description: "", narration: "Here is the roastery.", visualPrompt: "a roastery", cameraMove: "hold", motion: "none", characters: 0, speaks: false, graphics: false, physicalInteraction: false, targetSeconds: 4, transition: "cut", estimatedAcu: 0, assetIds: [] },
+        { order: 2, objective: "Demo", description: "", narration: "Watch me grind the beans.", visualPrompt: "", cameraMove: "hold", motion: "none", characters: 0, speaks: false, graphics: false, physicalInteraction: true, targetSeconds: 5, transition: "cut", estimatedAcu: 0, assetIds: [], presenterWanted: true },
+      ]);
+      const rscenes = await listScenes(rp.project.id, BRAND);
+      ok(rscenes[0].presenterWanted === true, "the presenter decision survives the store");
+      const rr = routeProduction(routingInputFor(rscenes, rp.project), {
+        available: execM(), quality: "standard", premiumAuthorised: false, remainingBudgetAcu: 100000,
+      });
+      ok(rr.decisions[0].method === "TALKING_CHARACTER",
+        "a presenter scene routes to the presenter — one checkbox, not three fields",
+        rr.decisions[0].method || "none");
+      ok(rr.decisions[1].method === "CAMERA_MOTION",
+        "a scene that asked for no presenter stays in the cheapest tier", rr.decisions[1].method || "none");
+      ok(rr.decisions[2].outcome === "cannot_meet" && /cannot handle|demonstrate/i.test(String(rr.decisions[2].why)),
+        "and a presenter asked to handle an object is refused with the reason, not given one anyway",
+        String(rr.decisions[2].why || "").slice(0, 80));
+    } finally {
+      delete process.env.HEYGEN_API_KEY;
+    }
+    ok(presenterAvailability().available === false, "and with the key gone it stops being offered again");
   }
 
   await rm(dir, { recursive: true, force: true });

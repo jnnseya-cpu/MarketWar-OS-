@@ -17988,3 +17988,149 @@ discount article still passes.
 | `tests/public-claims.test.mjs` | **16 pass, 0 fail** |
 | Full `npm test` | **2,783 tests, 12 fail — IDENTICAL to the DNS baseline** |
 | `npm run verify:drivers` | 819 behaviours across 19 drivers, 0 broken |
+
+---
+
+## §225 — Phase 4: the presenter, and a safety gate that was not holding
+
+### The find, for the seventh time
+
+Mode J (`talking_characters`) was marked Phase 4. Before building anything:
+
+```
+grep -rln avatar-gateway src/
+  → feature-pages, engine-registry, admin/costs, api/avatars, provider-costs
+```
+
+**Five files, and the director in none of them.** `backend/avatar-gateway.ts` is
+1,339 lines of HeyGen, D-ID and Synthesia with a restricted-category refusal, a
+scoped and revocable likeness consent, a roster, translation, per-minute billing
+and a self-refunding failure — complete, reachable at `/api/avatars`, and
+unreachable from the Video Studio. The same shape as §221's video gateway.
+
+### ❗ THE DEFECT THAT MATTERED MOST WAS IN THE SAFETY GATE
+
+Running the forms of the gate's own words through it:
+
+| Word | Result |
+|---|---|
+| cure | blocked |
+| **cures, cured, curing** | **PASSED** |
+| treat | blocked |
+| **treats, treated, treatment** | **PASSED** |
+| **diagnose, diagnosis, diagnostic** | **PASSED** |
+| **prescribe** | **PASSED** |
+
+A trailing `\b` after a bare stem means only the exact word matches — and
+`diagnos`/`prescri` are never whole words, so those alternatives matched
+**nothing at all**. Nine of sixteen medical forms passed a gate that the landing
+page, the engine registry and `/how-it-works` all describe as declining medical
+scripts outright. **"This supplement cures arthritis in two weeks" rendered.**
+
+A second gap was found by the test written for the first: `reports? confirm`
+matches "reports confirm" but not "report confirm**s**" — the optional `s` was on
+the wrong word.
+
+This is a bug fix, not a policy change: every stem was already on the list, so its
+inflections were always meant to be refused. Erring strict is deliberate — a
+wrongly refused script is recoverable (the hint already says to film a real person
+or drop the claim) while a wrongly accepted one is a regulatory and ethical
+failure that had already shipped. The known cost is innocent uses of "treat".
+
+### ✅ The order is the safety property, and it is measured in money
+
+`gateAvatar` is exported separately from `renderAvatar` precisely so a caller can
+do **gates → wallet → provider**. The studio follows it and calls the gateway's
+own gate rather than re-checking consent — a second copy of those rules is a
+second place for them to drift.
+
+Proven by running whole productions and comparing against an identical production
+with no presenter asked for, against a price of **180 ACU per minute**:
+
+| Case | Charged | Held |
+|---|---|---|
+| Control (no presenter asked for) | 46 ACU | 0 |
+| Restricted script | **46 ACU** | **0** |
+| Real face, no consent on record | **46 ACU** | **0** |
+| Provider unreachable | **46 ACU** | **0** |
+
+A refusal costs nothing and the production still finishes, with the reason
+recorded on the scene.
+
+### ❌ The mutation that did not bite, and what it exposed
+
+Swapping `gateAvatar` and `reserve` — the single most important thing this
+section protects — produced **zero failing checks** on the first run. Reserving
+moves `reservedAcu`, and every assertion read `actualAcu`. A refused presenter
+that had already reserved would sit holding part of the customer's authorisation
+for a render that will never happen: invisible to a spend check.
+
+With `reserved === 0` asserted on the refusal paths, the same mutation now fails
+with **180 ACU still reserved**.
+
+### ✅ Three more defects, each found by exercising rather than reading
+
+1. **A viseme library it could never have.** The router's `TALKING_CHARACTER`
+   demanded `assets.visemeLibrary` — mouth shapes for a locally rigged character
+   that nothing in this platform builds. A provider avatar brings its own face and
+   does its own lip-sync, so the requirement made the method unreachable for the
+   only path that can deliver it. The requirement is now "something can lip-sync
+   this": a viseme set **or** a configured provider. The rigged path is unchanged.
+2. **An economy presenter is a contradiction.** `TALKING_CHARACTER` is tier 4 and
+   `MODE_MAX_TIER.economy` is 1, so an economy presenter production routes every
+   scene away from the presenter and delivers stills of nobody. Refused at the
+   door naming the tier — found by routing a scene, not by reading the table.
+3. **A mode offered and not creatable.** I made `talking_characters` buildable but
+   refused it without a provider, and the existing invariant *"a mode nothing can
+   produce is refused, not created as a dead project"* caught it. `BUILDABLE_MODES`
+   is now the catalogue and `modeBuildable()` is the answer — it follows the
+   provider for this one mode, because a customer offered something they cannot
+   create is §43's placeholder with extra steps.
+
+Plus one small validation gap a test found: `typeof [] === "object"`, so an array
+passed as a bare stock avatar until arrays were rejected explicitly.
+
+### ✅ One checkbox, because a presenter is a person who speaks
+
+A presenter scene has one character and dialogue **by definition**. Asking a
+customer to tick three fields to express one intention is how a feature ends up
+reachable only by whoever wrote it, so `routingInputFor` derives `characters` and
+`speaks` from `presenterWanted`. A presenter asked to demonstrate an object is
+refused with the reason rather than given one anyway.
+
+`normalisePresenter` validates rather than spreads: `kind` selects a **consent
+path**, so an unchecked string is the difference between the consent check
+running and being skipped. Anything not exactly `"custom"` is `"stock"`, and a
+custom with nobody named is dropped rather than stored as a custom whose gate can
+only ever refuse.
+
+### Mutations run, all four now biting
+
+| Mutation | Result |
+|---|---|
+| The consent gate runs after the wallet | **180 ACU left on hold** (0 fails before the observable was added) |
+| The restricted words go back to bare stems | fails |
+| The economy contradiction is allowed | fails |
+| A presenter is allowed to handle objects | fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 13 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully |
+| `npm run drive:video-studio` | ALL CHECKS PASSED — **328 proven, 0 broken** (303 → 328) |
+| `npm run verify:drivers` | **846 behaviours across 19 drivers, 0 broken** (819 → 846) |
+| `tests/video-studio.test.mjs` | **178 pass, 0 fail** (173 → 178) |
+| Full `npm test` | **2,788 tests, 12 fail — IDENTICAL to the DNS baseline** |
+
+### ⚠️ Not verified here
+
+**No live presenter has been rendered.** There is no HeyGen, D-ID or Synthesia key
+on this machine; the driver sets a stand-in key, which is how the provider-failure
+path was exercised honestly (the request genuinely leaves and genuinely fails).
+What that leaves unverified: a real provider accepting the request, the returned
+video URL, and its download into a scene — the same declared gap as the generated
+clip in §221. Everything either side of that call is proven, including both gates,
+the budget hold and its release, the routing and the fallback.

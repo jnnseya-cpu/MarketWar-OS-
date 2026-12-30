@@ -47,6 +47,7 @@ import {
 } from "@/shared/video-timeline";
 import { type AnimationMethod, type Keyframe, normaliseKeyframes } from "@/shared/video-timeline";
 import { lengthFits, shapeFor } from "@/shared/video-modes";
+import { avatarGatewayConfigured } from "@/backend/avatar-gateway";
 import { musicHostAllowed } from "@/shared/video-music";
 import { type QualityMode, type MotionDemand } from "@/shared/animation-router";
 import { type CameraMove } from "@/backend/video-compose";
@@ -167,6 +168,15 @@ export const BUILDABLE_MODES: ProductionMode[] = [
   // is the placeholder §43 forbids.
   "business_explainer",   // F
   "product_advert",       // I
+  // §225: mode J. The seventh instance of this codebase's defining defect — a
+  // complete avatar gateway (HeyGen, D-ID, Synthesia, a restricted-category
+  // refusal, a scoped and revocable likeness consent, per-minute billing and a
+  // self-refunding failure) has been in `backend/avatar-gateway.ts` all along,
+  // reachable at /api/avatars, and `grep -rln avatar-gateway src/` returned five
+  // files with the director in none of them. Unlike the other modes this one
+  // needs a provider to exist at all, so the door below refuses it when none is
+  // configured instead of producing a silent slideshow.
+  "talking_characters",   // J
   "image_motion",         // one image, camera motion
   "toon_story",           // generated images + narration + camera motion
   "marketing_video",      // the above, from a brand/campaign
@@ -174,7 +184,22 @@ export const BUILDABLE_MODES: ProductionMode[] = [
 ];
 
 export function modeBuildable(m: ProductionMode): boolean {
-  return BUILDABLE_MODES.includes(m);
+  if (!BUILDABLE_MODES.includes(m)) return false;
+  // §225: BUILDABLE_MODES IS THE CATALOGUE; THIS IS THE ANSWER.
+  //
+  // Every other mode finishes on CPU alone, so for them the two are the same
+  // question. `talking_characters` is the one that needs a third party to exist
+  // at all, and an existing invariant caught the inconsistency this creates —
+  // "a mode nothing can produce is refused, not created as a dead project"
+  // failed, because the mode was advertised as buildable and then refused at
+  // creation. A customer offered a mode they cannot create is the §43
+  // placeholder with extra steps, so the offer itself has to tell the truth.
+  //
+  // The catalogue stays static on purpose: `MODE_SHAPES` is held equal to it by
+  // the public-claims gate, and the public copy describes the presenter as a
+  // real capability that needs a key — the same way it describes narration.
+  if (m === "talking_characters") return avatarGatewayConfigured();
+  return true;
 }
 
 export function modePhase(m: ProductionMode): string {
@@ -267,6 +292,12 @@ export type VideoScene = {
    */
   premiumWanted?: boolean;
   /**
+   * This scene is a presenter saying its narration (§225). Separate from
+   * `premiumWanted` because they are different scenes, not different qualities
+   * of the same one, and `routingInputFor` refuses to honour both.
+   */
+  presenterWanted?: boolean;
+  /**
    * Where in the production's source video this scene starts, in seconds.
    * Written by the repurpose pass from the detected shot boundaries.
    */
@@ -326,6 +357,23 @@ export type VideoProject = {
    * else is not a source of ours and nothing fetches it.
    */
   sourceUrl?: string;
+
+  /**
+   * Who the presenter is, for a `talking_characters` production (§225).
+   *
+   * `personName` is the field the consent check keys on, so it is carried here
+   * rather than re-asked per scene: a production that changed whose face it was
+   * between scene three and scene four would be checked against one consent and
+   * render another person. One production, one named person.
+   */
+  presenter?: {
+    kind: "stock" | "custom";
+    /** The provider's own stock avatar id. */
+    avatarId?: string;
+    /** Whose face this is. REQUIRED for a custom avatar — the consent key. */
+    personName?: string;
+    voiceId?: string;
+  };
   /**
    * The customer's OWN licensed music track, hosted through `/api/brand-assets`.
    *
@@ -346,6 +394,41 @@ export type VideoProject = {
   createdAt: string;
   updatedAt: string;
 };
+
+/**
+ * The presenter, validated rather than spread.
+ *
+ * THE DEFECT THIS AVOIDS IS THE ONE §220 AND §222 BOTH HIT: both the reader and
+ * the writer spread their input, so a field added to the type flows through
+ * unvalidated from whatever wrote it last. `kind` selects a CONSENT PATH — a
+ * "custom" avatar is a real person's face and demands a consent record, a
+ * "stock" one does not — so an unchecked string here is the difference between
+ * a consent check running and being skipped. Anything that is not exactly
+ * "custom" is "stock", and a custom with no named person is dropped entirely
+ * rather than stored as a custom nobody can be checked against.
+ */
+export function normalisePresenter(raw: unknown): VideoProject["presenter"] | undefined {
+  // `typeof [] === "object"`, and an array is not a presenter — it slipped
+  // through as a bare stock avatar until a test passed one in.
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown, max: number): string | undefined => {
+    if (typeof v !== "string") return undefined;
+    const t = v.trim();
+    return t && t.length <= max ? t : undefined;
+  };
+  const kind: "stock" | "custom" = r.kind === "custom" ? "custom" : "stock";
+  const personName = str(r.personName, 120);
+  // A custom avatar with nobody named cannot be consent-checked, and storing it
+  // as a custom would leave a production whose gate can only ever refuse.
+  if (kind === "custom" && !personName) return undefined;
+  return {
+    kind,
+    avatarId: str(r.avatarId, 200),
+    personName: kind === "custom" ? personName : undefined,
+    voiceId: str(r.voiceId, 200),
+  };
+}
 
 export const EMPTY_BUDGET: ProjectBudget = {
   estimatedAcu: 0, authorisedAcu: 0, reservedAcu: 0, actualAcu: 0, savedByReuseAcu: 0,
@@ -415,6 +498,7 @@ export function projectFromStored(data: unknown): VideoProject | null {
     captions: d.captions !== false,
     musicUrl: typeof d.musicUrl === "string" && d.musicUrl ? d.musicUrl : undefined,
     sourceUrl: typeof d.sourceUrl === "string" && d.sourceUrl ? d.sourceUrl : undefined,
+    presenter: normalisePresenter(d.presenter),
     budget: budgetFromStored(d.budget),
     chapters: Array.isArray(d.chapters)
       ? d.chapters.filter((c): c is VideoChapter => Boolean(c) && typeof (c as VideoChapter).id === "string")
@@ -453,6 +537,13 @@ export function sceneFromStored(data: unknown): VideoScene | null {
     // NORMALISED, not spread. `...d` above would carry whatever is in storage
     // straight to a filtergraph expression.
     keyframes: normaliseKeyframes(d.keyframes),
+    // SAME RULE, AND IT MATTERS MORE HERE (§225). These two booleans each select
+    // a path that calls a paid provider, and one of them also selects a consent
+    // check. A truthy string out of storage — "false" is truthy — would route a
+    // scene to a presenter nobody asked for and bill for it, so both are
+    // compared to `true` rather than coerced.
+    premiumWanted: d.premiumWanted === true,
+    presenterWanted: d.presenterWanted === true,
   };
 }
 
@@ -495,6 +586,12 @@ export async function createProject(input: {
   captions?: boolean;
   musicUrl?: string;
   sourceUrl?: string;
+  presenter?: {
+    kind?: string;
+    avatarId?: string;
+    personName?: string;
+    voiceId?: string;
+  };
   authorisedAcu?: number;
 }): Promise<{ ok: true; project: VideoProject } | { ok: false; error: string }> {
   const brandId = String(input.brandId || "").trim();
@@ -528,6 +625,29 @@ export async function createProject(input: {
   const fits = lengthFits(input.mode, resolved);
   if (!fits.ok && modeBuildable(input.mode)) {
     return { ok: false, error: fits.why };
+  }
+  // A PRESENTER MODE WITH NO PRESENTER IS NOT A PRODUCTION. Every other mode
+  // here finishes on CPU alone; this one is a provider render by definition, so
+  // accepting it with no provider configured would produce a storyboard that can
+  // only ever come back as stills — §43's placeholder, dressed as a mode. The
+  // refusal names what is missing instead.
+  if (input.mode === "talking_characters" && !avatarGatewayConfigured()) {
+    return {
+      ok: false,
+      error: "A presenter video needs an avatar provider, and none is configured. Everything else in the studio finishes without one — this is the single mode that cannot.",
+    };
+  }
+  // AND IT CANNOT BE AN ECONOMY PRODUCTION, which is a contradiction worth
+  // naming rather than quietly fixing. TALKING_CHARACTER is tier 4 and
+  // `MODE_MAX_TIER.economy` is 1, so an economy presenter production routes every
+  // scene away from the presenter and delivers stills of nobody — the mode's own
+  // identity blocked by its own quality setting. Found by routing a scene rather
+  // than by reading the table.
+  if (input.mode === "talking_characters" && input.qualityMode === "economy") {
+    return {
+      ok: false,
+      error: "A presenter is a tier-4 render and economy mode stops at tier 1, so an economy presenter video would come back as stills of nobody. Choose standard or above for this mode.",
+    };
   }
   if (!modeBuildable(input.mode)) {
     // Refusing is the honest answer. Creating a project in a mode nothing can
@@ -570,6 +690,7 @@ export async function createProject(input: {
     // music bed are both "a file the customer put on our storage", and two host
     // checks that could disagree is how one of them ends up weaker.
     sourceUrl: musicHostAllowed(input.sourceUrl) ? String(input.sourceUrl) : undefined,
+    presenter: normalisePresenter(input.presenter),
     budget: { ...EMPTY_BUDGET, authorisedAcu: Math.max(0, Math.round(Number(input.authorisedAcu) || 0)) },
     chapters: [],
     sceneCount: 0,

@@ -133,6 +133,10 @@ export const NEEDS_CONFIGURING: readonly { claim: string; needs: string }[] = [
     needs: "a voice provider key; without one the storyboard, routing, pricing and authorisation all still work",
   },
   {
+    claim: "A presenter saying your script on camera",
+    needs: "an avatar provider key, and a consent record for anyone real — it is billed per minute of script, refused outright for medical, financial, political and news-style scripts, and a face without consent on record does not render",
+  },
+  {
     claim: "Generated footage of a scene that cannot be composed",
     needs: "a generative video key, and your explicit authorisation per production — it is billed per second of output and the production waits rather than spending without it",
   },

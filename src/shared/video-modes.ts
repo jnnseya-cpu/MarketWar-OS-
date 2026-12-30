@@ -108,6 +108,22 @@ export const MODE_SHAPES: Record<string, ModeShape> = {
     beats: [], narration: "optional", pacing: "calm", needsSource: true,
   },
 
+  // ---- MODE J (§225). A presenter video is a person saying your script, and
+  //      its shape is freeform for the same reason an explainer's is not: the
+  //      script IS the structure. Narration is `required` rather than expected,
+  //      which is the gateway's own judgement quoted back — "a presenter with
+  //      nothing to say renders a person staring".
+  //
+  //      Unlike every other mode here, this one cannot run on CPU alone: a
+  //      synthetic presenter is a provider render, so the door refuses to create
+  //      one when no avatar provider is configured rather than accepting it and
+  //      quietly producing a slideshow. That refusal is in `createProject`.
+  talking_characters: {
+    purpose: "A presenter — stock or a real person who has consented — saying your script on camera.",
+    kind: "freeform", minSeconds: 5, maxSeconds: 600, idealSeconds: 30,
+    beats: [], narration: "required", pacing: "calm",
+  },
+
   // ---- MODE F. An explainer teaches someone who is deciding whether to use a
   //      thing. It is long enough to earn belief and structured so a viewer
   //      always knows where they are: situation, problem, idea, the steps, the
