@@ -15,6 +15,19 @@
 # debug
 npm-debug.log*
 yarn-debug.log*
+
+# Firebase emulator debug logs. The Firestore/Storage emulators write these into
+# the directory they are started from, and tests/security-rules.test.mjs must be
+# run FROM THE REPOSITORY ROOT (the Storage emulator refuses to start without the
+# storage.rules entry in firebase.json), so they land here every time. A 576 KB
+# run log was committed once this way; ignoring them stops the next one.
+firebase-debug.log*
+firestore-debug.log*
+database-debug.log*
+ui-debug.log*
+pubsub-debug.log*
+storage-debug.log*
+.firebase/
 yarn-error.log*
 
 # env files — never commit secrets
