@@ -403,7 +403,15 @@ export function srtForClip(segments: Segment[], startSec: number, endSec: number
     .join("\n");
 }
 
-function srtStamp(sec: number): string {
+/**
+ * `HH:MM:SS,mmm`, the SRT timestamp format.
+ *
+ * Exported because the Video Studio builds cues from its scenes and there must be
+ * ONE implementation of this format in the repository — two would drift, and a
+ * caption file that is a few milliseconds out in one producer and not the other
+ * is the kind of defect nobody finds by reading.
+ */
+export function srtStamp(sec: number): string {
   const ms = Math.max(0, Math.round(sec * 1000));
   const h = String(Math.floor(ms / 3_600_000)).padStart(2, "0");
   const m = String(Math.floor((ms % 3_600_000) / 60_000)).padStart(2, "0");

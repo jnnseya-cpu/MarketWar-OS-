@@ -52,6 +52,7 @@ if (typeof window !== "undefined") {
 
 import { VIDEO_ENCODE, AUDIO_ENCODE, escapeFilterPath } from "@/backend/ffmpeg-recipes";
 import { TRANSITION_KINDS, type TransitionKind } from "@/shared/video-timeline";
+import { srtStamp } from "@/backend/clip-finder";
 
 export class ComposeError extends Error {}
 
@@ -739,4 +740,89 @@ export function needsMoreImages(measuredAudioSeconds: number): { needed: number;
     needed,
     why: `This scene's narration runs ${total.toFixed(1)}s. One image held for longer than ${MAX_SCENE_SEC}s stops reading as a shot, so this scene needs ${needed} images rather than one.`,
   };
+}
+
+// ----------------------------------------------------------------- captions
+//
+// BURNT-IN CAPTIONS, and the same story as §214's transitions: `assembleArgs`
+// has taken a `subtitlePath` since Phase 2, `produce()` accepts one as an
+// option, and NOTHING IN THE PRODUCT EVER SET IT. The capability was built,
+// tested at the filter level, and unreachable.
+//
+// It matters more than it looks. Feed video is watched muted — captions are not
+// an accessibility extra on a marketing video, they are whether the words are
+// read at all. And they cost NOTHING: the narration text is already on each
+// scene and its real duration was measured when the scene rendered, so the cues
+// are exact rather than guessed by a speech-to-text pass.
+//
+// THE PART THAT IS EASY TO GET WRONG, and which §214 taught: a transition
+// SHORTENS the timeline. Scene 5 of a production with four 0.4s crossfades
+// starts 1.6 seconds earlier than the sum of the scenes before it. Lay the cues
+// out on the un-overlapped timeline and every caption after the first drifts
+// further behind the voice — the same cumulative error as butt-joining the
+// audio, and just as invisible in the first few seconds.
+
+/** One caption cue: when it appears, when it goes, and what it says. */
+export type Cue = { start: number; end: number; text: string };
+
+/**
+ * Lay the scenes' narration out on the timeline the assembler will actually
+ * produce, overlaps included.
+ *
+ * `seconds[i]` is scene i's own measured length; `transitions[i]` is the join
+ * AFTER scene i, exactly as `transitionPlan` returns it.
+ */
+export function cuesForScenes(
+  narrations: readonly string[],
+  seconds: readonly number[],
+  transitions?: readonly SceneTransition[],
+): Cue[] {
+  const cues: Cue[] = [];
+  let at = 0;
+  for (let i = 0; i < seconds.length; i++) {
+    const dur = Math.max(0, Number(seconds[i]) || 0);
+    const text = String(narrations[i] || "").trim().replace(/\s+/g, " ");
+    if (text && dur > 0) {
+      // Held a touch short of the cut so a caption never flashes over the next
+      // shot's first frame, which reads as a mistake even when it is one frame.
+      cues.push({ start: r2(at), end: r2(at + Math.max(0.2, dur - 0.08)), text });
+    }
+    at += dur;
+    // The overlap at the join after this scene is time the finished video does
+    // not contain, so the next cue starts that much earlier.
+    const t = transitions?.[i];
+    if (t && t.kind !== "cut") at = r2(at - (Number(t.seconds) || 0));
+  }
+  return cues;
+}
+
+/**
+ * The SRT text itself.
+ *
+ * Lines are wrapped at roughly 42 characters over at most two rows, which is the
+ * subtitling convention and, more practically, what fits inside a 9:16 frame
+ * without the text running off both edges.
+ */
+export function srtForCues(cues: readonly Cue[]): string {
+  return cues
+    .map((c, i) => `${i + 1}\n${srtStamp(c.start)} --> ${srtStamp(c.end)}\n${wrapCaption(c.text)}\n`)
+    .join("\n");
+}
+
+/** Two rows at most, broken on a space, never mid-word. */
+export function wrapCaption(text: string, width = 42): string {
+  const words = text.split(" ").filter(Boolean);
+  if (!words.length) return "";
+  const rows: string[] = [];
+  let row = "";
+  for (const w of words) {
+    if (!row) row = w;
+    else if (row.length + 1 + w.length <= width) row += ` ${w}`;
+    else { rows.push(row); row = w; }
+  }
+  if (row) rows.push(row);
+  // More than two rows covers a third of a vertical frame. The rest is dropped
+  // rather than shrunk: a caption nobody can read is worse than a short one, and
+  // the full narration is still in the voice track and the project record.
+  return rows.slice(0, 2).join("\n");
 }

@@ -54,6 +54,7 @@ import { type AnimationMethod } from "@/shared/video-timeline";
 import {
   sceneArgs, assembleArgs, concatListFile, concatCopyArgs, segmentsMatch,
   transitionPlan, hasRealTransition, assembledSeconds,
+  cuesForScenes, srtForCues,
   sceneSecondsFromAudio, estimateSceneSeconds, isCameraMove, type CameraMove, type ProbeResult,
 } from "@/backend/video-compose";
 import { renderTo, probeFile, measureLoudness, measureBlack, renderCapability } from "@/backend/video-render-local";
@@ -100,7 +101,12 @@ export type RecoveryReport = { sceneIds: string[]; refundedAcu: number };
 
 export type DirectorOutcome =
   | { status: "rendered_scenes"; done: number; remaining: number; message: string; narration?: NarrationReport; recovered?: RecoveryReport }
-  | { status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string; narration?: NarrationReport; recovered?: RecoveryReport }
+  | {
+      status: "completed"; outputPath: string; qc: QcReport; seconds: number; message: string;
+      narration?: NarrationReport; recovered?: RecoveryReport;
+      /** How many caption cues were burnt into the picture. Absent when none were. */
+      captions?: number;
+    }
   | { status: "paused_for_funds"; shortfallAcu: number; message: string }
   | { status: "blocked"; reason: string; message: string }
   | { status: "failed"; reason: string; message: string };
@@ -266,7 +272,11 @@ export async function produce(opts: ProduceOptions): Promise<DirectorOutcome> {
   const estimate = estimateProduction({
     scenes: costInputFor(scenes, methods, project.quality),
     planningCalls: 0,
-    burnCaptions: Boolean(opts.subtitlePath),
+    // What will ACTUALLY be burnt in. This read `Boolean(opts.subtitlePath)`,
+    // an option nothing ever set, so the estimate priced every production as
+    // having no captions while the finished video now has them. A price that
+    // disagrees with the work is the money defect this repository keeps finding.
+    burnCaptions: Boolean(opts.subtitlePath) || project.captions !== false,
     quality: project.quality,
   });
   // What each scene actually costs, keyed by scene. Taken from the estimate that
@@ -621,28 +631,69 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
   const match = segmentsMatch(probes);
   // A transition CANNOT be stream-copied — overlapping two shots is re-encoding
   // by definition, so asking for one takes the fast path off the table.
-  const needsFilter = Boolean(opts.musicPath || opts.subtitlePath) || !match.ok || transitioned;
+  // NOTE: burnt-in captions also force the filter path, and the SRT is built
+  // below — so this is recomputed there rather than read as final here.
+  let needsFilter = Boolean(opts.musicPath || opts.subtitlePath) || !match.ok || transitioned;
   const outPath = join(dir, `final_${randomUUID()}.mp4`);
+
+  // ---- captions, burnt in. The option existed since Phase 2 and NOTHING EVER
+  // SET IT: `assembleArgs` took a `subtitlePath`, `produce()` accepted one, and
+  // no door in the product supplied one, so every finished video was silent in a
+  // muted feed. The cues are laid out on the timeline the assembler will really
+  // produce — overlaps subtracted — because a transition shortens the video and
+  // cues placed on the un-overlapped timeline drift further behind the voice
+  // with every join.
+  let subtitlePath = opts.subtitlePath;
+  let cueCount = 0;
+  if (!subtitlePath && project.captions !== false) {
+    const cues = cuesForScenes(
+      scenes.map((sc) => sc.narration || ""),
+      scenes.map((sc) => sc.actualSeconds ?? sc.targetSeconds),
+      transitioned ? plan : undefined,
+    );
+    if (cues.length) {
+      const srt = join(dir, `captions_${randomUUID()}.srt`);
+      await writeFile(srt, srtForCues(cues), "utf8");
+      subtitlePath = srt;
+      cueCount = cues.length;
+    }
+  }
+
+  // Burning text into the picture is a re-encode by definition, so a captioned
+  // production can never take the stream-copy fast path.
+  if (subtitlePath) needsFilter = true;
 
   let outcome;
   if (!needsFilter) {
     // The fast path — twenty times quicker, and legal ONLY because every segment
     // was just proved identical. There is no "trust me" option.
+    // The stream-copy path re-encodes nothing, so it can burn nothing in. It is
+    // only reachable when there is no SRT (burning forces the filter path
+    // above), and setting this to zero keeps the report true if that ever
+    // changes.
+    cueCount = 0;
     const listPath = join(dir, "concat.txt");
     await writeFile(listPath, concatListFile(segments));
     outcome = await renderTo(concatCopyArgs(listPath, outPath), outPath);
   } else {
-    const { args } = assembleArgs({
+    // Built as ONE object so that what is REPORTED is read back out of what was
+    // actually handed to ffmpeg. A driver mutation that severed the SRT from
+    // this call still produced "2 caption(s) burnt in" on a video with none,
+    // because the count was set where the file was written rather than where it
+    // was used. A message a customer reads must not be able to say that.
+    const assembly = {
       segmentPaths: segments,
       outputPath: outPath,
       width: frame.width,
       height: frame.height,
       fps: project.fps,
       music: opts.musicPath ? { path: opts.musicPath, volume: opts.musicVolume ?? 0.18, duck: true } : undefined,
-      subtitlePath: opts.subtitlePath,
+      subtitlePath,
       transitions: plan,
       segmentSeconds,
-    });
+    };
+    if (!assembly.subtitlePath) cueCount = 0;
+    const { args } = assembleArgs(assembly);
     outcome = await renderTo(args, outPath);
   }
 
@@ -695,7 +746,11 @@ async function assembleFinished(project: VideoProject, dir: string, opts: Produc
     outputPath: outPath,
     qc,
     seconds: outcome.probe.durationSec,
-    message: `Finished: ${scenes.length} scene(s), ${outcome.probe.durationSec.toFixed(2)}s at ${frame.width}×${frame.height}. ${qc.summary}`,
+    captions: cueCount || undefined,
+    message:
+      `Finished: ${scenes.length} scene(s), ${outcome.probe.durationSec.toFixed(2)}s at ${frame.width}×${frame.height}` +
+      (cueCount ? `, ${cueCount} caption(s) burnt in` : "") +
+      `. ${qc.summary}`,
   };
 }
 
