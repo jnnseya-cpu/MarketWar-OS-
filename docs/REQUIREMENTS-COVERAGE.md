@@ -19232,3 +19232,138 @@ scripts automatically — and the cost that `next.config.mjs` named is real and 
 unmeasured: how many of the 96 static pages actually become dynamic, and what that
 does to latency and cost. That is now the only open question, and it is a smaller
 one than it was: JSON-LD is out of it, and the theme script is already covered.
+
+---
+
+## §234 — Rendering on the live site, with no server to run
+
+Owner asked for rendering to work on `marketwaros.com`.
+
+### What was actually blocking it
+
+Not a key. Three facts, each verified rather than assumed:
+
+1. **A studio production is worker-or-nothing.** `canRenderKind()` is explicit:
+   every camera move is an FFmpeg `filter_complex`, which the hosted render API
+   cannot run, so `FFMPEG_CLOUD_API_KEY` does not help. The comment there also
+   records why the check cannot simply ask the hosted API — a production has no
+   recipe, so the pass list is empty and `[].every(...)` is vacuously true, which
+   would have reported the hosted service as able to do the one thing it certainly
+   cannot.
+2. **Vercel's serverless nodes have no ffmpeg and never will.** `renderCapability()`
+   already returns three answers rather than two for this reason, so a customer is
+   told the renderer is elsewhere rather than that their video is impossible.
+3. **The worker itself is sound.** `npm run drive:render-node` — **93 proven, 0
+   broken** — covers the claim protocol, real ffmpeg passes, failure reporting,
+   the refund on the third strike, and a storage preflight that uploads, reads
+   back and cleans up. The code was never the problem. It had nowhere to run.
+
+So the only question was where the CPU lives, and every documented answer was a
+container, a cloud project and a bill.
+
+### ✅ The answer was already in the worker, and nothing used it
+
+`WORKER_EXIT_WHEN_IDLE` makes the worker claim what is queued, finish it and exit
+— it announces itself as **"drain-and-exit (scheduled job)"** in its own startup
+log. A GitHub-hosted runner is a machine with Node and FFmpeg on it for the length
+of a job, which is exactly and only what that mode needs.
+
+`.github/workflows/render.yml` (NEW) runs **the same `worker.mjs`**, started the
+same way as the Dockerfile's `CMD` (`node --import tsx`), every 10 minutes and on
+demand. Not a second renderer and not a second code path — the same one, on a
+machine nobody has to keep alive.
+
+Measured against a stand-in queue, the empty-queue path:
+
+```
+mode drain-and-exit (scheduled job)
+ffmpeg has all 22 filters the studio uses
+queue empty after 0 job(s) — exiting.
+
+exit code : 0      wall time : 0.5s  (budget 50 min)
+claims    : 2      secret in any log : no
+```
+
+Design decisions worth stating, because each is a failure avoided:
+
+- **It skips quietly and exits 0 when unconfigured.** A scheduled workflow that
+  fails every ten minutes in any repo without the secrets trains everybody to
+  ignore a red mark, and the one that matters then goes unread too.
+- **It probes the filters before claiming**, as the worker does internally — a
+  minimal ffmpeg reports its version perfectly well and dies the moment captions
+  are burnt in, and discovering that on job three means jobs one and two were
+  charged for.
+- **`cancel-in-progress: false`** — cancelling mid-render throws away CPU already
+  spent.
+- **The 50-minute cap is not a breach of the effort law.** The law forbids an
+  artificial cap on how long WORK may run; it is delivered by CONTINUING. A
+  production this run does not finish is re-claimable when its lease expires, so
+  the next run resumes it. A cap that abandoned the work would breach it; this
+  does not.
+
+### ✅ The gate now covers the second host
+
+Two ways to start one program is two places to get it wrong, and the container is
+the one that gets attention because it is the one in the docs. The failure is
+quiet in the worst way: the workflow omits a variable, the worker `fatal()`s at
+line six, the scheduled run goes red every ten minutes where nobody looks, and the
+customer sees a production queued for ever with no readable error.
+
+`check:render-node` grew a fifth section asserting the workflow exists; starts the
+worker exactly as the Dockerfile does; passes **every variable the worker refuses
+to start without** — read out of the worker's own `fatal()` calls rather than
+listed in the checker, so a new guard cannot leave the check describing the old
+set; sets `WORKER_EXIT_WHEN_IDLE`; and never interpolates a secret into a `run:`
+line where a log could reach it.
+
+### ✅ And the checklist stopped assuming GCP
+
+Section 3 was "Build and deploy" with a `gcloud` command. It is now **"Choose
+where the worker runs"** with three hosts and an honest basis for picking:
+GitHub Actions (no server, no bill, start here), any machine with Node and FFmpeg
+(a £5 VPS, a spare Mac — there is nothing GCP-specific in the worker), and Cloud
+Run when volume justifies paying for it.
+
+### Mutations, all four biting
+
+| Mutation | Result |
+|---|---|
+| Workflow omits `VIDEO_WORKER_SECRET` | gate fails, naming it |
+| Workflow drops `WORKER_EXIT_WHEN_IDLE` | gate fails |
+| Workflow starts the worker differently from the image | gate fails |
+| Workflow deleted | gate fails |
+
+The first two were initially recorded as NOT biting. They were my mutation
+scripts failing to apply, not the gate being weak — caught by printing the
+mention count before and after, and asserting on it. **Fourth time this session
+an instrument reported success while measuring nothing**, and the fourth time it
+was caught only by printing something beside the result that could contradict it.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 15 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 19.8s |
+| `npm run drive:render-node` | **93 proven, 0 broken** |
+| Drain-and-exit, against a stand-in queue | exit 0 in 0.5s, no secret logged |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,818 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1548 items |
+
+### What is still the owner's, and what is still unproven
+
+**The workflow has never run on GitHub.** It cannot from here: the secrets are
+not set, and setting them is the owner's step. What is proven is the command it
+runs, the mode it runs in, the exit behaviour, and that the worker refuses a
+runner whose ffmpeg lacks a filter.
+
+**`FIREBASE_STORAGE_BUCKET` is still unset**, and it is not optional: without it
+the worker renders the whole video and then fails the job naming the variable.
+Correct behaviour — it will not report a success it cannot deliver — but it costs
+a full render to discover. Create the bucket before the first production, not
+after.
+
+**No real Google bucket or its IAM has been tested** from here; the preflight is
+proven against a stand-in. That remains true and is why the preflight exists.
