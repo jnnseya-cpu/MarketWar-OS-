@@ -42,7 +42,45 @@ means a missing bucket costs a full render before you find out.
 
 ---
 
-## 3. Build and deploy
+## 3. Choose where the worker runs
+
+Three hosts, one `worker.mjs`. Pick by volume, not by ambition.
+
+### 3a. GitHub Actions — no server, no bill, start here  ⭐
+
+The worker already supports `WORKER_EXIT_WHEN_IDLE`: claim what is queued, finish
+it, exit. A GitHub-hosted runner is a machine with Node and FFmpeg on it for the
+length of a job, which is exactly and only what that needs.
+`.github/workflows/render.yml` is committed and does this every 10 minutes.
+
+- [ ] Add these as **repository secrets** (Settings → Secrets and variables →
+      Actions). The workflow skips quietly and exits 0 until they are all set, so
+      nothing goes red while you are part-way through:
+      `MW_API_BASE` (e.g. `https://www.marketwaros.com`), `VIDEO_WORKER_SECRET`,
+      `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`,
+      `FIREBASE_STORAGE_BUCKET`.
+- [ ] Run it by hand once: **Actions → Render queue → Run workflow**.
+
+**Check:** the log ends `queue empty after 0 job(s) — exiting.` Measured locally
+against a stand-in queue, that path takes **0.5s and exits 0** — an empty run
+costs the checkout and the install, not the job budget.
+
+**What you are accepting.** A production waits for the next run rather than
+starting at once, so the studio says *queued*, which is true. GitHub disables
+scheduled workflows in a repository with no activity for 60 days — a push
+re-enables them. And a render is public-runner CPU: fine for the first
+customers, not a volume answer.
+
+### 3b. Any machine with Node and FFmpeg
+
+A £5 VPS, a spare Mac, a Raspberry Pi. There is nothing GCP-specific in the
+worker.
+
+- [ ] `npm ci` at the repository root, then
+      `node --import tsx infra/render-node/worker.mjs` with the variables above.
+- [ ] Leave `WORKER_EXIT_WHEN_IDLE` unset for a long-running service.
+
+### 3c. Cloud Run Job — when volume justifies paying for it
 
 - [ ] Build from the **repository root** (the image ships the app):
       `gcloud builds submit --tag gcr.io/$PROJECT/mw-render-node -f infra/render-node/Dockerfile .`

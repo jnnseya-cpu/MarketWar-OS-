@@ -166,6 +166,53 @@ if (!existsSync(ENTRY)) {
       problems.push(`This check assumes the image copies ${dir}, but the Dockerfile has no "COPY ${dir}" line.`);
     }
   }
+
+  // ---- 5. THE SECOND HOST. ------------------------------------------------
+  // §234 added `.github/workflows/render.yml`, which runs the SAME worker on a
+  // schedule instead of in a container. Two ways to start one program is two
+  // places to get it wrong, and the container is the one that gets attention
+  // because it is the one in the docs.
+  //
+  // The failure this pins is quiet in the worst way: the workflow omits a
+  // variable, the worker calls `fatal()` at line six, the scheduled run goes red
+  // every ten minutes, and because a scheduled workflow's failures reach nobody's
+  // screen the queue simply never drains. The customer sees a production that
+  // stays queued for ever, with no error anywhere they can read.
+  const WORKFLOW = resolve(ROOT, ".github/workflows/render.yml");
+  if (!existsSync(WORKFLOW)) {
+    problems.push("The scheduled render workflow .github/workflows/render.yml is missing — a deployment with no container has no way to drain the queue.");
+  } else {
+    const wf = readFileSync(WORKFLOW, "utf8");
+
+    // a. It must start the same entry point the same way the image does.
+    const cmd = /CMD \[([^\]]+)\]/.exec(dockerfile);
+    const cmdParts = cmd ? [...cmd[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]) : [];
+    if (cmdParts.length && !wf.includes(cmdParts.join(" "))) {
+      problems.push(`The workflow does not start the worker the way the Dockerfile does (\`${cmdParts.join(" ")}\`). Two hosts running one worker differently is two behaviours to debug.`);
+    }
+
+    // b. Every variable the worker REFUSES TO START without must be passed. Read
+    //    out of the worker itself rather than listed here, so adding a new
+    //    `fatal()` guard cannot leave this check describing the old set.
+    const workerSrc = readFileSync(ENTRY, "utf8");
+    const required = [...workerSrc.matchAll(/fatal\("([A-Z][A-Z0-9_]+) is not set/g)].map((m) => m[1]);
+    for (const v of required) {
+      if (!wf.includes(v)) {
+        problems.push(`The worker exits immediately without ${v}, and the scheduled workflow never sets it. Every run would fail at startup and the queue would never drain.`);
+      }
+    }
+
+    // c. Drain-and-exit, or a scheduled run idles until the job timeout and
+    //    burns the whole budget doing nothing.
+    if (!/WORKER_EXIT_WHEN_IDLE/.test(wf)) {
+      problems.push("The scheduled workflow does not set WORKER_EXIT_WHEN_IDLE, so the worker would idle in its long-running mode until the job times out.");
+    }
+
+    // d. A secret must never be written where a log can reach it.
+    if (/\$\{\{\s*secrets\.[A-Z_]+\s*\}\}/.test(wf.replace(/^\s*[A-Z_]+:\s*\$\{\{[^}]+\}\}\s*$/gm, "")) && /run:[^\n]*secrets\./.test(wf)) {
+      problems.push("The workflow interpolates a secret into a `run:` command line, where it can reach the log. Pass it through `env:` instead.");
+    }
+  }
 }
 
 if (problems.length) {

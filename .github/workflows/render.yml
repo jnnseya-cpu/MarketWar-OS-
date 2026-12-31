@@ -1,0 +1,146 @@
+# THE RENDER QUEUE, DRAINED ON A SCHEDULE — THE ROUTE THAT NEEDS NO SERVER.
+#
+# WHY THIS EXISTS. A studio production is worker-or-nothing: every camera move is
+# an FFmpeg `filter_complex`, which the hosted render API cannot run, so
+# `FFMPEG_CLOUD_API_KEY` does not help. Vercel's serverless nodes have no ffmpeg
+# and never will. That left one honest answer for a customer pressing Produce —
+# "there is no renderer" — and one route to fixing it: run `infra/render-node`
+# somewhere, which meant a container, a cloud project, a bill and ops.
+#
+# The worker already supports the cheaper answer and nothing was using it.
+# `WORKER_EXIT_WHEN_IDLE` makes it claim what is queued, finish it, and exit —
+# "drain-and-exit (scheduled job)" in its own startup log. A GitHub-hosted runner
+# is a machine with Node and FFmpeg on it for the duration of a job, which is
+# exactly and only what the worker needs. So this is not a new renderer or a
+# second code path: it is the SAME `worker.mjs` the container runs, started the
+# same way (`node --import tsx`, matching the Dockerfile's CMD), on a machine
+# nobody has to keep alive.
+#
+# WHAT IT IS NOT. Not a replacement for the container when volume justifies one:
+# a schedule means a production waits for the next run rather than starting at
+# once, and GitHub disables scheduled workflows in a repository that has seen no
+# activity for 60 days. Both are stated in `infra/render-node/SETUP-CHECKLIST.md`
+# beside the other options rather than buried here. For a platform with no paying
+# customers yet, waiting a few minutes for a free render beats paying for an idle
+# container — and the day that stops being true, the container is already written.
+
+name: Render queue
+
+on:
+  schedule:
+    # Every 10 minutes. GitHub's floor is 5, but scheduled runs are queued rather
+    # than punctual and a tighter cron mostly buys more skipped runs. The real
+    # latency a customer sees is this interval plus the queue delay, which is why
+    # the studio tells them a production is queued rather than pretending it is
+    # already rendering.
+    - cron: "*/10 * * * *"
+  # So a production can be drained on demand without waiting for the schedule —
+  # the first thing anyone wants after queueing one.
+  workflow_dispatch:
+
+# ONE DRAIN AT A TIME. The queue leases jobs, so an overlap would be survivable
+# rather than corrupting, but two runners racing for the same production wastes a
+# render. `cancel-in-progress: false` because cancelling a run mid-render throws
+# away CPU that is already spent — the worker finishes the job in hand on SIGTERM
+# for the same reason.
+concurrency:
+  group: render-queue
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drain:
+    runs-on: ubuntu-latest
+    # Bounded, and that is not a breach of the effort law. The law forbids an
+    # artificial cap on how long WORK may run; it is delivered by CONTINUING. A
+    # production this run does not finish is re-claimable the moment its lease
+    # expires, so the next run picks it up exactly where this one stopped. What
+    # would breach the law is a cap that abandons the work, and nothing here does.
+    timeout-minutes: 50
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # IS THIS DEPLOYMENT EVEN CONFIGURED? Checked FIRST, and it exits 0.
+      #
+      # A scheduled workflow that fails every ten minutes in any repository
+      # without the secrets — a fork, a clone, this repository before setup —
+      # trains everybody to ignore a red mark, and the one that matters then goes
+      # unread too. Skipping quietly is the honest state: nothing is wrong, this
+      # deployment simply has no render queue to drain.
+      - name: Is a render queue configured?
+        id: configured
+        env:
+          VIDEO_WORKER_SECRET: ${{ secrets.VIDEO_WORKER_SECRET }}
+          MW_API_BASE: ${{ secrets.MW_API_BASE }}
+        run: |
+          if [ -z "$VIDEO_WORKER_SECRET" ] || [ -z "$MW_API_BASE" ]; then
+            echo "No VIDEO_WORKER_SECRET / MW_API_BASE on this repository — nothing to drain."
+            echo "See infra/render-node/SETUP-CHECKLIST.md to turn rendering on."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.configured.outputs.run == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+
+      # The worker loads `src/backend/video-render-local.ts` through tsx, exactly
+      # as the container does, so it needs the project's modules.
+      - name: Install
+        if: steps.configured.outputs.run == 'true'
+        run: npm ci --ignore-scripts
+
+      # CAN THIS RUNNER'S FFMPEG ACTUALLY DO THE WORK?
+      #
+      # The worker asks this itself before claiming anything, and refuses rather
+      # than rendering four scenes, charging for them and dying at a filtergraph.
+      # Asking here as well costs a second and turns "the job failed" into "this
+      # runner's ffmpeg is missing a filter", which is a different morning. A
+      # minimal build is the likelier fault than a missing binary: `subtitles`
+      # needs libass, and an ffmpeg without it reports its version perfectly well
+      # and fails the moment captions are burnt in.
+      - name: Check ffmpeg has the filters the studio uses
+        if: steps.configured.outputs.run == 'true'
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -hide_banner -version | head -1
+          node --import tsx -e '
+            const { probeFilters } = await import("./src/backend/video-render-local.ts");
+            const f = await probeFilters();
+            console.log(f.why);
+            if (!f.ok) process.exit(1);
+          '
+
+      - name: Drain the queue
+        if: steps.configured.outputs.run == 'true'
+        env:
+          # Where to claim from, and the secret that must match the web app's
+          # exactly. A mismatch is a 401 on every claim; the worker logs the
+          # failure, backs off, and never prints the secret — proven by
+          # `drive:render-node`, which asserts no log line contains it.
+          MW_API_BASE: ${{ secrets.MW_API_BASE }}
+          VIDEO_WORKER_SECRET: ${{ secrets.VIDEO_WORKER_SECRET }}
+          # The studio's projects and scenes live in Firestore, and the finished
+          # file has to go somewhere. FIREBASE_STORAGE_BUCKET is NOT optional:
+          # without it the worker renders the whole video and then fails the job
+          # naming this variable — correct, because it will not report a success
+          # it cannot deliver, but it costs a full render to find out.
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_CLIENT_EMAIL: ${{ secrets.FIREBASE_CLIENT_EMAIL }}
+          FIREBASE_PRIVATE_KEY: ${{ secrets.FIREBASE_PRIVATE_KEY }}
+          FIREBASE_STORAGE_BUCKET: ${{ secrets.FIREBASE_STORAGE_BUCKET }}
+          # Claim, finish what is queued, then exit instead of idling — the mode
+          # this workflow exists to use. Two empty claims before leaving, because
+          # a production whose next pass is about to be queued would otherwise
+          # wait a whole interval for no reason.
+          WORKER_EXIT_WHEN_IDLE: "1"
+          WORKER_IDLE_CLAIMS: "2"
+        run: node --import tsx infra/render-node/worker.mjs
