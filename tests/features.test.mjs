@@ -28224,14 +28224,22 @@ test("both themes are readable, and it is computed rather than eyeballed", async
 
 test("the light theme is opt-in and applied before the first paint", () => {
   const layout = readFileSync(new URL("../src/app/layout.tsx", import.meta.url), "utf8");
+  // §233: the script itself now lives in `shared/theme-boot.mjs`, because the CSP
+  // hash that permits it must be computed from the SAME string the page renders —
+  // a second copy is a second hash, and the one the header does not know about is
+  // the one that stops running. The assertions below are unchanged in substance;
+  // they read the constant instead of a literal pasted into the layout.
+  const bootSrc = readFileSync(new URL("../src/shared/theme-boot.mjs", import.meta.url), "utf8");
   // In the head, synchronously. Reading the choice in React means a light-theme
   // user gets a black flash on every navigation.
-  assert.match(layout, /localStorage\.getItem\('mw-theme'\)==='light'/,
+  assert.match(bootSrc, /localStorage\.getItem\('mw-theme'\)==='light'/,
     "the theme must be stamped before paint, not in an effect");
-  assert.ok(layout.indexOf("mw-theme") < layout.indexOf("<body"),
+  assert.match(layout, /__html: THEME_BOOT_SCRIPT,/,
+    "the layout must render that one constant, not its own copy");
+  assert.ok(layout.indexOf("THEME_BOOT_SCRIPT,") < layout.indexOf("<body"),
     "the stamp script must run before the body exists");
   // It must never be able to stop a page rendering.
-  assert.match(layout, /try\{[^}]*localStorage[\s\S]{0,120}catch\(e\)\{\}/,
+  assert.match(bootSrc, /try\{[^}]*localStorage[\s\S]{0,120}catch\(e\)\{\}/,
     "localStorage throws outright in some privacy modes");
 
   // Dark stays the default: no stamp means dark. Anything that flips the app

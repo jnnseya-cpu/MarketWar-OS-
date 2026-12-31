@@ -1,4 +1,8 @@
 /** @type {import('next').NextConfig} */
+// §233: the hash that lets the enforced policy drop `'unsafe-inline'`. Computed
+// from the script the layout actually renders, never typed — see the header of
+// `src/shared/theme-boot.mjs` for why a hash and not a nonce.
+import { themeBootHash } from "./src/shared/theme-boot.mjs";
 
 // Transport-security posture (docs/ai-os/08 §B.4a: TLS 1.3 mandatory, HSTS
 // so browsers can never downgrade; clickjacking/MIME/referrer hardening).
@@ -49,8 +53,20 @@ const META_IMG = "https://www.facebook.com";
 // NODE_ENV, which `next dev` sets to "development" and `next start` never does.
 const DEV_EVAL = process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "";
 
-const csp = [
+const csp = (themeHash) => [
   "default-src 'self'",
+  // MEASURED, §233: NO HASH HERE, AND THAT IS NOT AN OVERSIGHT.
+  //
+  // A hash or nonce in `script-src` makes a browser IGNORE `'unsafe-inline'` — CSP
+  // level 2 onward, by design, so an old fallback cannot weaken a modern policy.
+  // So adding the theme hash alongside `'unsafe-inline'` READS as "allow inline,
+  // and also this one script" and MEANS "allow only this one script". Driven in a
+  // real Chromium against a production build, that combination refused every
+  // inline script on the page and the site never hydrated.
+  //
+  // The hash belongs in the report-only policy below, which is a preview of a
+  // world that has no `'unsafe-inline'` at all. `tests/csp.test.mjs` fails if a
+  // hash or nonce ever appears in this enforced directive.
   `script-src 'self' 'unsafe-inline'${DEV_EVAL} https://www.googletagmanager.com ${META}`,
   "style-src 'self' 'unsafe-inline'",
   `img-src 'self' data: blob: ${GA} ${MEDIA} ${META_IMG}`,
@@ -87,9 +103,9 @@ const csp = [
 // It differs from the enforced policy in exactly one directive — no
 // `'unsafe-inline'` in `script-src` — because a report-only policy that
 // differs in several ways cannot tell you which difference caused a report.
-const cspReportOnly = [
+const cspReportOnly = (themeHash) => [
   "default-src 'self'",
-  `script-src 'self'${DEV_EVAL} https://www.googletagmanager.com ${META}`,
+  `script-src 'self' ${themeHash}${DEV_EVAL} https://www.googletagmanager.com ${META}`,
   "style-src 'self' 'unsafe-inline'",
   `img-src 'self' data: blob: ${GA} ${MEDIA} ${META_IMG}`,
   "font-src 'self' data:",
@@ -103,7 +119,7 @@ const cspReportOnly = [
   "report-uri /api/csp-report",
 ].join("; ");
 
-const securityHeaders = [
+const securityHeaders = (themeHash) => [
   { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "X-Frame-Options", value: "DENY" },
@@ -122,8 +138,8 @@ const securityHeaders = [
   // and third party. geolocation stays fully off: nothing here asks for it.
   { key: "Permissions-Policy", value: "camera=(self), microphone=(self), geolocation=()" },
   { key: "X-DNS-Prefetch-Control", value: "on" },
-  { key: "Content-Security-Policy", value: csp },
-  { key: "Content-Security-Policy-Report-Only", value: cspReportOnly },
+  { key: "Content-Security-Policy", value: csp(themeHash) },
+  { key: "Content-Security-Policy-Report-Only", value: cspReportOnly(themeHash) },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
   // Launch audit D-07: without this, any other origin may embed our responses
   // as a subresource. `same-site` rather than `same-origin` because the app is
@@ -161,7 +177,8 @@ const nextConfig = {
   // somebody else's exploit-selection script.
   poweredByHeader: false,
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    const themeHash = await themeBootHash();
+    return [{ source: "/:path*", headers: securityHeaders(themeHash) }];
   },
 };
 

@@ -19083,3 +19083,152 @@ The score remains a transparent heuristic over the customer's **own** estimates 
 it does not measure search demand, it arithmetises what someone typed, and the page
 says so. Nothing here makes the Search Dominance engine autonomous; most of
 `ENGINE_MODULES` is still `blueprint` or `connect`, by its own status field.
+
+---
+
+## §233 — The hash that silently turns off `'unsafe-inline'`
+
+### Why this was taken on
+
+I had been listing the CSP `'unsafe-inline'` finding as owner-side header work in
+every handover. **That was wrong.** The policy is in `next.config.mjs` — it is code,
+and therefore mine. One of the two criticals our own scanner reports against
+`marketwaros.com` was never the owner's to fix.
+
+That matters beyond this header: "we fail the checks we sell" is a recorded failure
+of this repository, and this is the scanner's own CRITICAL, on our own site.
+
+### The question the previous section left open
+
+`next.config.mjs` already recorded the remedy and judged it expensive: a nonce must
+appear on every script tag, in the App Router that means `headers()`, and a layout
+calling `headers()` is rendered dynamically — so all 96 static pages would become
+dynamic. It called that "the owner's decision, made on measurements", shipped the
+strict policy as report-only, and built `GET /api/csp-report` to answer *could we
+enforce this today?* from real reports.
+
+There are no production reports yet. So I measured it here instead, in a real
+Chromium against a production build.
+
+### ✅ What the measurement settled
+
+**1. JSON-LD does not need a nonce.** The config named the two JSON-LD components
+in the root layout as the thing forcing `headers()`. Measured across 12 public
+pages under the strict policy: **12 of 12 JSON-LD blocks present, 0 unparseable.**
+They are data blocks, never executed, and CSP does not refuse them. That assumption
+was false.
+
+**2. A hash covers the theme script, and it works.** The one genuinely executable
+inline script in the root layout is the pre-paint theme stamp. It is a fixed
+literal, so a `'sha256-...'` source allows it with no per-request header and no
+`headers()` call. Driven in the browser: **`data-theme="light"` stamped before
+paint** under a policy with no `'unsafe-inline'` at all.
+
+**3. And it still cannot be enforced — for a different reason than the one on
+record.** The blocker is not JSON-LD. It is Next's own streaming payload:
+
+```
+scripts on / : 99 | inline: 80
+      1  theme boot (hashed)
+      1  json-ld data block
+     78  Next RSC streaming payload (__next_f.push)
+```
+
+**78 inline scripts on the home page alone**, generated per page with varying
+content — unhashable in practice. Under the strict policy: **1,298 violations
+across 12 pages and the site never hydrated.** My hypothesis that a hash alone
+could remove `'unsafe-inline'` was wrong, and the measurement is what says so.
+
+### ❗ And the measurement found a live footgun worth more than the fix
+
+The natural next move is to add the theme hash *beside* `'unsafe-inline'` — keeping
+inline allowed while pinning the one script we control. It reads as "allow inline,
+and also this script". It **means** "allow only this script": from CSP level 2 a
+browser ignores `'unsafe-inline'` entirely once a hash or nonce is present, by
+design, so an old fallback cannot weaken a modern policy.
+
+Measured with both tokens present in the enforced header:
+
+```
+script-src 'self' 'unsafe-inline' 'sha256-IJaOrBWMQ53WWHWBOL9CaZvQWxZ0E2nL0sXN9N0lEB4=' ...
+→ every inline script refused, 0 buttons hydrated
+```
+
+**A whole-platform outage dressed as a hardening change.** A reviewer reading that
+diff sees a line getting stricter about one script; the browser sees inline script
+switched off everywhere. This is the most valuable thing in the section, and it was
+only found by driving it.
+
+### ✅ What shipped
+
+- **`src/shared/theme-boot.mjs`** (NEW) — the one copy of the theme script, and
+  `themeBootHash()` computed from it. `.mjs` because `next.config.mjs` is evaluated
+  before any TypeScript exists and cannot import `@/shared/*.ts`, while the layout
+  can import `.mjs` (`allowJs` is on). The script that runs and the hash that
+  permits it now come from the **same string** — a second copy is a second hash,
+  and the one the header does not know about is the one that stops running.
+- **The enforced policy is unchanged in behaviour**, with the reason written where
+  the next person will edit it: no hash here, and that is not an oversight.
+- **The report-only policy carries the hash**, so the strict preview no longer
+  reports the theme script as a violation it would refuse — the reports that
+  arrive will be about the framework payload, which is the real question.
+- **Final state measured:** `ENFORCED violations: 0` (the site is not being
+  blocked), `REPORT-ONLY violations: 79` (the preview reporting exactly what it
+  would refuse).
+
+### ❗ Two faults of my own, recorded because they are the pattern
+
+**I created a second test module for a job an existing one already did.**
+`tests/csp-rollout.test.mjs` already held a test for the one-directive rule. I
+wrote `tests/csp.test.mjs` without searching first — the exact "search before
+creating" rule in this repo's working rules. Deleted; its two genuinely new guards
+were folded into the existing suite, which is now 11 tests.
+
+**My own instrument reported success three times while measuring nothing.** The
+mutation whose replacement silently failed on an escaped apostrophe (§231's
+pattern, again); `pkill -f "next start"` not matching the real process name, so one
+measurement re-read a stale server on the same port; and `networkidle` never
+settling on a page that polls. Each was caught only because something was printed
+beside the result that could contradict it — an anchor count, the served header,
+the process check. **A measurement with nothing printed beside it to contradict it
+is not a measurement.**
+
+### Also fixed: a test that read the declaration instead of the output
+
+`csp-rollout`'s one-directive test parsed `const csp = [` out of the file. Making
+both policies functions of the hash meant the regex matched nothing, and the test
+then failed on its own first assertion rather than on the invariant. It now calls
+the real `headers()` — which is strictly stronger, because it tests what is served
+rather than what the file looks like.
+
+### Mutations, all four biting
+
+| Mutation | Result |
+|---|---|
+| Add the hash beside `'unsafe-inline'` (the footgun) | fails |
+| Drop `'unsafe-inline'` with no nonce in place | fails |
+| The layout keeps its own copy of the theme script | fails |
+| The report-only policy diverges in a second directive | fails |
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `npm run -s typecheck` | exit 0 |
+| 15 structural gates | ALL PASS |
+| `npm run -s build` | ✓ Compiled successfully in 15.3s |
+| `tests/csp-rollout.test.mjs` | **11 pass** (9 → 11) |
+| Real Chromium, production build | enforced 0 violations, report-only 79 |
+| `npm run verify:drivers` | **922 behaviours across 19 drivers, 0 broken** |
+| Full `npm test` | **2,818 tests, 12 fail — IDENTICAL to the DNS baseline** |
+| `check:lock` | 1548 items |
+
+### What this does NOT do
+
+**It does not clear the CRITICAL.** `'unsafe-inline'` is still enforced, our own
+scanner will still report it, and the 78-per-page framework payload is why. The
+honest next step is a middleware nonce — Next applies one to its own streaming
+scripts automatically — and the cost that `next.config.mjs` named is real and still
+unmeasured: how many of the 96 static pages actually become dynamic, and what that
+does to latency and cost. That is now the only open question, and it is a smaller
+one than it was: JSON-LD is out of it, and the theme script is already covered.
