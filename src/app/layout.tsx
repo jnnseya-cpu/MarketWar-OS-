@@ -9,6 +9,7 @@ import CookieConsent from "@/components/CookieConsent";
 import ReferralCapture from "@/components/ReferralCapture";
 import AnalyticsRouteTracker from "@/components/AnalyticsRouteTracker";
 import ConversionReporter from "@/components/ConversionReporter";
+import { THEME_BOOT_SCRIPT } from "@/shared/theme-boot.mjs";
 import { splashLinks } from "@/shared/pwa-splash";
 import { siteOrigin } from "@/shared/site";
 
@@ -160,7 +161,7 @@ export default function RootLayout({
             something that flips under people who never asked. */}
         <script
           dangerouslySetInnerHTML={{
-            __html: `try{if(localStorage.getItem('mw-theme')==='light')document.documentElement.setAttribute('data-theme','light')}catch(e){}`,
+            __html: THEME_BOOT_SCRIPT,
           }}
         />
         {/* iOS LAUNCH IMAGES.

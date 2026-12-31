@@ -37,6 +37,17 @@ const modern = (over = {}) => ({
   body: { documentURL: "https://www.marketwaros.com/", effectiveDirective: "script-src", blockedURL: "inline", ...over },
 });
 
+/** The CSP values this config actually serves, directive string for directive string. */
+async function servedCsp() {
+  const cfg = (await import("../next.config.mjs")).default;
+  const all = (await cfg.headers()).flatMap((g) => g.headers);
+  const byKey = (k) => all.find((h) => h.key.toLowerCase() === k)?.value ?? "";
+  return { enforced: byKey("content-security-policy"), reportOnly: byKey("content-security-policy-report-only") };
+}
+
+const directiveOf = (policy, name) =>
+  policy.split(";").map((d) => d.trim()).find((d) => d.startsWith(name + " ")) ?? "";
+
 test("both report shapes are understood, and the directive is reduced to its name", () => {
   csp.__resetCspReports();
   assert.deepEqual(csp.normalise(classic()), {
@@ -115,13 +126,15 @@ test("a script violation refuses enforcement; a style-only one does not", () => 
 test("the report-only policy differs from the enforced one in exactly one directive", async () => {
   // A report-only policy that differs in several ways cannot tell you WHICH
   // difference caused a report, which makes the whole exercise unreadable.
-  const { readFileSync } = await import("node:fs");
-  const cfg = readFileSync(new URL("../next.config.mjs", import.meta.url), "utf8");
-  const enforced = /const csp = \[([\s\S]*?)\]\.join/.exec(cfg)?.[1] || "";
-  const reportOnly = /const cspReportOnly = \[([\s\S]*?)\]\.join/.exec(cfg)?.[1] || "";
-  assert.ok(enforced && reportOnly, "the two policies could not be read out of next.config.mjs");
+  // §233: READ FROM THE REAL CONFIG, not from its source text. This used to parse
+  // `const csp = [` out of the file, and when both policies became functions of the
+  // theme hash the regex matched nothing — the test then failed on its own first
+  // assertion rather than on the invariant. Calling `headers()` tests what is
+  // actually served and cannot be fooled by the declaration's shape.
+  const { enforced, reportOnly } = await servedCsp();
+  assert.ok(enforced && reportOnly, "the two policies could not be read from next.config.mjs");
 
-  const lines = (block) => block.split("\n").map((l) => l.trim().replace(/^[`"]|[`",]+$/g, "")).filter(Boolean).filter((l) => !l.startsWith("//"));
+  const lines = (policy) => policy.split(";").map((d) => d.trim()).filter(Boolean);
   const a = lines(enforced), b = lines(reportOnly).filter((l) => !l.startsWith("report-uri"));
   const onlyInEnforced = a.filter((l) => !b.includes(l));
   const onlyInReportOnly = b.filter((l) => !a.includes(l));
@@ -200,4 +213,61 @@ test("the security.txt names a contact that exists, and says when it goes stale"
   assert.equal(field("Canonical"), "https://www.marketwaros.com/.well-known/security.txt");
   // And no credential, address or phone number was invented to fill a field.
   assert.doesNotMatch(txt, /\b(?:password|secret|api[_-]?key)\b/i);
+});
+
+
+// ---------------------------------------------------------------------------
+// §233 — THE HASH THAT SILENTLY TURNS OFF `'unsafe-inline'`.
+//
+// Our own scanner calls the enforced policy CRITICAL for carrying
+// `'unsafe-inline'` in `script-src`, and it is right. The obvious-looking
+// improvement is to allow the one inline script we control by its hash. Adding
+// that hash BESIDE `'unsafe-inline'` reads as "allow inline, and also this
+// script" and MEANS "allow only this script": from CSP level 2 a browser ignores
+// `'unsafe-inline'` entirely once a hash or nonce is present, by design, so an
+// old fallback cannot weaken a modern policy.
+//
+// MEASURED in a real Chromium against a production build: with both present,
+// every inline script was refused and the site never hydrated — a whole-platform
+// outage dressed as a hardening change.
+// ---------------------------------------------------------------------------
+
+test("the enforced policy never carries both a hash and 'unsafe-inline'", async () => {
+  const { enforced } = await servedCsp();
+  const scriptSrc = directiveOf(enforced, "script-src");
+  assert.ok(scriptSrc, "there must be a script-src to reason about");
+  const hasInline = /'unsafe-inline'/.test(scriptSrc);
+  const hasHashOrNonce = /'(sha(256|384|512)-|nonce-)/.test(scriptSrc);
+  assert.ok(!(hasInline && hasHashOrNonce),
+    "script-src has BOTH 'unsafe-inline' and a hash/nonce, which makes browsers IGNORE " +
+    `'unsafe-inline' and refuse every inline script on the site: ${scriptSrc}`);
+
+  // MEASURED: the home page alone carries 78 `self.__next_f.push(...)` blocks — the
+  // App Router's streaming payload, generated per page with varying content, so it
+  // cannot be hashed in practice. Until a nonce lands, dropping this token
+  // de-hydrates every route.
+  assert.match(scriptSrc, /'unsafe-inline'/,
+    "removing 'unsafe-inline' with no nonce in place stops React hydrating on every route");
+});
+
+test("the allowed hash is of the script the page actually renders", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { reportOnly } = await servedCsp();
+  const { themeBootHash } = await import("../src/shared/theme-boot.mjs");
+  assert.ok(directiveOf(reportOnly, "script-src").includes(await themeBootHash()),
+    "the report-only policy must allow the theme boot script by its real hash");
+
+  // THE FAULT THIS PREVENTS: a hash typed into the config, or a second copy of the
+  // script in the layout. Either way the header allows a string that is no longer
+  // in the page, the theme flash returns, and nothing in the console explains it —
+  // a typed constant drifting from the code it describes, for the fourth time here
+  // (§151, §231, §232).
+  const layout = readFileSync(new URL("../src/app/layout.tsx", import.meta.url), "utf8");
+  assert.match(layout, /__html: THEME_BOOT_SCRIPT,/,
+    "the layout must render the shared constant, never its own copy of the script");
+  assert.doesNotMatch(layout, /localStorage\.getItem\('mw-theme'\)/,
+    "a second copy of the script in the layout is a second hash, and the header knows one");
+  const config = readFileSync(new URL("../next.config.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(config, /'sha256-[A-Za-z0-9+/=]{20,}'/,
+    "the hash must be computed from the script, never written into the config");
 });
